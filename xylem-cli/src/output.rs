@@ -394,6 +394,10 @@ pub struct WorkerThread {
     /// (`pending_count == max_pending_per_connection`) when due; 0 for closed-loop
     #[serde(default)]
     pub cap_blocked_sends: u64,
+    /// Measured requests that hit transport write backpressure (`WouldBlock` or
+    /// a partial write leaving bytes waiting for `Writable`)
+    #[serde(default)]
+    pub write_blocked_sends: u64,
     /// Highest `pending_count()` observed on any connection of this thread
     /// during the measurement window
     #[serde(default)]
@@ -409,6 +413,7 @@ impl WorkerThread {
             memory_nodes: policy.nodes,
             send_lag: None,
             cap_blocked_sends: 0,
+            write_blocked_sends: 0,
             max_pending_depth: 0,
         }
     }

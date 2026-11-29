@@ -367,6 +367,7 @@ worker:
     "memory_policy": "bind",
     "memory_nodes": [1],
     "cap_blocked_sends": 0,
+    "write_blocked_sends": 0,
     "max_pending_depth": 4
   }
 ]
@@ -392,6 +393,10 @@ worker:
   with a free pipeline slot (`pending_count == max_pending_per_connection`)
   when due; `0` for closed-loop threads and for late sends caused by client
   stalls while slots were available.
+- `write_blocked_sends`: count of measured requests during the measurement
+  window (including unsent queued requests abandoned at window end) that hit
+  transport write backpressure (`WouldBlock` or a partial write leaving bytes
+  queued waiting for the connection to become writable).
 - `max_pending_depth`: highest `pending_count` observed on any connection of
   this thread during the measurement window.
 

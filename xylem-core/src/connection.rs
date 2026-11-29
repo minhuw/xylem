@@ -94,6 +94,10 @@ const CONNECT_TIMEOUT_NS: u64 = 5_000_000_000;
 /// responses; the oldest are forgotten first
 const TIMED_OUT_MEMORY: usize = 4096;
 
+/// Cap on the initial hash-map capacity allocated per connection in
+/// [`ConnectionState::new`]; larger `max_pending_requests` values grow on demand
+const INITIAL_PENDING_CAPACITY: usize = 64;
+
 /// Kind of an error reply, numbered by the connection that received it; see
 /// [`ConnectionPool::error_kind`]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +263,9 @@ pub struct SentRequest {
     pub measured: bool,
     /// Whether a server response is expected (false for one-way writes)
     pub expects_response: bool,
+    /// Whether this request hit transport write backpressure (`WouldBlock` or a
+    /// partial write leaving bytes queued waiting for `Writable`)
+    pub write_blocked: bool,
 }
 
 /// Metadata for a request being queued onto a connection
@@ -284,6 +291,7 @@ struct QueuedRequest<ReqId> {
     is_setup: bool,
     expects_response: bool,
     connect_start_ts: Option<Timestamp>,
+    write_blocked: bool,
 }
 
 /// Pending request tracking
@@ -496,10 +504,10 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             local_addr: None,
             max_pending_requests,
             pending_map: FastHashMap::with_capacity_and_hasher(
-                max_pending_requests,
+                max_pending_requests.min(INITIAL_PENDING_CAPACITY),
                 Default::default(),
             ),
-            tx_pending_queue: VecDeque::with_capacity(max_pending_requests),
+            tx_pending_queue: VecDeque::new(),
             next_tx_seq: 0,
             deferred: FastHashMap::default(),
             newly_deferred: Vec::new(),
@@ -741,7 +749,19 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 is_setup: meta.is_setup,
                 expects_response: meta.expects_response,
                 connect_start_ts: meta.connect_start_ts,
+                write_blocked: self.write_blocked,
             });
+        }
+    }
+
+    /// Mark queued requests whose last byte the transport has not taken yet as
+    /// having hit transport write backpressure.
+    fn mark_unsent_write_blocked(&mut self) {
+        for request in self.unsent.iter_mut().rev() {
+            if request.write_blocked {
+                break;
+            }
+            request.write_blocked = true;
         }
     }
 
@@ -754,11 +774,21 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// not counted. Also counts an open-loop arrival waiting on an in-flight
     /// async reconnect.
     pub fn abandon_unsent(&mut self) -> u64 {
+        self.abandon_unsent_with_write_blocked().0
+    }
+
+    /// Like [`Self::abandon_unsent`], also returning how many of the abandoned
+    /// queued requests had hit transport write backpressure.
+    fn abandon_unsent_with_write_blocked(&mut self) -> (u64, u64) {
         let mut abandoned = 0;
+        let mut abandoned_write_blocked = 0;
         for request in &mut self.unsent {
             if request.intended_ns.is_some() && !request.is_warmup && !request.is_setup {
                 request.is_warmup = true;
                 abandoned += 1;
+                if request.write_blocked {
+                    abandoned_write_blocked += 1;
+                }
             }
         }
         if let ReconnectState::Connecting {
@@ -770,7 +800,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 abandoned += 1;
             }
         }
-        abandoned
+        (abandoned, abandoned_write_blocked)
     }
 
     /// Mark the connection closed and drop its pending and queued requests
@@ -845,6 +875,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 sent_ns,
                 measured: !request.is_warmup && !request.is_setup,
                 expects_response: request.expects_response,
+                write_blocked: request.write_blocked,
             });
         }
     }
@@ -2034,6 +2065,9 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             }
         }
         let blocked = !state.unsent_bytes().is_empty();
+        if blocked {
+            state.mark_unsent_write_blocked();
+        }
         if blocked != state.write_blocked {
             state.write_blocked = blocked;
             self.group.set_write_interest(connection_id, blocked)?;
@@ -2659,10 +2693,24 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// `on_abandoned(connection_id, group_id, count)` for each connection
     /// with some
     pub fn abandon_unsent(&mut self, mut on_abandoned: impl FnMut(usize, usize, u64)) {
+        self.abandon_unsent_with_write_blocked(|connection_id, group_id, abandoned, _| {
+            on_abandoned(connection_id, group_id, abandoned);
+        });
+    }
+
+    pub(crate) fn abandon_unsent_with_write_blocked(
+        &mut self,
+        mut on_abandoned: impl FnMut(usize, usize, u64, u64),
+    ) {
         for state in self.connection_states.values_mut() {
-            let abandoned = state.abandon_unsent();
+            let (abandoned, abandoned_write_blocked) = state.abandon_unsent_with_write_blocked();
             if abandoned > 0 {
-                on_abandoned(state.connection_id, state.group_id, abandoned);
+                on_abandoned(
+                    state.connection_id,
+                    state.group_id,
+                    abandoned,
+                    abandoned_write_blocked,
+                );
             }
         }
     }
@@ -3546,6 +3594,7 @@ mod tests {
             sent_ns: None,
             measured: false,
             expects_response: true,
+            write_blocked: false,
         };
         assert_eq!(sent[1], second);
         assert_eq!((sent.len(), sent[0].bytes, sent[0].measured), (2, 1, true));
@@ -3609,6 +3658,7 @@ mod tests {
             sent_ns: None,
             measured: true,
             expects_response: true,
+            write_blocked: true,
         };
         assert_eq!(sent, [request]);
         let state = pool.get_state(0).unwrap();
@@ -4018,6 +4068,24 @@ mod tests {
         // Large gap within valid range (< 2^31)
         assert!(wrapping_le(0, i32::MAX as u32));
         assert!(wrapping_le(1000, 1000 + (i32::MAX as u32 - 1)));
+    }
+
+    #[test]
+    fn connection_state_bounds_initial_pending_preallocation() {
+        let state = ConnectionState::<u64>::new(
+            0,
+            "127.0.0.1:1".parse().unwrap(),
+            65_536,
+            Box::new(crate::scheduler::ClosedLoopPolicy),
+            0,
+        );
+        assert_eq!(state.max_pending(), 65_536);
+        assert!(
+            state.pending_map.capacity() <= 128,
+            "expected bounded pending_map capacity, got {}",
+            state.pending_map.capacity()
+        );
+        assert_eq!(state.tx_pending_queue.capacity(), 0);
     }
 }
 

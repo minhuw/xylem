@@ -275,6 +275,9 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     /// Open-loop arrivals that found no connection with a free pipeline slot
     /// when due; 0 for closed-loop
     cap_blocked_sends: u64,
+    /// Measured requests that hit transport write backpressure (`WouldBlock` or
+    /// a partial write leaving bytes waiting for `Writable`)
+    write_blocked_sends: u64,
     /// Highest `pending_count()` observed on any connection of this thread
     /// during the measurement window
     max_pending_depth: usize,
@@ -385,6 +388,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             unbounded_duration: false,
             send_lag: ThreadSendLagTracker::default(),
             cap_blocked_sends: 0,
+            write_blocked_sends: 0,
             max_pending_depth: 0,
         }
     }
@@ -668,6 +672,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.send_lag
             .start(measure_start_ns, (!self.unbounded_duration).then_some(self.config.duration));
         self.cap_blocked_sends = 0;
+        self.write_blocked_sends = 0;
         self.max_pending_depth = self.pool.max_current_pending_count();
 
         let end_ns = if self.unbounded_duration {
@@ -1207,10 +1212,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     self.stats.record_tx_bytes(sent.group_id, sent.connection_id, sent.bytes);
                     self.stats.record_sent(sent.group_id, sent.connection_id, sent.lag);
                     self.send_lag.record(sent.lag, sent.sent_ns);
+                    self.write_blocked_sends += u64::from(sent.write_blocked);
                 }
             } else {
                 if sent.measured && !self.in_warmup && self.window_closed_ns.is_none() {
                     self.stats.record_tx_bytes(sent.group_id, sent.connection_id, sent.bytes);
+                    self.write_blocked_sends += u64::from(sent.write_blocked);
                 }
                 if self.window_closed_ns.is_none() {
                     reschedule.push((sent.connection_id, sent.group_id));
@@ -1769,9 +1776,13 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// take, which stop counting as sent if they go out later
     fn record_unsent(&mut self, end_ns: u64) {
         let stats = &mut self.stats;
-        self.pool.abandon_unsent(|connection_id, group_id, unsent| {
-            stats.record_unsent(group_id, connection_id, unsent, false);
-        });
+        let write_blocked_sends = &mut self.write_blocked_sends;
+        self.pool.abandon_unsent_with_write_blocked(
+            |connection_id, group_id, unsent, write_blocked| {
+                stats.record_unsent(group_id, connection_id, unsent, false);
+                *write_blocked_sends += write_blocked;
+            },
+        );
         for (group_id, connection_id, count, capped, cap_blocked) in
             self.pool.count_unsent_with_cap(end_ns, UNSENT_WALK_CAP)
         {
@@ -1893,6 +1904,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// (`pending_count == max_pending_per_connection`) when due; 0 for closed-loop
     pub fn cap_blocked_sends(&self) -> u64 {
         self.cap_blocked_sends
+    }
+
+    /// Measured requests that hit transport write backpressure (`WouldBlock` or
+    /// a partial write leaving bytes waiting for `Writable`)
+    pub fn write_blocked_sends(&self) -> u64 {
+        self.write_blocked_sends
     }
 
     /// Highest `pending_count()` observed on any connection of this thread
@@ -5845,5 +5862,42 @@ mod tests {
         worker.record_unsent(timing::time_ns() + 1_000_000);
         assert_eq!(worker.cap_blocked_sends(), 0);
         assert_eq!(worker.max_pending_depth(), 4);
+    }
+
+    #[test]
+    fn write_blocked_sends_counts_transport_backpressure_and_zero_when_unblocked() {
+        // Transport rejects the first write with accepted = 0 (WouldBlock),
+        // then becomes writable and accepts the queued bytes.
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().accept_limit = Some(0);
+        let mut worker = fake_worker(&factory, 4, Box::new(UniformPolicyScheduler::closed_loop()));
+
+        worker.send_requests().unwrap();
+        assert!(worker.pool.get_state(0).unwrap().is_write_blocked());
+        assert_eq!(worker.write_blocked_sends(), 0);
+        assert_eq!(worker.cap_blocked_sends(), 0);
+
+        // Connection becomes writable and accepts all queued bytes
+        {
+            let mut io = factory.0.lock().unwrap();
+            io.accept_limit = None;
+            io.writable = true;
+        }
+        worker.process_responses(Duration::ZERO).unwrap();
+        assert!(!worker.pool.get_state(0).unwrap().is_write_blocked());
+        assert!(
+            worker.write_blocked_sends() > 0,
+            "expected write_blocked_sends > 0 after WouldBlock, got {}",
+            worker.write_blocked_sends()
+        );
+        assert_eq!(worker.cap_blocked_sends(), 0);
+
+        // Normal non-blocking run has zero write_blocked_sends
+        let unblocked_factory = FakeFactory::default();
+        let mut unblocked_worker =
+            fake_worker(&unblocked_factory, 4, Box::new(UniformPolicyScheduler::closed_loop()));
+        unblocked_worker.send_requests().unwrap();
+        assert_eq!(unblocked_worker.write_blocked_sends(), 0);
+        assert_eq!(unblocked_worker.cap_blocked_sends(), 0);
     }
 }

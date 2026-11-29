@@ -609,6 +609,18 @@ impl ProfileConfig {
                     xylem_protocols::dns::ID_COUNT
                 ));
             }
+            if protocol == ProtocolKind::Masstree
+                && group.max_pending_per_connection > xylem_protocols::masstree::ID_COUNT
+            {
+                errors.push(anyhow!(
+                    "Traffic group {} '{}' max_pending_per_connection {} exceeds the {} Masstree \
+                     sequence numbers of a connection",
+                    i,
+                    group.name,
+                    group.max_pending_per_connection,
+                    xylem_protocols::masstree::ID_COUNT
+                ));
+            }
             if protocol == ProtocolKind::NvmeTcp
                 && group.max_pending_per_connection > xylem_protocols::nvme_tcp::MAX_QUEUE_DEPTH
             {
@@ -3729,6 +3741,43 @@ file = "/tmp/test.json"
             }
             other => panic!("Expected one Masstree protocol config, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn masstree_max_pending_per_connection_is_bounded_by_sequence_numbers() {
+        let profile = |max_pending: usize| {
+            let toml_str = format!(
+                r#"
+[experiment]
+name = "test"
+duration = "10s"
+
+[[traffic_groups]]
+name = "main"
+protocol = "masstree"
+target = "127.0.0.1:2117"
+threads = [0]
+connections_per_thread = 1
+max_pending_per_connection = {max_pending}
+
+[traffic_groups.traffic_policy]
+type = "closed-loop"
+
+[output]
+format = "json"
+file = "/tmp/test.json"
+"#
+            );
+            let mut config: ProfileConfig = toml::from_str(&toml_str).expect("TOML should parse");
+            config.validate().map_err(|error| format!("{error:#}"))
+        };
+
+        profile(65536).expect("max_pending_per_connection = 65536 should pass for masstree");
+        let error = profile(65537).expect_err("max_pending_per_connection = 65537 should fail");
+        assert!(
+            error.contains("exceeds the 65536 Masstree sequence numbers"),
+            "unexpected error: {error}"
+        );
     }
 
     fn redis_profile(protocol_config: &str) -> ProfileConfig {

@@ -696,6 +696,7 @@ const MASKED_JSON: &str = r#"{
       "memory_policy": MEMORY_POLICY,
       "memory_nodes": MEMORY_NODES,
       "cap_blocked_sends": 0,
+      "write_blocked_sends": 0,
       "max_pending_depth": #
     }
   ]
@@ -1174,6 +1175,10 @@ fn open_loop_json_exports_per_worker_send_lag() {
             .and_then(|v| v.as_u64())
             .expect("worker_threads[].cap_blocked_sends must be a u64");
         assert!(cap_blocked_sends > 0, "expected cap-blocked sends on thread {idx}: {thread}");
+        let _write_blocked_sends = thread
+            .get("write_blocked_sends")
+            .and_then(|v| v.as_u64())
+            .expect("worker_threads[].write_blocked_sends must be a u64");
         let max_pending_depth = thread
             .get("max_pending_depth")
             .and_then(|v| v.as_u64())
