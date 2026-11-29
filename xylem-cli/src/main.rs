@@ -660,6 +660,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             G: xylem_transport::ConnectionGroup,
             S: xylem_core::stats::StatsRecorder,
         {
+            worker.set_thread_id(thread_idx);
             // Wire request dumper if enabled
             if let Some(dumper) = request_dumper {
                 worker.set_request_dumper(Arc::clone(dumper), thread_idx);

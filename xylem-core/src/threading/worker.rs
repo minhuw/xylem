@@ -517,6 +517,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         }
     }
 
+    /// Set the thread ID for this worker (used in diagnostic logs and request dumps)
+    pub fn set_thread_id(&mut self, thread_id: usize) {
+        self.thread_id = thread_id;
+    }
+
     /// Set the request dumper for recording all requests
     ///
     /// # Arguments
@@ -1843,12 +1848,45 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             };
             let pending = state.measured_pending_count() as u64;
             if pending > 0 {
-                self.stats.record_timed_out(state.group_id(), connection_id, pending);
+                let group_id = state.group_id();
+                let local_addr = state.local_addr();
+                self.stats.record_timed_out(group_id, connection_id, pending);
                 timed_out += pending;
+                if let Some(info) = self.pool.transport_info(connection_id) {
+                    tracing::warn!(
+                        thread_id = self.thread_id,
+                        group_id,
+                        connection_id,
+                        local_addr = ?local_addr,
+                        pending,
+                        state = info.state.unwrap_or("unknown"),
+                        unacked = info.unacked,
+                        total_retrans = info.total_retrans,
+                        rto_backoff = info.rto_backoff,
+                        rto_us = info.rto_us,
+                        notsent_bytes = info.notsent_bytes,
+                        send_used = info.send_used,
+                        receive_used = info.receive_used,
+                        cwnd = info.cwnd,
+                        max_send_window = info.max_send_window,
+                        last_data_recv_ms = info.last_data_recv_ms,
+                        "Connection still has pending requests after drain timeout"
+                    );
+                } else {
+                    tracing::warn!(
+                        thread_id = self.thread_id,
+                        group_id,
+                        connection_id,
+                        local_addr = ?local_addr,
+                        pending,
+                        "Connection still has pending requests after drain timeout"
+                    );
+                }
             }
         }
         if timed_out > 0 {
             tracing::warn!(
+                thread_id = self.thread_id,
                 timed_out_requests = timed_out,
                 drain_timeout = ?self.config.drain_timeout,
                 "Requests still pending after the drain timeout count as timed out"
@@ -2457,6 +2495,62 @@ mod tests {
         worker.drain_responses().unwrap();
         assert_eq!(factory.0.lock().unwrap().timeouts.len(), 1);
         assert_eq!(worker.stats.request_counts_global().timed_out, 0);
+        assert!(factory.0.lock().unwrap().transport_info_queries.is_empty());
+    }
+
+    #[test]
+    fn drain_queries_transport_info_only_for_stalled_connections() {
+        let factory = FakeFactory::default();
+        let mut stats = TupleStatsCollector::default();
+        stats.register_group_policy(0, SamplingPolicy::Limited { max_samples: 1000, rate: 1.0 });
+        let config = WorkerConfig {
+            target: "127.0.0.1:1".parse().unwrap(),
+            duration: Duration::from_millis(100),
+            conn_count: 2,
+            max_pending_per_conn: 1,
+            drain_timeout: FAKE_DRAIN_TIMEOUT,
+        };
+        let mut worker =
+            Worker::with_closed_loop(&factory, FakeProtocol::default(), stats, config).unwrap();
+        worker.set_thread_id(3);
+        worker.send_requests().unwrap();
+
+        // Reply only to the request sent on connection 0; leave connection 1 stalled.
+        let (replied_conn, stalled_conn) = {
+            let mut io = factory.0.lock().unwrap();
+            assert_eq!(io.sent_on.len(), 2);
+            let first_conn = io.sent_on[0];
+            let second_conn = io.sent_on[1];
+            assert_ne!(first_conn, second_conn);
+            let first_req = io.sent[0].clone();
+            io.response_connection_id = first_conn;
+            io.responses.push_back(Ok(first_req));
+            io.transport_info.insert(
+                second_conn,
+                xylem_transport::ConnectionTransportInfo {
+                    state: Some("Established"),
+                    unacked: 2,
+                    total_retrans: 4,
+                    rto_backoff: 3,
+                    rto_us: 1_600_000,
+                    notsent_bytes: 0,
+                    send_used: 128,
+                    receive_used: 0,
+                    cwnd: 10,
+                    max_send_window: 65_536,
+                    last_data_recv_ms: 950,
+                },
+            );
+            (first_conn, second_conn)
+        };
+
+        worker.drain_responses().unwrap();
+
+        let queries = factory.0.lock().unwrap().transport_info_queries.clone();
+        assert_eq!(queries, vec![stalled_conn]);
+        assert!(!queries.contains(&replied_conn));
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.completed, counts.timed_out), (1, 1));
     }
 
     #[test]

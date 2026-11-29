@@ -1738,6 +1738,15 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         self.group.clock_calibration()
     }
 
+    /// Point-in-time transport diagnostics for `connection_id`, if the
+    /// transport exposes them (see [`ConnectionGroup::transport_info`]).
+    pub fn transport_info(
+        &self,
+        connection_id: usize,
+    ) -> Option<xylem_transport::ConnectionTransportInfo> {
+        self.group.transport_info(connection_id)
+    }
+
     /// Set how long each request of traffic group `group_id` may stay pending
     ///
     /// A request still pending at its deadline times out: it leaves the
@@ -4166,6 +4175,10 @@ pub(crate) mod test_support {
         pub paused_io: Vec<usize>,
         /// Log of `poll_tx_timestamps_for` calls
         pub tx_polls_for: Vec<usize>,
+        /// Optional transport diagnostics returned by `transport_info`
+        pub transport_info: HashMap<usize, xylem_transport::ConnectionTransportInfo>,
+        /// Log of `transport_info` queries
+        pub transport_info_queries: Vec<usize>,
     }
 
     impl Default for FakeIo {
@@ -4200,6 +4213,8 @@ pub(crate) mod test_support {
                 reconnect_finished: Vec::new(),
                 paused_io: Vec::new(),
                 tx_polls_for: Vec::new(),
+                transport_info: HashMap::new(),
+                transport_info_queries: Vec::new(),
             }
         }
     }
@@ -4440,6 +4455,15 @@ pub(crate) mod test_support {
             self.check(conn_id)?;
             self.io.lock().unwrap().paused_io.push(conn_id);
             Ok(())
+        }
+
+        fn transport_info(
+            &self,
+            conn_id: usize,
+        ) -> Option<xylem_transport::ConnectionTransportInfo> {
+            let mut io = self.io.lock().unwrap();
+            io.transport_info_queries.push(conn_id);
+            io.transport_info.get(&conn_id).copied()
         }
 
         fn len(&self) -> usize {

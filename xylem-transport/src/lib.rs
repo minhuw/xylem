@@ -224,6 +224,34 @@ pub struct ClockCalibrationReport {
     pub unconverted: u64,
 }
 
+/// Point-in-time transport diagnostics for one open connection, queried
+/// only on cold diagnostic paths (such as drain-timeout logging).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionTransportInfo {
+    /// Transport connection state name (e.g. `"Established"`, `"CloseWait"`)
+    pub state: Option<&'static str>,
+    /// Unacknowledged segments currently in flight
+    pub unacked: u32,
+    /// Cumulative segments retransmitted over the connection's life
+    pub total_retrans: u64,
+    /// Current RTO exponential backoff count
+    pub rto_backoff: u32,
+    /// Current retransmission timeout in microseconds
+    pub rto_us: u64,
+    /// Queued payload bytes not yet first-transmitted
+    pub notsent_bytes: usize,
+    /// Bytes currently queued in the transport's send buffer
+    pub send_used: usize,
+    /// Unread bytes currently queued in the transport's receive buffer
+    pub receive_used: usize,
+    /// Congestion window in segments
+    pub cwnd: u32,
+    /// Largest observed peer send window in bytes
+    pub max_send_window: u32,
+    /// Milliseconds since establishment or last newly accepted payload
+    pub last_data_recv_ms: u32,
+}
+
 /// Result of one receive attempt
 #[derive(Debug, Clone, Copy)]
 pub enum RecvOutcome {
@@ -397,6 +425,14 @@ pub trait ConnectionGroup {
     /// have an unspecified IP. The default implementation (groups without
     /// IP sockets) returns `None`.
     fn local_addr(&self, _conn_id: usize) -> Option<SocketAddr> {
+        None
+    }
+
+    /// Point-in-time transport diagnostics for `conn_id`, while it is open.
+    ///
+    /// Queried only on cold diagnostic paths (such as drain timeout).
+    /// The default returns `None`.
+    fn transport_info(&self, _conn_id: usize) -> Option<ConnectionTransportInfo> {
         None
     }
 

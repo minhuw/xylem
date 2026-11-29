@@ -41,8 +41,9 @@
 //! Linux's rate limits; `close_all` warns if any of them was not sent.
 
 use crate::{
-    ClockCalibrationReport, ConnectionGroup, Error, KernelClock, KernelTimestamp, RecvOutcome,
-    Result, SendProgress, SendReceipt, Timestamp, TransportFactory, TxRange, TxTimestampInfo,
+    ClockCalibrationReport, ConnectionGroup, ConnectionTransportInfo, Error, KernelClock,
+    KernelTimestamp, RecvOutcome, Result, SendProgress, SendReceipt, Timestamp, TransportFactory,
+    TxRange, TxTimestampInfo,
 };
 use ntcp_io::{ClockDescriptor, PacketIo};
 use ntcp_io_dpdk::{bracketed_reading, ClockCalibration};
@@ -1499,6 +1500,36 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         Some(self.network.connection_info(conn).ok()?.local)
     }
 
+    fn transport_info(&self, conn_id: usize) -> Option<ConnectionTransportInfo> {
+        let conn = self.slots.handle(conn_id).ok()?;
+        let info = self.network.transport_info(conn).ok()?;
+        let state = match info.state {
+            State::Closed => "Closed",
+            State::SynSent => "SynSent",
+            State::SynReceived => "SynReceived",
+            State::Established => "Established",
+            State::FinWait1 => "FinWait1",
+            State::FinWait2 => "FinWait2",
+            State::CloseWait => "CloseWait",
+            State::Closing => "Closing",
+            State::LastAck => "LastAck",
+            State::TimeWait => "TimeWait",
+        };
+        Some(ConnectionTransportInfo {
+            state: Some(state),
+            unacked: info.unacked,
+            total_retrans: info.total_retrans,
+            rto_backoff: info.rto_backoff,
+            rto_us: info.rto_us,
+            notsent_bytes: info.notsent_bytes,
+            send_used: info.send_used,
+            receive_used: info.receive_used,
+            cwnd: info.cwnd,
+            max_send_window: info.max_send_window,
+            last_data_recv_ms: info.last_data_recv_ms,
+        })
+    }
+
     fn len(&self) -> usize {
         self.slots.len()
     }
@@ -2223,6 +2254,42 @@ mod tests {
         group.close(first).unwrap();
         assert_eq!(group.local_addr(first), None);
         assert_eq!(group.local_addr(99), None);
+        group.close_all().unwrap();
+    }
+
+    #[test]
+    fn transport_info_reflects_in_flight_bytes_and_none_after_close() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::OnEof);
+        let mut group = client(a);
+        let id = group.add_connection(&server_addr()).unwrap();
+
+        let idle = group.transport_info(id).unwrap();
+        assert_eq!(idle.state, Some("Established"));
+        assert!(idle.rto_us > 0, "{idle:?}");
+        assert_eq!(idle.unacked, 0, "{idle:?}");
+        assert_eq!(idle.send_used, 0, "{idle:?}");
+
+        // `send` transmits without polling for the peer's ACK, leaving bytes in flight.
+        group.send(id, b"ping").unwrap();
+        let in_flight = group.transport_info(id).unwrap();
+        assert_eq!(in_flight.state, Some("Established"));
+        assert!(in_flight.rto_us > 0, "{in_flight:?}");
+        assert!(
+            in_flight.unacked > 0 || in_flight.send_used > 0,
+            "expected in-flight bytes before ACK: {in_flight:?}"
+        );
+
+        // Receiving the echo drives the peer's ACK into the stack, clearing in-flight state.
+        assert_eq!(recv_exact(&mut group, id, 4), b"ping");
+        let acked = group.transport_info(id).unwrap();
+        assert_eq!(acked.state, Some("Established"));
+        assert_eq!(acked.unacked, 0, "{acked:?}");
+        assert_eq!(acked.send_used, 0, "{acked:?}");
+
+        group.close(id).unwrap();
+        assert_eq!(group.transport_info(id), None);
+        assert_eq!(group.transport_info(99), None);
         group.close_all().unwrap();
     }
 
