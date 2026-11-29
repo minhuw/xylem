@@ -447,7 +447,7 @@ fn summary_values(json_text: &str) -> Vec<String> {
 }
 
 /// JSON fields whose values are measured.
-const MEASURED_KEYS: [&str; 29] = [
+const MEASURED_KEYS: [&str; 30] = [
     "measured_duration_secs",
     "actual_load_loop_start_unix_us",
     "actual_load_loop_end_unix_us",
@@ -477,6 +477,7 @@ const MEASURED_KEYS: [&str; 29] = [
     "failed",
     "late_sends",
     "unsent",
+    "max_pending_depth",
 ];
 
 /// Mask the numbers of measured fields in pretty-printed JSON as `#`.
@@ -693,7 +694,9 @@ const MASKED_JSON: &str = r#"{
     {
       "thread_id": 0,
       "memory_policy": MEMORY_POLICY,
-      "memory_nodes": MEMORY_NODES
+      "memory_nodes": MEMORY_NODES,
+      "cap_blocked_sends": 0,
+      "max_pending_depth": #
     }
   ]
 }"#;
@@ -1165,6 +1168,20 @@ fn open_loop_json_exports_per_worker_send_lag() {
         assert!(!per_sec.is_empty(), "expected non-empty late_sends_per_sec: {send_lag}");
         let worker_late: u64 = per_sec.iter().map(|v| v.as_u64().expect("u64 bucket count")).sum();
         total_worker_late_sends += worker_late;
+
+        let cap_blocked_sends = thread
+            .get("cap_blocked_sends")
+            .and_then(|v| v.as_u64())
+            .expect("worker_threads[].cap_blocked_sends must be a u64");
+        assert!(cap_blocked_sends > 0, "expected cap-blocked sends on thread {idx}: {thread}");
+        let max_pending_depth = thread
+            .get("max_pending_depth")
+            .and_then(|v| v.as_u64())
+            .expect("worker_threads[].max_pending_depth must be a u64");
+        assert!(
+            (1..=1).contains(&max_pending_depth),
+            "expected 1 <= max_pending_depth <= 1 on thread {idx}, got {max_pending_depth}: {thread}"
+        );
     }
 
     assert!(

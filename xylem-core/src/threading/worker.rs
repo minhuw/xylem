@@ -272,6 +272,12 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     unbounded_duration: bool,
     /// Per-thread open-loop send-lag tracker over the measurement window
     send_lag: ThreadSendLagTracker,
+    /// Open-loop arrivals that found no connection with a free pipeline slot
+    /// when due; 0 for closed-loop
+    cap_blocked_sends: u64,
+    /// Highest `pending_count()` observed on any connection of this thread
+    /// during the measurement window
+    max_pending_depth: usize,
 }
 
 impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
@@ -378,6 +384,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             measurement_hook: None,
             unbounded_duration: false,
             send_lag: ThreadSendLagTracker::default(),
+            cap_blocked_sends: 0,
+            max_pending_depth: 0,
         }
     }
 
@@ -659,6 +667,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
 
         self.send_lag
             .start(measure_start_ns, (!self.unbounded_duration).then_some(self.config.duration));
+        self.cap_blocked_sends = 0;
+        self.max_pending_depth = self.pool.max_current_pending_count();
 
         let end_ns = if self.unbounded_duration {
             u64::MAX
@@ -1003,6 +1013,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             } else {
                 self.pool.intended_send_time(pick)
             };
+            let pick_cap_blocked = !preloading
+                && !self.in_warmup
+                && intended_ns.is_some_and(|t| self.pool.is_pick_cap_blocked(pick, t));
 
             let mut connect_start_ts = None;
             if needs_reconnect {
@@ -1015,6 +1028,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 )? {
                     ReconnectStep::Immediate(ts) => connect_start_ts = Some(ts),
                     ReconnectStep::InProgress => {
+                        self.cap_blocked_sends += u64::from(pick_cap_blocked);
                         sends_this_iteration += 1;
                         continue;
                     }
@@ -1022,9 +1036,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 }
             }
 
-            let (was_setup, is_one_way) =
+            let (was_setup, is_one_way, is_measured) =
                 self.queue_next_request(connection_id, group_id, intended_ns, connect_start_ts)?;
             saw_one_way |= is_one_way;
+            if is_measured && pick_cap_blocked {
+                self.cap_blocked_sends += 1;
+            }
 
             if !was_setup && !preloading {
                 self.pool.on_request_sent(pick, timing::time_ns());
@@ -1091,14 +1108,14 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     }
 
     /// Ask `group_id`'s protocol for its next request on `connection_id` and
-    /// queue it on the pool. Returns `(was_setup, is_one_way)`.
+    /// queue it on the pool. Returns `(was_setup, is_one_way, is_measured)`.
     fn queue_next_request(
         &mut self,
         connection_id: usize,
         group_id: usize,
         intended_ns: Option<u64>,
         connect_start_ts: Option<xylem_transport::Timestamp>,
-    ) -> Result<(bool, bool)> {
+    ) -> Result<(bool, bool, bool)> {
         let is_control = self
             .pool
             .get_state(connection_id)
@@ -1128,7 +1145,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             // Connection setup (a handshake, AUTH, ...) may carry
             // credentials: it is never dumped, measured or scheduled.
             self.pool.queue_setup(connection_id, &request.data, request.request_id)?;
-            Ok((true, false))
+            Ok((true, false, false))
         } else {
             // Record request to dump file if enabled
             if let Some(ref dumper) = self.request_dumper {
@@ -1137,7 +1154,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
 
             let is_warmup = request.metadata.is_warmup || self.in_warmup;
-            if !request.metadata.expects_response {
+            let is_measured = !is_warmup;
+            let is_one_way = !request.metadata.expects_response;
+            if is_one_way {
                 self.pool.queue_one_way(
                     connection_id,
                     &request.data,
@@ -1146,7 +1165,6 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     intended_ns,
                     connect_start_ts,
                 )?;
-                Ok((false, true))
             } else {
                 // Queue the request (track warmup status for response
                 // handling); it is sent, and its stats recorded, when the
@@ -1160,8 +1178,13 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     intended_ns,
                     connect_start_ts,
                 )?;
-                Ok((false, false))
             }
+            if !preloading && !self.in_warmup {
+                if let Some(state) = self.pool.get_state(connection_id) {
+                    self.max_pending_depth = self.max_pending_depth.max(state.pending_count());
+                }
+            }
+            Ok((false, is_one_way, is_measured))
         }
     }
 
@@ -1749,8 +1772,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.pool.abandon_unsent(|connection_id, group_id, unsent| {
             stats.record_unsent(group_id, connection_id, unsent, false);
         });
-        for (group_id, connection_id, count, capped) in
-            self.pool.count_unsent(end_ns, UNSENT_WALK_CAP)
+        for (group_id, connection_id, count, capped, cap_blocked) in
+            self.pool.count_unsent_with_cap(end_ns, UNSENT_WALK_CAP)
         {
             if capped {
                 tracing::warn!(
@@ -1758,6 +1781,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     cap = UNSENT_WALK_CAP,
                     "Unsent request count stopped at its cap; it is a lower bound"
                 );
+            }
+            if cap_blocked {
+                self.cap_blocked_sends = self.cap_blocked_sends.saturating_add(count);
             }
             self.stats.record_unsent(group_id, connection_id, count, capped);
         }
@@ -1861,6 +1887,18 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// window; `None` when no open-loop measurement request was sent
     pub fn send_lag_summary(&self) -> Option<crate::stats::WorkerSendLagSummary> {
         self.send_lag.summary()
+    }
+
+    /// Open-loop arrivals that found no connection with a free pipeline slot
+    /// (`pending_count == max_pending_per_connection`) when due; 0 for closed-loop
+    pub fn cap_blocked_sends(&self) -> u64 {
+        self.cap_blocked_sends
+    }
+
+    /// Highest `pending_count()` observed on any connection of this thread
+    /// during the measurement window
+    pub fn max_pending_depth(&self) -> usize {
+        self.max_pending_depth
     }
 }
 
@@ -5665,5 +5703,147 @@ mod tests {
         assert_eq!(summary.max, Duration::from_micros(5_000));
         assert_eq!(summary.max_at_unix_us, Some(1_700_000_001_250_000));
         assert_eq!(summary.late_sends_per_sec, vec![2, 1]);
+    }
+
+    #[test]
+    fn cap_blocked_sends_group_dispatch_when_cap_binds() {
+        use crate::scheduler::FixedRatePolicy;
+        for max_pending in [1, 2] {
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().live_timestamps = true;
+            // 2 connections sharing a 1000 req/s arrival process (1 ms interval)
+            let mut worker =
+                group_worker(&factory, 2, max_pending, Box::new(FixedRatePolicy::new(1000.0)));
+            let ms = 1_000_000;
+            let start = timing::time_ns() + 2 * ms;
+            worker.anchor_schedules(start);
+
+            // Fill every pipeline slot on both connections
+            let total_slots = 2 * max_pending;
+            for i in 0..total_slots {
+                timing::busy_wait_until(start + (i as u64) * ms);
+                worker.send_requests().unwrap();
+            }
+            assert_eq!(worker.max_pending_depth(), max_pending);
+            assert_eq!(worker.cap_blocked_sends(), 0);
+
+            // Let two arrivals become due while every connection is at cap
+            timing::busy_wait_until(start + (total_slots as u64 + 1) * ms + ms / 2);
+            worker.send_requests().unwrap();
+            assert_eq!(factory.0.lock().unwrap().sent.len(), total_slots);
+
+            // Free one slot on connection 0: the waiting arrival goes out and
+            // counts as cap-blocked
+            {
+                let mut io = factory.0.lock().unwrap();
+                io.response_connection_id = 0;
+                io.responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
+            }
+            worker.process_responses(Duration::ZERO).unwrap();
+            worker.send_requests().unwrap();
+            assert_eq!(worker.cap_blocked_sends(), 1, "max_pending={max_pending}");
+            assert_eq!(worker.max_pending_depth(), max_pending);
+
+            // Remaining arrival(s) still blocked at window end count too
+            worker.record_unsent(start + (total_slots as u64 + 3) * ms + 1);
+            assert!(
+                worker.cap_blocked_sends() >= 2,
+                "expected blocked send + blocked unsent, got {}",
+                worker.cap_blocked_sends()
+            );
+        }
+    }
+
+    #[test]
+    fn cap_blocked_sends_connection_dispatch_when_cap_binds() {
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().live_timestamps = true;
+        // Per-connection open-loop with max_pending = 1, 1000 req/s (1 ms interval)
+        let mut worker =
+            fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
+        let ms = 1_000_000;
+        let start = timing::time_ns() + 2 * ms;
+        worker.anchor_schedules(start);
+
+        // Send first request, filling the single pipeline slot
+        timing::busy_wait_until(start);
+        worker.send_requests().unwrap();
+        assert_eq!(worker.max_pending_depth(), 1);
+        assert_eq!(worker.cap_blocked_sends(), 0);
+
+        // Stall past two more scheduled arrivals while at cap
+        timing::busy_wait_until(start + 2 * ms + ms / 2);
+        worker.send_requests().unwrap();
+        assert_eq!(factory.0.lock().unwrap().sent.len(), 1);
+
+        // Complete request 0: connection re-enters heap with a due arrival
+        {
+            let mut io = factory.0.lock().unwrap();
+            io.response_connection_id = 0;
+            io.responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
+        }
+        worker.process_responses(Duration::ZERO).unwrap();
+        worker.send_requests().unwrap();
+        assert_eq!(worker.cap_blocked_sends(), 1);
+        assert_eq!(worker.max_pending_depth(), 1);
+
+        // Unsent arrivals while still capped count as cap-blocked as well
+        worker.record_unsent(start + 4 * ms + 1);
+        assert!(worker.cap_blocked_sends() >= 2, "got {}", worker.cap_blocked_sends());
+    }
+
+    #[test]
+    fn cap_blocked_sends_zero_when_group_dispatch_cap_does_not_bind() {
+        use crate::scheduler::FixedRatePolicy;
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().live_timestamps = true;
+        // Group dispatch with generous cap (32): a 5 ms start-hook stall produces
+        // late sends while connections remain well below cap
+        let mut worker = group_worker(&factory, 2, 32, Box::new(FixedRatePolicy::new(1000.0)));
+        worker.config.duration = Duration::from_millis(20);
+        let hook = Arc::new(MeasurementHook::new(
+            1,
+            || {
+                thread::sleep(Duration::from_millis(5));
+                Ok(())
+            },
+            || {},
+        ));
+        worker.set_measurement_hook(Some(hook));
+        let start = timing::time_ns() + 1_000_000;
+        worker.run_at(start).unwrap();
+
+        assert!(
+            worker.stats.request_counts_global().late_sends > 0,
+            "expected client stall to cause late sends"
+        );
+        assert_eq!(worker.cap_blocked_sends(), 0);
+        assert!(
+            (1..32).contains(&worker.max_pending_depth()),
+            "expected 1 <= max_pending_depth < 32, got {}",
+            worker.max_pending_depth()
+        );
+    }
+
+    #[test]
+    fn cap_blocked_sends_zero_and_tracks_depth_for_closed_loop() {
+        let factory = FakeFactory::default();
+        let mut worker = fake_worker(&factory, 4, Box::new(UniformPolicyScheduler::closed_loop()));
+        // Server holds all responses: one send round fills all 4 pipeline slots
+        worker.send_requests().unwrap();
+        assert_eq!(worker.cap_blocked_sends(), 0);
+        assert_eq!(worker.max_pending_depth(), 4);
+
+        // Complete one response and send another: still closed-loop, 0 cap-blocked
+        {
+            let mut io = factory.0.lock().unwrap();
+            io.response_connection_id = 0;
+            io.responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
+        }
+        worker.process_responses(Duration::ZERO).unwrap();
+        worker.send_requests().unwrap();
+        worker.record_unsent(timing::time_ns() + 1_000_000);
+        assert_eq!(worker.cap_blocked_sends(), 0);
+        assert_eq!(worker.max_pending_depth(), 4);
     }
 }

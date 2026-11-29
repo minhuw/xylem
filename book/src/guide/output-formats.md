@@ -362,7 +362,13 @@ worker:
 
 ```json
 "worker_threads": [
-  { "thread_id": 15, "memory_policy": "bind", "memory_nodes": [1] }
+  {
+    "thread_id": 15,
+    "memory_policy": "bind",
+    "memory_nodes": [1],
+    "cap_blocked_sends": 0,
+    "max_pending_depth": 4
+  }
 ]
 ```
 
@@ -381,6 +387,13 @@ worker:
     occurred; omitted if the wall clock was unavailable or invalid.
   - `late_sends_per_sec`: count of late sends (`lag > 100 µs`) in each
     1-second bucket from the start of the measurement window.
+- `cap_blocked_sends`: count of open-loop arrivals during the measurement
+  window (including unsent arrivals at window end) that found no connection
+  with a free pipeline slot (`pending_count == max_pending_per_connection`)
+  when due; `0` for closed-loop threads and for late sends caused by client
+  stalls while slots were available.
+- `max_pending_depth`: highest `pending_count` observed on any connection of
+  this thread during the measurement window.
 
 Results written before this field existed read as an empty list.
 

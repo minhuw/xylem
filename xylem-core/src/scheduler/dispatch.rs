@@ -36,6 +36,11 @@ pub struct GroupDispatcher {
     /// When the next arrival is due, or the policy wants to refresh its rate;
     /// valid while a connection is idle. Zero means at once.
     wake_ns: u64,
+    /// Whether `idle` became empty because connections hit their pending cap
+    cap_blocked: bool,
+    /// Timestamp when `idle` transitioned from empty back to non-empty while
+    /// an arrival was already due (`intended_send_time <= current_time_ns`)
+    blocked_until_ns: Option<u64>,
 }
 
 impl GroupDispatcher {
@@ -46,6 +51,8 @@ impl GroupDispatcher {
             policy,
             idle: VecDeque::new(),
             wake_ns: 0,
+            cap_blocked: false,
+            blocked_until_ns: None,
         }
     }
 
@@ -64,12 +71,37 @@ impl GroupDispatcher {
         self.idle.len()
     }
 
+    /// Note that a connection of this dispatcher could not be re-added to
+    /// `idle` because it hit its pending cap
+    pub fn note_cap_full(&mut self) {
+        if self.idle.is_empty() {
+            self.cap_blocked = true;
+        }
+    }
+
+    /// Whether no connection is idle because the dispatcher hit its pending cap
+    pub fn is_cap_blocked(&self) -> bool {
+        self.idle.is_empty() && self.cap_blocked
+    }
+
+    /// Whether an arrival intended at `intended_ns` was waiting on the pending
+    /// cap when an idle slot finally opened
+    pub fn is_arrival_cap_blocked(&self, intended_ns: u64) -> bool {
+        self.blocked_until_ns.is_some_and(|until| intended_ns <= until)
+    }
+
     /// Add an idle connection at the back of the idle list. The first
     /// connection ever added starts the arrival schedule, as a connection's
     /// first wakeup starts its own schedule under per-connection dispatch.
     pub fn push_idle(&mut self, connection_id: usize, current_time_ns: u64) {
         if self.idle.is_empty() {
             self.refresh(current_time_ns);
+            if self.cap_blocked {
+                self.cap_blocked = false;
+                if self.policy.intended_send_time().is_some_and(|t| t <= current_time_ns) {
+                    self.blocked_until_ns = Some(current_time_ns);
+                }
+            }
         }
         self.idle.push_back(connection_id);
     }
@@ -133,6 +165,8 @@ impl GroupDispatcher {
     pub fn anchor(&mut self, start_ns: u64) {
         self.policy.anchor(start_ns);
         self.idle.clear();
+        self.cap_blocked = false;
+        self.blocked_until_ns = None;
     }
 
     fn refresh(&mut self, current_time_ns: u64) {

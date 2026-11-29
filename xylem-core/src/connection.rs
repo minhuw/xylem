@@ -473,6 +473,12 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     max_requests_per_connection: Option<u64>,
     /// Measurement/warmup requests queued on the current underlying connection
     requests_sent_on_conn: u64,
+    /// Whether this connection stayed off the ready heap because it hit its
+    /// pending cap
+    cap_blocked: bool,
+    /// Timestamp when this connection left the cap-blocked state while an
+    /// arrival was already due
+    blocked_until_ns: Option<u64>,
 }
 
 impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
@@ -528,7 +534,16 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             reconnect_state: ReconnectState::Connected,
             max_requests_per_connection: None,
             requests_sent_on_conn: 0,
+            cap_blocked: false,
+            blocked_until_ns: None,
         }
+    }
+
+    /// Whether this connection is connected and at its pending request cap
+    fn is_at_pending_cap(&self) -> bool {
+        !self.closed
+            && matches!(self.reconnect_state, ReconnectState::Connected)
+            && self.pending_count() >= self.max_pending_requests
     }
 
     /// Check if this connection can accept more requests (or initiate a reconnect)
@@ -602,6 +617,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         self.unsent_one_way = 0;
         self.staged = false;
         self.requests_sent_on_conn = 0;
+        self.cap_blocked = false;
         self.reconnect_state = next_state;
     }
 
@@ -2513,47 +2529,65 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     where
         P: Protocol,
     {
-        if let Some(state) = self.connection_states.get_mut(&connection_id) {
-            // Don't add if already on heap (maintain invariant: no duplicates)
-            if state.is_on_heap() {
-                return false;
-            }
+        let Some(state) = self.connection_states.get_mut(&connection_id) else {
+            return false;
+        };
 
-            // Can't send (pipeline full or closed)
-            if !state.can_send() {
-                return false;
-            }
+        // Don't add if already on heap (maintain invariant: no duplicates)
+        if state.is_on_heap() {
+            return false;
+        }
 
-            // Check protocol readiness (e.g., handshake not done)
-            if !protocol.can_send(connection_id) {
-                return false;
+        // Can't send (pipeline full or closed)
+        if !state.can_send() {
+            if !self.preloading
+                && !state.in_setup
+                && state.is_at_pending_cap()
+                && !protocol.setup_pending(connection_id)
+            {
+                if let Some(dispatcher) = state.dispatcher {
+                    self.dispatchers[dispatcher].note_cap_full();
+                } else {
+                    state.cap_blocked = true;
+                }
             }
-            let current_time_ns = crate::timing::time_ns();
+            return false;
+        }
 
-            // Add to heap regardless of next_send_time
-            // - Connection setup or closed-loop (None): ready immediately
-            // - Rate-limited (Some(future)): will be popped when time arrives
-            state.in_setup = protocol.setup_pending(connection_id)
-                || (self.preloading && protocol.preload_pending(connection_id));
-            if self.preloading && !state.in_setup {
-                // Held until the measured run starts
-                return false;
-            }
-            if let (Some(dispatcher), false) = (state.dispatcher, state.in_setup) {
-                state.set_on_heap(true);
-                self.dispatchers[dispatcher].push_idle(connection_id, current_time_ns);
-                return true;
-            }
-            let next_send_time = if state.in_setup {
-                None
-            } else {
-                state.next_send_time(current_time_ns)
-            };
+        // Check protocol readiness (e.g., handshake not done)
+        if !protocol.can_send(connection_id) {
+            return false;
+        }
+        let current_time_ns = crate::timing::time_ns();
+
+        // Add to heap regardless of next_send_time
+        // - Connection setup or closed-loop (None): ready immediately
+        // - Rate-limited (Some(future)): will be popped when time arrives
+        state.in_setup = protocol.setup_pending(connection_id)
+            || (self.preloading && protocol.preload_pending(connection_id));
+        if self.preloading && !state.in_setup {
+            // Held until the measured run starts
+            return false;
+        }
+        if let (Some(dispatcher), false) = (state.dispatcher, state.in_setup) {
             state.set_on_heap(true);
-            self.ready_heap.push(connection_id, next_send_time);
+            self.dispatchers[dispatcher].push_idle(connection_id, current_time_ns);
             return true;
         }
-        false
+        let next_send_time = if state.in_setup {
+            None
+        } else {
+            let next_send_time = state.next_send_time(current_time_ns);
+            if std::mem::take(&mut state.cap_blocked)
+                && next_send_time.is_some_and(|t| t <= current_time_ns)
+            {
+                state.blocked_until_ns = Some(current_time_ns);
+            }
+            next_send_time
+        };
+        state.set_on_heap(true);
+        self.ready_heap.push(connection_id, next_send_time);
+        true
     }
 
     /// Get the next time when a connection is scheduled to send or refresh its policy
@@ -2596,7 +2630,28 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             state.policy.anchor(start_ns);
             state.set_on_heap(false);
             state.in_setup = false;
+            state.cap_blocked = false;
+            state.blocked_until_ns = None;
         }
+    }
+
+    /// Whether the arrival picked at `intended_ns` was delayed by the pending cap
+    pub(crate) fn is_pick_cap_blocked(&self, pick: Pick, intended_ns: u64) -> bool {
+        match pick.dispatcher {
+            Some(dispatcher) => self.dispatchers[dispatcher].is_arrival_cap_blocked(intended_ns),
+            None => self.get_state(pick.connection_id).is_some_and(|state| {
+                state.blocked_until_ns.is_some_and(|until| intended_ns <= until)
+            }),
+        }
+    }
+
+    /// Highest `pending_count()` currently observed across connections in the pool
+    pub(crate) fn max_current_pending_count(&self) -> usize {
+        self.connection_states
+            .values()
+            .map(ConnectionState::pending_count)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Stop measuring the open-loop requests still queued on every
@@ -2621,6 +2676,19 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// to the dispatcher as a whole. Consumes the schedules, so call it only
     /// once the connections stop sending.
     pub fn count_unsent(&mut self, end_ns: u64, cap: u64) -> Vec<(usize, usize, u64, bool)> {
+        self.count_unsent_with_cap(end_ns, cap)
+            .into_iter()
+            .map(|(group_id, connection_id, count, capped, _)| {
+                (group_id, connection_id, count, capped)
+            })
+            .collect()
+    }
+
+    pub(crate) fn count_unsent_with_cap(
+        &mut self,
+        end_ns: u64,
+        cap: u64,
+    ) -> Vec<(usize, usize, u64, bool, bool)> {
         let mut dispatcher_connections = vec![usize::MAX; self.dispatchers.len()];
         let mut unsent: Vec<_> = self
             .connection_states
@@ -2630,17 +2698,26 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                     let lowest = &mut dispatcher_connections[dispatcher];
                     *lowest = (*lowest).min(state.connection_id);
                 }
+                let cap_blocked = state.cap_blocked && !state.is_on_heap();
                 let (count, capped) = state.policy.count_intended_before(end_ns, cap);
-                (count > 0).then_some((state.group_id, state.connection_id, count, capped))
+                (count > 0).then_some((
+                    state.group_id,
+                    state.connection_id,
+                    count,
+                    capped,
+                    cap_blocked,
+                ))
             })
             .collect();
         for (dispatcher, connection_id) in self.dispatchers.iter_mut().zip(dispatcher_connections) {
+            let cap_blocked = dispatcher.is_cap_blocked();
             let (count, capped) = dispatcher.count_intended_before(end_ns, cap);
             if count > 0 {
-                unsent.push((dispatcher.group_id(), connection_id, count, capped));
+                unsent.push((dispatcher.group_id(), connection_id, count, capped, cap_blocked));
             }
         }
-        unsent.sort_unstable_by_key(|&(group_id, connection_id, _, _)| (group_id, connection_id));
+        unsent
+            .sort_unstable_by_key(|&(group_id, connection_id, _, _, _)| (group_id, connection_id));
         unsent
     }
 

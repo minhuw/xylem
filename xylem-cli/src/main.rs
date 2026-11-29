@@ -595,6 +595,12 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             })
             .collect();
 
+        struct WorkerDiagnostics {
+            send_lag: Option<output::WorkerSendLag>,
+            cap_blocked_sends: u64,
+            max_pending_depth: usize,
+        }
+
         // Helper function to wire the request dumper, request timeouts, error
         // handling, reconnect limits, busy polling and the setup timeout into
         // a created worker, run it from the shared start time, and return its
@@ -612,7 +618,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             idle_hold_barrier: Option<Arc<IdleHoldBarrier>>,
             measurement_hook: Option<Arc<MeasurementHook>>,
             start: StartTicket,
-        ) -> xylem_core::Result<(S, WorkerReport, Option<output::WorkerSendLag>)>
+        ) -> xylem_core::Result<(S, WorkerReport, WorkerDiagnostics)>
         where
             G: xylem_transport::ConnectionGroup,
             S: xylem_core::stats::StatsRecorder,
@@ -644,8 +650,12 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 .map(|report| output::NicClockCalibration::new(thread_idx, &report));
             let local_addrs = (thread_idx, worker.connection_local_addrs());
             let verification = worker.verification_reports();
-            let send_lag = worker.send_lag_summary().map(output::WorkerSendLag::from);
-            Ok((worker.into_stats(), (calibration, local_addrs, verification), send_lag))
+            let diag = WorkerDiagnostics {
+                send_lag: worker.send_lag_summary().map(output::WorkerSendLag::from),
+                cap_blocked_sends: worker.cap_blocked_sends(),
+                max_pending_depth: worker.max_pending_depth(),
+            };
+            Ok((worker.into_stats(), (calibration, local_addrs, verification), diag))
         }
 
         let idle_hold_barrier = idle_hold_barrier.clone();
@@ -858,8 +868,10 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 guard.disarm();
             }
         }
-        result.map(|(stats, report, send_lag)| {
-            worker_thread.send_lag = send_lag;
+        result.map(|(stats, report, diag)| {
+            worker_thread.send_lag = diag.send_lag;
+            worker_thread.cap_blocked_sends = diag.cap_blocked_sends;
+            worker_thread.max_pending_depth = diag.max_pending_depth;
             ((stats, report), worker_thread)
         })
     });

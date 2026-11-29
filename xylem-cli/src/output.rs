@@ -390,6 +390,14 @@ pub struct WorkerThread {
     /// sent no open-loop measurement requests
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_lag: Option<WorkerSendLag>,
+    /// Open-loop arrivals that found no connection with a free pipeline slot
+    /// (`pending_count == max_pending_per_connection`) when due; 0 for closed-loop
+    #[serde(default)]
+    pub cap_blocked_sends: u64,
+    /// Highest `pending_count()` observed on any connection of this thread
+    /// during the measurement window
+    #[serde(default)]
+    pub max_pending_depth: usize,
 }
 
 impl WorkerThread {
@@ -400,6 +408,8 @@ impl WorkerThread {
             memory_policy: policy.mode.to_string(),
             memory_nodes: policy.nodes,
             send_lag: None,
+            cap_blocked_sends: 0,
+            max_pending_depth: 0,
         }
     }
 }
