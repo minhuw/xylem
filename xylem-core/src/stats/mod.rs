@@ -22,6 +22,7 @@ pub use requests::{
 };
 pub use tuple_collector::{
     ConnectionStats, LatencyStorage, StatsEntry, StatsKey, TimeSeriesPoint, TupleStatsCollector,
+    MAX_PREALLOC_SAMPLES,
 };
 
 /// When a response recorded some time after its receive was received; see

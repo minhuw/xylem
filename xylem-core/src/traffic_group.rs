@@ -545,6 +545,54 @@ impl PolicyConfig {
             }
         })
     }
+
+    /// Upper-bound average arrival rate (requests/sec) over `duration` for
+    /// open-loop policies, used to preallocate per-thread sample buffers.
+    /// Returns `None` for closed-loop (rate depends on server speed).
+    pub fn expected_rate(&self, duration: std::time::Duration) -> Option<f64> {
+        let rate = match self {
+            PolicyConfig::ClosedLoop => return None,
+            PolicyConfig::FixedRate { rate, .. } | PolicyConfig::Poisson { rate, .. } => *rate,
+            PolicyConfig::Adaptive { initial_rate, max_rate, .. } => initial_rate.max(*max_rate),
+            PolicyConfig::Sinusoidal { base_rate, amplitude, .. } => base_rate + amplitude.abs(),
+            PolicyConfig::Ramp { start_rate, end_rate, .. } => start_rate.max(*end_rate),
+            PolicyConfig::Spike {
+                normal_rate, spike_rate, spike_duration, ..
+            } => {
+                let total = duration.as_secs_f64();
+                if total > 0.0 {
+                    let spike = spike_duration.as_secs_f64().min(total);
+                    (normal_rate * (total - spike) + spike_rate * spike) / total
+                } else {
+                    normal_rate.max(*spike_rate)
+                }
+            }
+            PolicyConfig::Sawtooth { min_rate, max_rate, .. } => min_rate.max(*max_rate),
+        };
+        (rate.is_finite() && rate > 0.0).then_some(rate)
+    }
+
+    /// Expected number of latency samples per worker thread over `duration`,
+    /// including 25% headroom plus a 4096-sample floor. Returns `None` for
+    /// policies without a configured rate (closed-loop) or non-positive totals.
+    pub fn expected_samples_per_thread(
+        &self,
+        duration: std::time::Duration,
+        threads: usize,
+    ) -> Option<usize> {
+        let rate = self.expected_rate(duration)?;
+        let per_thread = (rate / threads.max(1) as f64) * duration.as_secs_f64();
+        let raw = (per_thread * 1.25).ceil();
+        if !raw.is_finite() || raw <= 0.0 {
+            return None;
+        }
+        let count = if raw >= usize::MAX as f64 {
+            usize::MAX
+        } else {
+            raw as usize
+        };
+        Some(count.saturating_add(4096))
+    }
 }
 
 /// Pattern policies for connections `first, first + 1, ...` of `connections`.
@@ -1136,5 +1184,98 @@ mod tests {
         with_unknown["sampling_rate"] = 0.5.into();
         let error = serde_json::from_value::<TrafficGroupConfig>(with_unknown).unwrap_err();
         assert!(error.to_string().contains("unknown field `sampling_rate`"), "{error}");
+    }
+
+    #[test]
+    fn expected_rate_and_samples_per_thread_cover_all_policies() {
+        let dur = Duration::from_secs(10);
+
+        // Closed-loop has no configured rate.
+        let closed = PolicyConfig::ClosedLoop;
+        assert_eq!(closed.expected_rate(dur), None);
+        assert_eq!(closed.expected_samples_per_thread(dur, 4), None);
+
+        // FixedRate and Poisson use their configured rate.
+        let fixed = PolicyConfig::FixedRate {
+            rate: 80_000.0,
+            dispatch: Dispatch::Connection,
+        };
+        assert_eq!(fixed.expected_rate(dur), Some(80_000.0));
+        // (80_000 / 4) * 10 * 1.25 + 4096 = 250_000 + 4096
+        assert_eq!(fixed.expected_samples_per_thread(dur, 4), Some(254_096));
+        assert_eq!(fixed.expected_samples_per_thread(Duration::ZERO, 4), None);
+
+        let poisson = PolicyConfig::Poisson {
+            rate: 40_000.0,
+            dispatch: Dispatch::Group,
+        };
+        assert_eq!(poisson.expected_rate(dur), Some(40_000.0));
+        // (40_000 / 2) * 10 * 1.25 + 4096 = 250_000 + 4096
+        assert_eq!(poisson.expected_samples_per_thread(dur, 2), Some(254_096));
+        // threads == 0 clamps to 1
+        assert_eq!(poisson.expected_samples_per_thread(dur, 0), Some(504_096));
+
+        // Adaptive takes max(initial_rate, max_rate).
+        let adaptive = PolicyConfig::Adaptive {
+            initial_rate: 10_000.0,
+            target_latency_us: 500,
+            min_rate: 1_000.0,
+            max_rate: 50_000.0,
+            dispatch: Dispatch::Connection,
+        };
+        assert_eq!(adaptive.expected_rate(dur), Some(50_000.0));
+        assert_eq!(adaptive.expected_samples_per_thread(dur, 5), Some(129_096));
+
+        // Sinusoidal takes base_rate + |amplitude|.
+        let sinusoidal = PolicyConfig::Sinusoidal {
+            base_rate: 20_000.0,
+            amplitude: -5_000.0,
+            period: Duration::from_secs(5),
+            phase_shift: None,
+            dispatch: Dispatch::Connection,
+        };
+        assert_eq!(sinusoidal.expected_rate(dur), Some(25_000.0));
+        assert_eq!(sinusoidal.expected_samples_per_thread(dur, 1), Some(316_596));
+
+        // Ramp takes max(start_rate, end_rate).
+        let ramp = PolicyConfig::Ramp {
+            start_rate: 30_000.0,
+            end_rate: 10_000.0,
+            duration: Duration::from_secs(10),
+            dispatch: Dispatch::Connection,
+        };
+        assert_eq!(ramp.expected_rate(dur), Some(30_000.0));
+        assert_eq!(ramp.expected_samples_per_thread(dur, 3), Some(129_096));
+
+        // Spike computes time-weighted average over duration (or max when duration is zero).
+        let spike = PolicyConfig::Spike {
+            normal_rate: 10_000.0,
+            spike_rate: 90_000.0,
+            spike_start: Duration::from_secs(3),
+            spike_duration: Duration::from_secs(2),
+            dispatch: Dispatch::Connection,
+        };
+        // (10_000 * 8 + 90_000 * 2) / 10 = 26_000
+        assert_eq!(spike.expected_rate(dur), Some(26_000.0));
+        assert_eq!(spike.expected_rate(Duration::ZERO), Some(90_000.0));
+        assert_eq!(spike.expected_samples_per_thread(dur, 2), Some(166_596));
+
+        // Sawtooth takes max(min_rate, max_rate).
+        let sawtooth = PolicyConfig::Sawtooth {
+            min_rate: 5_000.0,
+            max_rate: 15_000.0,
+            period: Duration::from_secs(2),
+            dispatch: Dispatch::Connection,
+        };
+        assert_eq!(sawtooth.expected_rate(dur), Some(15_000.0));
+        assert_eq!(sawtooth.expected_samples_per_thread(dur, 1), Some(191_596));
+
+        // Non-positive or non-finite rates yield None.
+        let zero = PolicyConfig::FixedRate {
+            rate: 0.0,
+            dispatch: Dispatch::Connection,
+        };
+        assert_eq!(zero.expected_rate(dur), None);
+        assert_eq!(zero.expected_samples_per_thread(dur, 1), None);
     }
 }

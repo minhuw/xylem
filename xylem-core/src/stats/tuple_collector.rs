@@ -21,6 +21,24 @@ use xylem_common::FastHashMap;
 /// per-request path.
 const TDIGEST_BATCH_SIZE: usize = 1024;
 
+/// Maximum samples preallocated per `Reservoir` entry (16M × 8 B = 128 MiB).
+pub const MAX_PREALLOC_SAMPLES: usize = 16 * 1024 * 1024;
+
+fn preallocate_sample_buffer(count: usize) -> Vec<u64> {
+    let cap = count.min(MAX_PREALLOC_SAMPLES);
+    if cap == 0 {
+        return Vec::new();
+    }
+    // Pre-fault every page onto the calling thread's NUMA node before the
+    // measurement window starts, preventing both reallocs and minor page
+    // faults on the hot path. A non-zero fill defeats `calloc` / lazy zero
+    // pages, and `black_box` prevents dead-store elimination before `clear`.
+    let mut buf = vec![1u64; cap];
+    std::hint::black_box(buf.as_slice());
+    buf.clear();
+    buf
+}
+
 /// Composite key for statistics entries
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub struct StatsKey {
@@ -118,6 +136,11 @@ impl Reservoir {
             rate,
             seen: 0,
         }
+    }
+
+    fn with_samples(capacity: usize, rate: f64, samples: Vec<u64>) -> Self {
+        debug_assert!(samples.is_empty());
+        Self { samples, capacity, rate, seen: 0 }
     }
 
     /// Offer one latency; returns whether it passed the rate filter.
@@ -441,6 +464,16 @@ impl LatencyStorage {
         Self { quantiles, moments: Moments::default() }
     }
 
+    fn from_policy_with_samples(policy: &SamplingPolicy, samples: Option<Vec<u64>>) -> Self {
+        match (policy, samples) {
+            (SamplingPolicy::Unlimited, Some(samples)) => Self {
+                quantiles: Quantiles::Samples(Reservoir::with_samples(usize::MAX, 1.0, samples)),
+                moments: Moments::default(),
+            },
+            _ => Self::from_policy(policy),
+        }
+    }
+
     /// Storage like [`Self::from_policy`]'s whose memory grows with the
     /// latencies recorded: an HDR histogram keeps only its bins with a
     /// count. Its percentiles, counts and merges are those of the policy's
@@ -714,6 +747,15 @@ impl StatsEntry {
         }
     }
 
+    fn new_with_samples(policy: &SamplingPolicy, samples: Option<Vec<u64>>) -> Self {
+        Self {
+            request_count: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            latency: LatencyStorage::from_policy_with_samples(policy, samples),
+        }
+    }
+
     /// A new entry whose latency storage is
     /// [`LatencyStorage::compact_from_policy`]'s
     pub fn compact(policy: &SamplingPolicy) -> Self {
@@ -865,6 +907,13 @@ pub struct TupleStatsCollector {
     /// Without records and with a global policy that merges exactly, the
     /// global storage of every bucket
     global_total: Option<StatsEntry>,
+    /// Preallocated, pre-faulted sample buffers waiting for the first recorded
+    /// event of each `Unlimited` group total (kept separate so empty groups do
+    /// not appear in `group_totals` before recording)
+    reserved_group_samples: FastHashMap<usize, Vec<u64>>,
+    /// Preallocated, pre-faulted sample buffer waiting for the first recorded
+    /// event of an `Unlimited` global total
+    reserved_global_samples: Option<Vec<u64>>,
     /// Thread recorded in the keys of new entries; see [`Self::set_thread_id`].
     thread_id: usize,
     /// Room for the entries of the bucket it was made for, which no
@@ -922,6 +971,8 @@ impl TupleStatsCollector {
             keep_records: true,
             group_totals: FastHashMap::default(),
             global_total: None,
+            reserved_group_samples: FastHashMap::default(),
+            reserved_global_samples: None,
             thread_id: 0,
             next_bucket: None,
             sampling_policy,
@@ -999,6 +1050,80 @@ impl TupleStatsCollector {
         self.group_sampling_policies.get(&group_id).unwrap_or(&self.sampling_policy)
     }
 
+    /// Preallocate and pre-fault latency sample storage for `group_id` when
+    /// records are disabled and the group's policy is `Unlimited`.
+    /// Call after `set_keep_records` and `register_group_policy`, on the
+    /// worker thread, before the measurement window begins.
+    /// Returns the actual reserved sample capacity (capped at
+    /// [`MAX_PREALLOC_SAMPLES`]), or `0` if preallocation was skipped.
+    pub fn reserve_group_samples(&mut self, group_id: usize, expected_samples: usize) -> usize {
+        if self.keep_records || expected_samples == 0 {
+            return 0;
+        }
+        if matches!(self.get_group_policy(group_id), SamplingPolicy::Unlimited) {
+            let buf = preallocate_sample_buffer(expected_samples);
+            let cap = buf.capacity();
+            self.reserved_group_samples.insert(group_id, buf);
+            return cap;
+        }
+        0
+    }
+
+    /// Preallocate and pre-fault global latency sample storage when records
+    /// are disabled and the global sampling policy is `Unlimited`.
+    /// Call after `set_keep_records`, on the worker thread, before the
+    /// measurement window begins.
+    /// Returns the actual reserved sample capacity (capped at
+    /// [`MAX_PREALLOC_SAMPLES`]), or `0` if preallocation was skipped.
+    pub fn reserve_global_samples(&mut self, expected_samples: usize) -> usize {
+        if self.keep_records || expected_samples == 0 {
+            return 0;
+        }
+        if matches!(self.sampling_policy, SamplingPolicy::Unlimited) {
+            let buf = preallocate_sample_buffer(expected_samples);
+            let cap = buf.capacity();
+            self.reserved_global_samples = Some(buf);
+            return cap;
+        }
+        0
+    }
+
+    /// Unlimited totals that recorded more samples than were reserved for them.
+    ///
+    /// Each returned tuple is `(group_id, recorded, reserved)`, where `None`
+    /// denotes the global total and `Some(group_id)` denotes a group total.
+    pub fn sample_reservation_overflow(
+        &self,
+        reserved_global: usize,
+        reserved_groups: &[(usize, usize)],
+    ) -> Vec<(Option<usize>, usize, usize)> {
+        let unlimited_len = |entry: &StatsEntry| match &entry.latency.quantiles {
+            Quantiles::Samples(reservoir) if reservoir.capacity == usize::MAX => {
+                Some(reservoir.samples.len())
+            }
+            _ => None,
+        };
+        let mut overflows = Vec::new();
+        if reserved_global > 0 {
+            if let Some(recorded) = self.global_total.as_ref().and_then(unlimited_len) {
+                if recorded > reserved_global {
+                    overflows.push((None, recorded, reserved_global));
+                }
+            }
+        }
+        for &(group_id, reserved) in reserved_groups {
+            if reserved == 0 {
+                continue;
+            }
+            if let Some(recorded) = self.group_totals.get(&group_id).and_then(unlimited_len) {
+                if recorded > reserved {
+                    overflows.push((Some(group_id), recorded, reserved));
+                }
+            }
+        }
+        overflows
+    }
+
     /// Create both entries through one path, including when bytes arrive before latency.
     fn recording_entries(
         &mut self,
@@ -1021,6 +1146,8 @@ impl TupleStatsCollector {
             keep_records,
             group_totals,
             global_total,
+            reserved_group_samples,
+            reserved_global_samples,
             thread_id,
             next_bucket,
             sampling_policy,
@@ -1065,7 +1192,9 @@ impl TupleStatsCollector {
             (Some(&mut bucket.entries), Some(&mut bucket.global))
         };
         let entry = if group_in_total {
-            group_totals.entry(group_id).or_insert_with(|| StatsEntry::new(policy))
+            group_totals.entry(group_id).or_insert_with(|| {
+                StatsEntry::new_with_samples(policy, reserved_group_samples.remove(&group_id))
+            })
         } else {
             bucket_entries
                 .expect("the bucket holds the group's entries")
@@ -1073,7 +1202,9 @@ impl TupleStatsCollector {
                 .or_insert_with(|| StatsEntry::compact(policy))
         };
         let global = if global_in_total {
-            global_total.get_or_insert_with(|| StatsEntry::new(sampling_policy))
+            global_total.get_or_insert_with(|| {
+                StatsEntry::new_with_samples(sampling_policy, reserved_global_samples.take())
+            })
         } else {
             bucket_global
                 .expect("the bucket holds the global storage")
@@ -1599,6 +1730,8 @@ impl TupleStatsCollector {
             keep_records: first.keep_records,
             group_totals: FastHashMap::default(),
             global_total: None,
+            reserved_group_samples: FastHashMap::default(),
+            reserved_global_samples: None,
             thread_id: 0,
             next_bucket: None,
             sampling_policy: first.sampling_policy.clone(),
@@ -4100,5 +4233,138 @@ mod tests {
             format!("{:?}", without_percentiles(stats.clone())),
             format!("{:?}", without_percentiles(old.aggregate_by_group(d)[&group].clone())),
         );
+    }
+
+    #[test]
+    fn unlimited_reserved_samples_avoid_reallocation_and_preserve_empty_state() {
+        const COUNT: usize = 20_000;
+        let duration = Duration::from_secs(1);
+
+        let mut reserved =
+            TupleStatsCollector::with_start_time(SamplingPolicy::Unlimited, duration, 0);
+        reserved.set_keep_records(false);
+        reserved.register_group_policy(0, SamplingPolicy::Unlimited);
+        let reserved_group = reserved.reserve_group_samples(0, COUNT);
+        let reserved_global = reserved.reserve_global_samples(COUNT);
+        assert!(reserved_group >= COUNT);
+        assert!(reserved_global >= COUNT);
+
+        // Preallocation must not materialize empty totals before any record.
+        assert!(reserved.group_ids().is_empty());
+        assert!(reserved.aggregate_by_group(duration).is_empty());
+        assert!(reserved
+            .sample_reservation_overflow(reserved_global, &[(0, reserved_group)])
+            .is_empty());
+
+        let mut unreserved =
+            TupleStatsCollector::with_start_time(SamplingPolicy::Unlimited, duration, 0);
+        unreserved.set_keep_records(false);
+        unreserved.register_group_policy(0, SamplingPolicy::Unlimited);
+
+        let latency_at = |i: usize| Duration::from_nanos(1_000 + ((i as u64 * 37) % 5_000));
+
+        // Record first sample and capture buffer pointers + capacities.
+        reserved.record_latency(0, 0, latency_at(0));
+        unreserved.record_latency(0, 0, latency_at(0));
+
+        let sample_buf = |entry: &StatsEntry| match &entry.latency.quantiles {
+            Quantiles::Samples(reservoir) => {
+                (reservoir.samples.as_ptr(), reservoir.samples.capacity())
+            }
+            _ => panic!("expected Unlimited sample reservoir"),
+        };
+        let (group_ptr, group_cap) = sample_buf(&reserved.group_totals[&0]);
+        let (global_ptr, global_cap) = sample_buf(reserved.global_total.as_ref().unwrap());
+        assert!(group_cap >= COUNT);
+        assert!(global_cap >= COUNT);
+
+        for i in 1..COUNT {
+            let lat = latency_at(i);
+            reserved.record_latency(0, 0, lat);
+            unreserved.record_latency(0, 0, lat);
+        }
+
+        // Zero reallocations across all COUNT samples.
+        assert_eq!(sample_buf(&reserved.group_totals[&0]), (group_ptr, group_cap));
+        assert_eq!(sample_buf(reserved.global_total.as_ref().unwrap()), (global_ptr, global_cap));
+        assert!(reserved
+            .sample_reservation_overflow(reserved_global, &[(0, reserved_group)])
+            .is_empty());
+
+        // Percentiles and moments match the unreserved collector bit-for-bit.
+        let assert_stats_eq = |a: &AggregatedStats, b: &AggregatedStats| {
+            assert_eq!(a.latency_p50, b.latency_p50);
+            assert_eq!(a.latency_p95, b.latency_p95);
+            assert_eq!(a.latency_p99, b.latency_p99);
+            assert_eq!(a.latency_p999, b.latency_p999);
+            assert_eq!(a.latency_p9999, b.latency_p9999);
+            assert_eq!(a.latency_p99999, b.latency_p99999);
+            assert_eq!(a.mean_latency, b.mean_latency);
+            assert_eq!(a.min_latency, b.min_latency);
+            assert_eq!(a.max_latency, b.max_latency);
+            assert_eq!(a.std_dev, b.std_dev);
+            assert_eq!(a.total_requests, b.total_requests);
+            assert_eq!(a.latency_sample_count, b.latency_sample_count);
+            assert_eq!(a.percentile_sample_count, b.percentile_sample_count);
+        };
+        assert_stats_eq(
+            &reserved.aggregate_global(duration),
+            &unreserved.aggregate_global(duration),
+        );
+        assert_stats_eq(
+            &reserved.aggregate_by_group(duration)[&0],
+            &unreserved.aggregate_by_group(duration)[&0],
+        );
+
+        // Recording past the reserved capacity is flagged by sample_reservation_overflow.
+        reserved.record_latency(0, 0, latency_at(COUNT));
+        assert_eq!(
+            reserved.sample_reservation_overflow(reserved_global, &[(0, reserved_group)]),
+            vec![(None, COUNT + 1, reserved_global), (Some(0), COUNT + 1, reserved_group)]
+        );
+    }
+
+    #[test]
+    fn reserve_samples_caps_at_max_prealloc_and_ignores_non_unlimited_or_keep_records() {
+        let duration = Duration::from_secs(1);
+
+        // keep_records = true must never preallocate.
+        let mut with_records =
+            TupleStatsCollector::with_start_time(SamplingPolicy::Unlimited, duration, 0);
+        with_records.set_keep_records(true);
+        with_records.register_group_policy(0, SamplingPolicy::Unlimited);
+        assert_eq!(with_records.reserve_group_samples(0, 10_000), 0);
+        assert_eq!(with_records.reserve_global_samples(10_000), 0);
+        assert!(with_records.reserved_group_samples.is_empty());
+        assert!(with_records.reserved_global_samples.is_none());
+
+        // Non-Unlimited policies must never preallocate.
+        for policy in [
+            SamplingPolicy::None,
+            SamplingPolicy::Limited { max_samples: 1000, rate: 1.0 },
+            SamplingPolicy::HdrHistogram { sigfigs: 3, max_value_us: None },
+        ] {
+            let mut collector = TupleStatsCollector::with_start_time(policy.clone(), duration, 0);
+            collector.set_keep_records(false);
+            collector.register_group_policy(0, policy);
+            assert_eq!(collector.reserve_group_samples(0, 10_000), 0);
+            assert_eq!(collector.reserve_global_samples(10_000), 0);
+            assert!(collector.reserved_group_samples.is_empty());
+            assert!(collector.reserved_global_samples.is_none());
+        }
+
+        // Zero expected samples does not allocate.
+        let mut zero = TupleStatsCollector::with_start_time(SamplingPolicy::Unlimited, duration, 0);
+        zero.set_keep_records(false);
+        zero.register_group_policy(0, SamplingPolicy::Unlimited);
+        assert_eq!(zero.reserve_group_samples(0, 0), 0);
+        assert_eq!(zero.reserve_global_samples(0), 0);
+        assert!(zero.reserved_group_samples.is_empty());
+        assert!(zero.reserved_global_samples.is_none());
+
+        // preallocate_sample_buffer caps at MAX_PREALLOC_SAMPLES.
+        let capped = preallocate_sample_buffer(MAX_PREALLOC_SAMPLES + 1_024);
+        assert!(capped.is_empty());
+        assert_eq!(capped.capacity(), MAX_PREALLOC_SAMPLES);
     }
 }

@@ -488,6 +488,42 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             stats.register_group_policy(*group_id, group_policy.clone());
         }
 
+        // Preallocate and pre-fault Unlimited latency sample buffers on this
+        // worker thread (with numa_membind already active) before the start barrier.
+        let mut reserved_global: usize = 0;
+        let mut reserved_groups: Vec<(usize, usize)> = Vec::new();
+        if let Some(duration) = config_for_worker.experiment.duration {
+            let mut group_expected: std::collections::BTreeMap<usize, usize> =
+                std::collections::BTreeMap::new();
+            let mut global_expected: usize = 0;
+            for (group_id, group_meta) in groups_for_thread.iter() {
+                let group_config = &config_for_worker.traffic_groups[*group_id];
+                if let Some(expected) = group_config
+                    .traffic_policy
+                    .expected_samples_per_thread(duration, group_meta.threads.len())
+                {
+                    let entry = group_expected.entry(*group_id).or_insert(0);
+                    *entry = entry.saturating_add(expected);
+                    global_expected = global_expected.saturating_add(expected);
+                }
+            }
+            for (group_id, expected) in group_expected {
+                let reserved = stats.reserve_group_samples(group_id, expected);
+                if reserved > 0 {
+                    reserved_groups.push((group_id, reserved));
+                }
+            }
+            if global_expected > 0 {
+                reserved_global = stats.reserve_global_samples(global_expected);
+            }
+            if reserved_global > 0 || !reserved_groups.is_empty() {
+                tracing::info!(
+                    "Thread {thread_idx}: preallocated unlimited latency samples \
+                     (global={reserved_global}, groups={reserved_groups:?})"
+                );
+            }
+        }
+
         // Build group configurations for multi-group worker
         let mut groups_config = Vec::new();
         // Get transport from first group on this thread (validation ensures all groups use same transport)
@@ -871,6 +907,18 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             }
         }
         result.map(|(stats, report, diag)| {
+            for (group_id, recorded, reserved) in
+                stats.sample_reservation_overflow(reserved_global, &reserved_groups)
+            {
+                let scope = match group_id {
+                    Some(id) => format!("group:{id}"),
+                    None => "global".to_string(),
+                };
+                tracing::warn!(
+                    "Thread {thread_idx}: unlimited latency samples outgrew preallocation \
+                     (scope={scope}, recorded={recorded}, reserved={reserved})"
+                );
+            }
             worker_thread.send_lag = diag.send_lag;
             worker_thread.cap_blocked_sends = diag.cap_blocked_sends;
             worker_thread.write_blocked_sends = diag.write_blocked_sends;
