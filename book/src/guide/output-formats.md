@@ -374,6 +374,13 @@ worker:
   `"preferred_many"` or `"weighted_interleave"`).
 - `memory_nodes`: the nodes the policy allocates from, ascending; empty for
   `"none"` and `"local"`.
+- `send_lag` (optional): present when the thread sent at least one open-loop
+  measurement request (omitted for closed-loop threads), with:
+  - `max_us`: maximum send lag observed on this thread, in microseconds.
+  - `max_at_unix_us` (optional): Unix timestamp in microseconds when `max_us`
+    occurred; omitted if the wall clock was unavailable or invalid.
+  - `late_sends_per_sec`: count of late sends (`lag > 100 µs`) in each
+    1-second bucket from the start of the measurement window.
 
 Results written before this field existed read as an empty list.
 

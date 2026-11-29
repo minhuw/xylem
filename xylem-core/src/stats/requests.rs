@@ -200,6 +200,19 @@ pub struct SendLagSummary {
     pub max: Option<Duration>,
 }
 
+/// Per-worker-thread open-loop send-lag diagnostics over the measurement window
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSendLagSummary {
+    /// Maximum send lag observed on this thread
+    pub max: Duration,
+    /// Unix timestamp in microseconds when `max` occurred, if the wall clock
+    /// was available and valid
+    pub max_at_unix_us: Option<u64>,
+    /// Count of late sends (`lag > LATE_SEND_THRESHOLD`) in each 1-second
+    /// bucket from the start of the measurement window
+    pub late_sends_per_sec: Vec<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

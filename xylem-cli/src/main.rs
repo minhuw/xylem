@@ -430,7 +430,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         // reaching idle_hold, so peers waiting at the barrier unblock cleanly.
         let mut idle_hold_guard = idle_hold_barrier.as_ref().map(IdleHoldBarrier::guard);
         // Pinned and, with experiment.numa_membind, bound already
-        let worker_thread = output::WorkerThread::new(
+        let mut worker_thread = output::WorkerThread::new(
             thread_idx,
             xylem_core::threading::memory_policy().map_err(|e| {
                 anyhow::anyhow!("Cannot read thread {thread_idx}'s memory policy: {e}")
@@ -612,7 +612,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             idle_hold_barrier: Option<Arc<IdleHoldBarrier>>,
             measurement_hook: Option<Arc<MeasurementHook>>,
             start: StartTicket,
-        ) -> xylem_core::Result<(S, WorkerReport)>
+        ) -> xylem_core::Result<(S, WorkerReport, Option<output::WorkerSendLag>)>
         where
             G: xylem_transport::ConnectionGroup,
             S: xylem_core::stats::StatsRecorder,
@@ -644,7 +644,8 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 .map(|report| output::NicClockCalibration::new(thread_idx, &report));
             let local_addrs = (thread_idx, worker.connection_local_addrs());
             let verification = worker.verification_reports();
-            Ok((worker.into_stats(), (calibration, local_addrs, verification)))
+            let send_lag = worker.send_lag_summary().map(output::WorkerSendLag::from);
+            Ok((worker.into_stats(), (calibration, local_addrs, verification), send_lag))
         }
 
         let idle_hold_barrier = idle_hold_barrier.clone();
@@ -857,7 +858,10 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 guard.disarm();
             }
         }
-        result.map(|report| (report, worker_thread))
+        result.map(|(stats, report, send_lag)| {
+            worker_thread.send_lag = send_lag;
+            ((stats, report), worker_thread)
+        })
     });
 
     let results = match run_result {

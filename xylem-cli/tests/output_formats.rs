@@ -1026,3 +1026,153 @@ fn file_formats_fail_after_the_summary_when_the_directory_is_missing() {
         assert_eq!(file_names(dir.path()), Vec::<String>::new(), "{format}");
     }
 }
+
+fn echo_socket(mut socket: std::net::TcpStream, first_delay: Duration) {
+    socket.set_nonblocking(false).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buf = [0; 4096];
+    let mut delayed = first_delay.is_zero();
+    loop {
+        let n = match socket.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(error) => panic!("read: {error}"),
+        };
+        if !delayed {
+            std::thread::sleep(first_delay);
+            delayed = true;
+        }
+        if socket.write_all(&buf[..n]).is_err() {
+            break;
+        }
+    }
+}
+
+/// Echo every byte of `connections` accepted connections back, sleeping
+/// `first_delay` before answering each connection's first read.
+fn serve_echo_connections(
+    listener: TcpListener,
+    connections: usize,
+    first_delay: Duration,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut handles = Vec::with_capacity(connections);
+        for _ in 0..connections {
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "CLI did not connect");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept: {error}"),
+                }
+            };
+            handles.push(std::thread::spawn(move || echo_socket(socket, first_delay)));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    })
+}
+
+#[test]
+fn open_loop_json_exports_per_worker_send_lag() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = listener.local_addr().unwrap().to_string();
+    listener.set_nonblocking(true).unwrap();
+    let server = serve_echo_connections(listener, 2, Duration::from_millis(5));
+
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile.toml");
+    let output_file = dir.path().join("results");
+    let config = serde_json::json!({
+        "experiment": {
+            "name": "open-loop-send-lag",
+            "duration": "1s",
+            "seed": 7
+        },
+        "traffic_groups": [{
+            "name": "echo",
+            "threads": [0, 1],
+            "connections_per_thread": 1,
+            "max_pending_per_connection": 1,
+            "target": target,
+            "protocol": "xylem-echo",
+            "traffic_policy": { "type": "fixed-rate", "rate": 2000.0 }
+        }],
+        "validity": { "skip": ["late_sends", "unsent"] },
+        "output": { "format": "json", "file": output_file }
+    });
+    std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
+        .arg("-P")
+        .arg(&profile)
+        .env("RUST_LOG", "off")
+        .output()
+        .unwrap();
+    if server.join().is_err() {
+        panic!("echo server failed; CLI stderr: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    assert_success(&output);
+
+    let json_path = dir.path().join("results.json");
+    let text = std::fs::read_to_string(&json_path).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+
+    let global_max_us = json["global"]["send_lag"]["max_us"]
+        .as_f64()
+        .expect("open-loop global.send_lag.max_us");
+    let global_late_sends = json["global"]["requests"]["late_sends"]
+        .as_u64()
+        .expect("global.requests.late_sends");
+    assert!(global_late_sends > 0, "expected induced late sends: {text}");
+
+    let load_loop_start = json["experiment"]
+        .get("actual_load_loop_start_unix_us")
+        .and_then(|v| v.as_u64());
+    let load_loop_end =
+        json["experiment"].get("actual_load_loop_end_unix_us").and_then(|v| v.as_u64());
+
+    let threads = json["worker_threads"].as_array().expect("worker_threads array");
+    assert_eq!(threads.len(), 2, "{threads:?}");
+
+    let mut max_worker_lag_us = 0.0_f64;
+    let mut total_worker_late_sends = 0_u64;
+    for (idx, thread) in threads.iter().enumerate() {
+        assert_eq!(thread["thread_id"].as_u64(), Some(idx as u64));
+        let send_lag = thread.get("send_lag").expect("worker_threads[].send_lag must be present");
+        let max_us = send_lag["max_us"].as_f64().expect("send_lag.max_us");
+        assert!(max_us >= 0.0, "negative max_us: {send_lag}");
+        max_worker_lag_us = max_worker_lag_us.max(max_us);
+
+        if let (Some(start), Some(end)) = (load_loop_start, load_loop_end) {
+            let max_at = send_lag["max_at_unix_us"]
+                .as_u64()
+                .expect("send_lag.max_at_unix_us when wall clock is valid");
+            assert!(
+                start <= max_at && max_at <= end,
+                "max_at_unix_us={max_at} outside [{start}, {end}]"
+            );
+        }
+
+        let per_sec = send_lag["late_sends_per_sec"]
+            .as_array()
+            .expect("send_lag.late_sends_per_sec array");
+        assert!(!per_sec.is_empty(), "expected non-empty late_sends_per_sec: {send_lag}");
+        let worker_late: u64 = per_sec.iter().map(|v| v.as_u64().expect("u64 bucket count")).sum();
+        total_worker_late_sends += worker_late;
+    }
+
+    assert!(
+        (max_worker_lag_us - global_max_us).abs() < 1e-6,
+        "worker max {max_worker_lag_us} != global max {global_max_us}"
+    );
+    assert_eq!(
+        total_worker_late_sends, global_late_sends,
+        "sum of per-worker late_sends_per_sec != global.requests.late_sends"
+    );
+}

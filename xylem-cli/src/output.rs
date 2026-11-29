@@ -16,7 +16,7 @@ use std::time::Duration;
 use xylem_common::{VerificationMismatch, VerificationReport};
 use xylem_core::stats::{
     AggregatedStats, BreakdownClock, BreakdownSummary, PartSummary, RequestCounts, SendLagSummary,
-    SplitMissCounts, TupleStatsCollector, LATE_SEND_THRESHOLD,
+    SplitMissCounts, TupleStatsCollector, WorkerSendLagSummary, LATE_SEND_THRESHOLD,
 };
 use xylem_core::traffic_group::Dispatch;
 
@@ -352,8 +352,31 @@ pub struct DetailedExperimentResults {
     pub worker_threads: Vec<WorkerThread>,
 }
 
+/// Per-worker-thread open-loop send-lag diagnostics
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerSendLag {
+    /// Maximum send lag observed on this thread, in microseconds
+    pub max_us: f64,
+    /// Unix timestamp in microseconds when `max_us` occurred
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_at_unix_us: Option<u64>,
+    /// Count of late sends (`lag > LATE_SEND_THRESHOLD`) in each 1-second
+    /// bucket from the start of the measurement window
+    pub late_sends_per_sec: Vec<u64>,
+}
+
+impl From<WorkerSendLagSummary> for WorkerSendLag {
+    fn from(summary: WorkerSendLagSummary) -> Self {
+        Self {
+            max_us: micros(summary.max),
+            max_at_unix_us: summary.max_at_unix_us,
+            late_sends_per_sec: summary.late_sends_per_sec,
+        }
+    }
+}
+
 /// One worker thread of the run
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerThread {
     pub thread_id: usize,
     /// The thread's NUMA memory policy, read once it was pinned: "bind"
@@ -363,6 +386,10 @@ pub struct WorkerThread {
     pub memory_policy: String,
     /// The nodes the policy allocates from; empty for "none"
     pub memory_nodes: Vec<usize>,
+    /// Open-loop send-lag diagnostics for this thread; omitted when the thread
+    /// sent no open-loop measurement requests
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_lag: Option<WorkerSendLag>,
 }
 
 impl WorkerThread {
@@ -372,6 +399,7 @@ impl WorkerThread {
             thread_id,
             memory_policy: policy.mode.to_string(),
             memory_nodes: policy.nodes,
+            send_lag: None,
         }
     }
 }

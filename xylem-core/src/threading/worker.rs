@@ -99,6 +99,119 @@ enum ReconnectStep {
     Closed,
 }
 
+/// Per-worker-thread open-loop send-lag diagnostics over the measurement window
+#[derive(Default)]
+struct ThreadSendLagTracker {
+    /// Monotonic start of the measurement window (`timing::time_ns()`)
+    measure_start_ns: u64,
+    /// Validated `(actual_start_us, anchor_mono_ns)` wall-clock anchor for
+    /// converting monotonic timestamps inside the measurement window to Unix µs
+    wall_anchor: Option<(u64, u64)>,
+    /// Number of open-loop measured sends observed on this thread
+    count: u64,
+    /// Maximum send lag observed on this thread, in nanoseconds
+    max_ns: u64,
+    /// Monotonic timestamp (`timing::time_ns()`) when `max_ns` occurred
+    max_at_ns: Option<u64>,
+    /// Count of late sends (`lag > LATE_SEND_THRESHOLD`) in each 1-second
+    /// bucket from `measure_start_ns`
+    late_sends_per_sec: Vec<u64>,
+    /// Number of 1-second buckets covering the measurement window
+    measure_window_secs: usize,
+}
+
+impl ThreadSendLagTracker {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+    fn start(&mut self, measure_start_ns: u64, duration: Option<Duration>) {
+        self.measure_start_ns = measure_start_ns;
+        self.wall_anchor = None;
+        self.count = 0;
+        self.max_ns = 0;
+        self.max_at_ns = None;
+        self.measure_window_secs = 0;
+        self.late_sends_per_sec.clear();
+        if let Some(duration) = duration {
+            let initial_secs = (duration.as_nanos().saturating_add(999_999_999) / 1_000_000_000)
+                .min(86_400) as usize;
+            self.late_sends_per_sec.resize(initial_secs, 0);
+        }
+    }
+
+    fn set_wall_anchor(&mut self, wall_anchor_raw: Option<(u64, u64)>, actual_end_us: Option<u64>) {
+        self.wall_anchor = match (wall_anchor_raw, actual_end_us) {
+            (Some((start_us, anchor_ns)), Some(end_us))
+                if start_us <= end_us && end_us <= Self::MAX_SAFE_INTEGER =>
+            {
+                Some((start_us, anchor_ns))
+            }
+            _ => None,
+        };
+    }
+
+    fn set_measure_window_end(&mut self, actual_end_ns: u64) {
+        self.measure_window_secs = ((actual_end_ns.saturating_sub(self.measure_start_ns))
+            .saturating_add(999_999_999)
+            / 1_000_000_000)
+            .max(1) as usize;
+    }
+
+    #[inline]
+    fn record(&mut self, lag: Option<Duration>, sent_ns: Option<u64>) {
+        let Some(lag) = lag else {
+            return;
+        };
+        let lag_ns = lag.as_nanos().min(u64::MAX as u128) as u64;
+        if self.count == 0 || lag_ns > self.max_ns {
+            self.max_ns = lag_ns;
+            self.max_at_ns = sent_ns;
+        }
+        self.count += 1;
+        if lag > crate::stats::LATE_SEND_THRESHOLD {
+            let sec =
+                sent_ns.unwrap_or(self.measure_start_ns).saturating_sub(self.measure_start_ns)
+                    / 1_000_000_000;
+            let sec = sec as usize;
+            if sec >= self.late_sends_per_sec.len() {
+                self.late_sends_per_sec.resize(sec + 1, 0);
+            }
+            self.late_sends_per_sec[sec] += 1;
+        }
+    }
+
+    fn summary(&self) -> Option<crate::stats::WorkerSendLagSummary> {
+        if self.count == 0 {
+            return None;
+        }
+        let max_at_unix_us = match (self.wall_anchor, self.max_at_ns) {
+            (Some((start_us, anchor_ns)), Some(at_ns)) => {
+                let unix_us = if at_ns >= anchor_ns {
+                    start_us.checked_add((at_ns - anchor_ns) / 1_000)
+                } else {
+                    start_us.checked_sub((anchor_ns - at_ns) / 1_000)
+                };
+                unix_us.filter(|&u| u <= Self::MAX_SAFE_INTEGER)
+            }
+            _ => None,
+        };
+        let mut late_sends_per_sec = self.late_sends_per_sec.clone();
+        if late_sends_per_sec.len() < self.measure_window_secs {
+            late_sends_per_sec.resize(self.measure_window_secs, 0);
+        } else {
+            while late_sends_per_sec.len() > self.measure_window_secs
+                && late_sends_per_sec.last() == Some(&0)
+            {
+                late_sends_per_sec.pop();
+            }
+        }
+        Some(crate::stats::WorkerSendLagSummary {
+            max: Duration::from_nanos(self.max_ns),
+            max_at_unix_us,
+            late_sends_per_sec,
+        })
+    }
+}
+
 /// Worker with connection pooling and request pipelining
 ///
 /// Uses `ConnectionGroup` internally for efficient I/O multiplexing.
@@ -157,6 +270,8 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     /// True when no fixed duration bounds the measurement loop (stops once
     /// every protocol reports `is_done()` and all writes/responses are drained)
     unbounded_duration: bool,
+    /// Per-thread open-loop send-lag tracker over the measurement window
+    send_lag: ThreadSendLagTracker,
 }
 
 impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
@@ -262,6 +377,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             idle_hold_barrier: None,
             measurement_hook: None,
             unbounded_duration: false,
+            send_lag: ThreadSendLagTracker::default(),
         }
     }
 
@@ -535,7 +651,14 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         }
 
         self.stats.start_measurement(measure_start_ns);
+        let t0 = timing::time_ns();
         let actual_start_us = wall_clock_us();
+        let t1 = timing::time_ns();
+        let anchor_mono_ns = t0 + t1.saturating_sub(t0) / 2;
+        let wall_anchor_raw = actual_start_us.map(|start_us| (start_us, anchor_mono_ns));
+
+        self.send_lag
+            .start(measure_start_ns, (!self.unbounded_duration).then_some(self.config.duration));
 
         let end_ns = if self.unbounded_duration {
             u64::MAX
@@ -608,9 +731,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         };
         let actual_end_us = wall_clock_us();
         self.stats.record_actual_load_loop_samples(actual_start_us, actual_end_us);
+        self.send_lag.set_wall_anchor(wall_anchor_raw, actual_end_us);
         loop_result?;
         let now_closed_ns = timing::time_ns();
         let actual_end_ns = if stopped_early { now_closed_ns } else { end_ns };
+        self.send_lag.set_measure_window_end(actual_end_ns);
         self.window_closed_ns = Some(now_closed_ns);
         self.stats.end_measurement(actual_end_ns);
         self.record_unsent(actual_end_ns);
@@ -1058,6 +1183,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 if sent.measured {
                     self.stats.record_tx_bytes(sent.group_id, sent.connection_id, sent.bytes);
                     self.stats.record_sent(sent.group_id, sent.connection_id, sent.lag);
+                    self.send_lag.record(sent.lag, sent.sent_ns);
                 }
             } else {
                 if sent.measured && !self.in_warmup && self.window_closed_ns.is_none() {
@@ -1729,6 +1855,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             .collect();
         reports.sort_by_key(|(group_id, _)| *group_id);
         reports
+    }
+
+    /// Per-worker-thread open-loop send-lag diagnostics over the measurement
+    /// window; `None` when no open-loop measurement request was sent
+    pub fn send_lag_summary(&self) -> Option<crate::stats::WorkerSendLagSummary> {
+        self.send_lag.summary()
     }
 }
 
@@ -5377,5 +5509,161 @@ mod tests {
         );
         assert_eq!(start_count.load(Ordering::SeqCst), 1);
         assert_eq!(end_count.load(Ordering::SeqCst), 0, "on_end must not fire if on_start fails");
+    }
+
+    #[test]
+    fn send_lag_summary_is_none_for_closed_loop() {
+        let factory = FakeFactory::default();
+        let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+        worker.config.duration = Duration::from_millis(10);
+        worker.run().unwrap();
+        assert!(worker.stats.request_counts_global().sent > 0);
+        assert_eq!(worker.send_lag_summary(), None);
+    }
+
+    #[test]
+    fn send_lag_summary_tracks_max_timestamp_and_invalid_wall_clock() {
+        // Anchor a fresh schedule, then stall in the measurement start hook so the
+        // first arrivals go out >= 5ms late (> 100 us) right after the wall anchor.
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().live_timestamps = true;
+        let mut worker =
+            fake_worker(&factory, 32, Box::new(UniformPolicyScheduler::fixed_rate(1_000.0)));
+        worker.config.duration = Duration::from_millis(40);
+        let hook = Arc::new(MeasurementHook::new(
+            1,
+            || {
+                thread::sleep(Duration::from_millis(5));
+                Ok(())
+            },
+            || {},
+        ));
+        worker.set_measurement_hook(Some(hook));
+        let start = timing::time_ns() + 1_000_000;
+        worker.run_at(start).unwrap();
+
+        let summary = worker.send_lag_summary().expect("open-loop run produces send_lag summary");
+        let stats_max = worker.stats.send_lag_global().max.expect("open-loop max lag");
+        assert_eq!(summary.max, stats_max);
+        assert!(summary.max >= Duration::from_millis(4), "max={:?}", summary.max);
+
+        let (actual_start_us, actual_end_us) =
+            worker.stats.actual_load_loop_unix_us().expect("valid wall clock");
+        let max_at = summary.max_at_unix_us.expect("valid max_at_unix_us");
+        assert!(
+            actual_start_us <= max_at && max_at <= actual_end_us,
+            "max_at={max_at} not in [{actual_start_us}, {actual_end_us}]"
+        );
+        let late_total: u64 = summary.late_sends_per_sec.iter().sum();
+        assert!(late_total > 0);
+        assert_eq!(late_total, worker.stats.request_counts_global().late_sends);
+        assert_eq!(summary.late_sends_per_sec.len(), 1);
+
+        // Missing, reversed, or overflowing wall-clock samples omit max_at_unix_us.
+        for (start_sample, end_sample) in [
+            (None, Some(200)),
+            (Some(100), None),
+            (Some(200), Some(100)),
+            (Some(100), Some(1 << 53)),
+        ] {
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().live_timestamps = true;
+            let mut worker =
+                fake_worker(&factory, 16, Box::new(UniformPolicyScheduler::fixed_rate(1_000.0)));
+            worker.config.duration = Duration::from_millis(20);
+            let hook = Arc::new(MeasurementHook::new(
+                1,
+                || {
+                    thread::sleep(Duration::from_millis(3));
+                    Ok(())
+                },
+                || {},
+            ));
+            worker.set_measurement_hook(Some(hook));
+            let mut samples = [start_sample, end_sample].into_iter();
+            let start = timing::time_ns() + 1_000_000;
+            worker
+                .run_at_with_clock(start, None, || samples.next().expect("sampled twice"))
+                .unwrap();
+            let summary = worker.send_lag_summary().expect("open-loop summary");
+            assert_eq!(summary.max, worker.stats.send_lag_global().max.unwrap());
+            assert_eq!(
+                summary.max_at_unix_us, None,
+                "invalid wall clock ({start_sample:?}, {end_sample:?}) must yield None"
+            );
+            assert_eq!(
+                summary.late_sends_per_sec.iter().sum::<u64>(),
+                worker.stats.request_counts_global().late_sends
+            );
+        }
+    }
+
+    #[test]
+    fn send_lag_summary_buckets_late_sends_by_second() {
+        // Second 0: stall 5ms before loop starts -> late sends land in bucket 0.
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().live_timestamps = true;
+        let mut worker =
+            fake_worker(&factory, 32, Box::new(UniformPolicyScheduler::fixed_rate(500.0)));
+        worker.config.duration = Duration::from_millis(30);
+        let hook = Arc::new(MeasurementHook::new(
+            1,
+            || {
+                thread::sleep(Duration::from_millis(5));
+                Ok(())
+            },
+            || {},
+        ));
+        worker.set_measurement_hook(Some(hook));
+        worker.run_at(timing::time_ns() + 1_000_000).unwrap();
+        let sec0 = worker.send_lag_summary().unwrap();
+        assert_eq!(sec0.late_sends_per_sec.len(), 1);
+        assert!(sec0.late_sends_per_sec[0] > 0);
+        assert_eq!(sec0.late_sends_per_sec[0], worker.stats.request_counts_global().late_sends);
+
+        // Second 1: stall 1.05s before loop starts with duration 1.15s -> all backlogged
+        // late sends occur at elapsed >= 1.05s (bucket 1), leaving bucket 0 at 0.
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().live_timestamps = true;
+        let mut worker =
+            fake_worker(&factory, 32, Box::new(UniformPolicyScheduler::fixed_rate(10.0)));
+        worker.config.duration = Duration::from_millis(1_150);
+        let hook = Arc::new(MeasurementHook::new(
+            1,
+            || {
+                thread::sleep(Duration::from_millis(1_050));
+                Ok(())
+            },
+            || {},
+        ));
+        worker.set_measurement_hook(Some(hook));
+        worker.run_at(timing::time_ns() + 1_000_000).unwrap();
+        let sec1 = worker.send_lag_summary().unwrap();
+        assert_eq!(sec1.late_sends_per_sec.len(), 2, "{:?}", sec1.late_sends_per_sec);
+        assert_eq!(sec1.late_sends_per_sec[0], 0, "{:?}", sec1.late_sends_per_sec);
+        assert!(sec1.late_sends_per_sec[1] > 0, "{:?}", sec1.late_sends_per_sec);
+        assert_eq!(
+            sec1.late_sends_per_sec.iter().sum::<u64>(),
+            worker.stats.request_counts_global().late_sends
+        );
+
+        // Early stop trims pre-allocated trailing zero buckets to actual window length
+        // while preserving any non-zero late sends.
+        let mut tracker = ThreadSendLagTracker::default();
+        let epoch_ns = 10_000_000_000_u64;
+        tracker.start(epoch_ns, Some(Duration::from_secs(10)));
+        tracker
+            .set_wall_anchor(Some((1_700_000_000_000_000, epoch_ns)), Some(1_700_000_002_000_000));
+        // On-time send in sec 0 (not late)
+        tracker.record(Some(crate::stats::LATE_SEND_THRESHOLD), Some(epoch_ns + 100_000_000));
+        // Two late sends in sec 0, one late send (the max) in sec 1
+        tracker.record(Some(Duration::from_micros(250)), Some(epoch_ns + 200_000_000));
+        tracker.record(Some(Duration::from_micros(300)), Some(epoch_ns + 999_999_999));
+        tracker.record(Some(Duration::from_micros(5_000)), Some(epoch_ns + 1_250_000_000));
+        tracker.set_measure_window_end(epoch_ns + 2_000_000_000);
+        let summary = tracker.summary().unwrap();
+        assert_eq!(summary.max, Duration::from_micros(5_000));
+        assert_eq!(summary.max_at_unix_us, Some(1_700_000_001_250_000));
+        assert_eq!(summary.late_sends_per_sec, vec![2, 1]);
     }
 }

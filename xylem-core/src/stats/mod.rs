@@ -17,8 +17,8 @@ pub use breakdown::{
 };
 pub use policy::SamplingPolicy;
 pub use requests::{
-    ErrorKindCounts, RequestCounts, SendLagStats, SendLagSummary, LATE_SEND_THRESHOLD,
-    MAX_ERROR_KINDS, MAX_ERROR_KIND_LEN, OTHER_ERROR_KIND, UNSENT_WALK_CAP,
+    ErrorKindCounts, RequestCounts, SendLagStats, SendLagSummary, WorkerSendLagSummary,
+    LATE_SEND_THRESHOLD, MAX_ERROR_KINDS, MAX_ERROR_KIND_LEN, OTHER_ERROR_KIND, UNSENT_WALK_CAP,
 };
 pub use tuple_collector::{
     ConnectionStats, LatencyStorage, StatsEntry, StatsKey, TimeSeriesPoint, TupleStatsCollector,

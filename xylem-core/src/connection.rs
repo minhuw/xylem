@@ -251,6 +251,10 @@ pub struct SentRequest {
     /// Time from its intended send time to its send; `None` without a
     /// schedule (closed loop)
     pub lag: Option<Duration>,
+    /// Monotonic `timing::time_ns()` timestamp when the send was accepted
+    /// (or when the reconnect handshake started), set only when `lag` is
+    /// `Some`
+    pub sent_ns: Option<u64>,
     /// Whether it is a measurement request: no warmup or setup request
     pub measured: bool,
     /// Whether a server response is expected (false for one-way writes)
@@ -794,12 +798,15 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             if !request.expects_response {
                 self.unsent_one_way = self.unsent_one_way.saturating_sub(1);
             }
-            let lag = request.intended_ns.map(|intended| {
-                let start_ns = request
-                    .connect_start_ts
-                    .map_or_else(|| receipt.timestamp.clock_ns(), |cs| cs.clock_ns());
-                Duration::from_nanos(start_ns.saturating_sub(intended))
-            });
+            let (lag, sent_ns) = match request.intended_ns {
+                Some(intended) => {
+                    let start_ns = request
+                        .connect_start_ts
+                        .map_or_else(|| receipt.timestamp.clock_ns(), |cs| cs.clock_ns());
+                    (Some(Duration::from_nanos(start_ns.saturating_sub(intended))), Some(start_ns))
+                }
+                None => (None, None),
+            };
             if request.expects_response {
                 let tx = receipt
                     .tx
@@ -819,6 +826,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 connection_id: self.connection_id,
                 bytes: request.len,
                 lag,
+                sent_ns,
                 measured: !request.is_warmup && !request.is_setup,
                 expects_response: request.expects_response,
             });
@@ -3458,6 +3466,7 @@ mod tests {
             group_id: 0,
             bytes: 2,
             lag: None,
+            sent_ns: None,
             measured: false,
             expects_response: true,
         };
@@ -3467,6 +3476,7 @@ mod tests {
         assert_eq!((state.measured_pending_count(), state.pending_count()), (1, 2));
         let send_ns = |id: u64| state.pending_map[&id].send_ts.clock_ns();
         assert_eq!(send_ns(1), send_ns(2), "one send timestamp");
+        assert_eq!(sent[0].sent_ns, Some(send_ns(1)));
     }
 
     #[test]
@@ -3519,6 +3529,7 @@ mod tests {
             connection_id: 0,
             bytes: 3,
             lag: None,
+            sent_ns: None,
             measured: true,
             expects_response: true,
         };
