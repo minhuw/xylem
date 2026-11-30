@@ -98,6 +98,12 @@ const TIMED_OUT_MEMORY: usize = 4096;
 /// [`ConnectionState::new`]; larger `max_pending_requests` values grow on demand
 const INITIAL_PENDING_CAPACITY: usize = 64;
 
+/// Maximum requests kept in flight per connection during preload
+/// ([`Protocol::preload_pending`]). Kept independent of
+/// `max_pending_requests` so a large open-loop cap does not turn
+/// unmeasured preload into an unthrottled burst.
+const PRELOAD_MAX_PENDING: usize = 1;
+
 /// Kind of an error reply, numbered by the connection that received it; see
 /// [`ConnectionPool::error_kind`]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -556,12 +562,16 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
 
     /// Check if this connection can accept more requests (or initiate a reconnect)
     pub fn can_send(&self) -> bool {
+        self.can_send_with_limit(self.max_pending_requests)
+    }
+
+    fn can_send_with_limit(&self, max_pending: usize) -> bool {
         if self.closed {
             return false;
         }
         match self.reconnect_state {
             ReconnectState::Connected => {
-                self.pending_count() < self.max_pending_requests
+                self.pending_count() < max_pending
                     && self.unsent_one_way == 0
                     && self
                         .max_requests_per_connection
@@ -1658,10 +1668,24 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
 
     /// Start or end preload (see [`Protocol::preload_pending`]): while it
     /// runs, [`Self::try_schedule_connection`] schedules only connections
-    /// in setup or with preload left, off their schedules, and holds the
-    /// others until preload ends and their schedules are anchored again
+    /// in setup or with preload left, off their schedules, keeps at most
+    /// [`PRELOAD_MAX_PENDING`] (1) request in flight per connection
+    /// regardless of `max_pending_requests`, and holds the others until
+    /// preload ends and their schedules are anchored again
     pub fn set_preloading(&mut self, preloading: bool) {
         self.preloading = preloading;
+    }
+
+    fn max_pending_for(preloading: bool, state: &ConnectionState<ReqId>) -> usize {
+        if preloading {
+            state.max_pending_requests.min(PRELOAD_MAX_PENDING)
+        } else {
+            state.max_pending_requests
+        }
+    }
+
+    fn can_send_state(preloading: bool, state: &ConnectionState<ReqId>) -> bool {
+        state.can_send_with_limit(Self::max_pending_for(preloading, state))
     }
 
     /// Set how long the latency sample of a response that came before its
@@ -2100,12 +2124,14 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         data: &[u8],
         request: Option<QueueMeta<ReqId>>,
     ) -> Result<()> {
+        let preloading = self.preloading;
         let state = self
             .connection_states
             .get_mut(&connection_id)
             .ok_or_else(|| crate::Error::Connection("Connection not found".to_string()))?;
         if request.is_some()
-            && (!matches!(state.reconnect_state, ReconnectState::Connected) || !state.can_send())
+            && (!matches!(state.reconnect_state, ReconnectState::Connected)
+                || !Self::can_send_state(preloading, state))
         {
             return Err(crate::Error::Connection(
                 "Connection cannot accept more requests".to_string(),
@@ -2483,13 +2509,14 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         if let Some(connection_id) = self.pick_connection_at(current_time_ns) {
             return Some(Pick { connection_id, dispatcher: None });
         }
+        let preloading = self.preloading;
         let states = &mut self.connection_states;
         for (index, dispatcher) in self.dispatchers.iter_mut().enumerate() {
             let picked = dispatcher.pop_due(current_time_ns, |connection_id| {
                 // A connection closed while idle stays off the list for good
                 states.get_mut(&connection_id).is_some_and(|state| {
                     state.set_on_heap(false);
-                    state.can_send()
+                    Self::can_send_state(preloading, state)
                 })
             });
             if let Some(connection_id) = picked {
@@ -2521,12 +2548,13 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     }
 
     pub(crate) fn pick_connection_at(&mut self, current_time_ns: u64) -> Option<usize> {
+        let preloading = self.preloading;
         while let Some(connection_id) = self.ready_heap.pop_ready(current_time_ns) {
             let Some(state) = self.connection_states.get_mut(&connection_id) else {
                 continue;
             };
             state.set_on_heap(false);
-            if !state.can_send() {
+            if !Self::can_send_state(preloading, state) {
                 continue;
             }
             if state.in_setup || state.policy.ready_to_send(current_time_ns) {
@@ -2572,6 +2600,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     where
         P: Protocol,
     {
+        let preloading = self.preloading;
         let Some(state) = self.connection_states.get_mut(&connection_id) else {
             return false;
         };
@@ -2582,8 +2611,8 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         }
 
         // Can't send (pipeline full or closed)
-        if !state.can_send() {
-            if !self.preloading
+        if !Self::can_send_state(preloading, state) {
+            if !preloading
                 && !state.in_setup
                 && state.is_at_pending_cap()
                 && !protocol.setup_pending(connection_id)
@@ -4095,6 +4124,69 @@ mod tests {
             state.pending_map.capacity()
         );
         assert_eq!(state.tx_pending_queue.capacity(), 0);
+    }
+
+    #[test]
+    fn preload_caps_pool_scheduling_and_queueing_at_one_pending() {
+        struct PreloadProtocol;
+
+        impl Protocol for PreloadProtocol {
+            type RequestId = u64;
+
+            fn next_request(&mut self, _: usize) -> xylem_common::Request<u64> {
+                xylem_common::Request::measurement(0u64.to_le_bytes().to_vec(), 0)
+            }
+
+            fn parse_response<'a>(
+                &mut self,
+                _: usize,
+                _: &'a [u8],
+            ) -> anyhow::Result<Parsed<'a, u64>> {
+                Ok(Parsed::Incomplete)
+            }
+
+            fn preload_pending(&self, _: usize) -> bool {
+                true
+            }
+
+            fn name(&self) -> &'static str {
+                "Preload"
+            }
+
+            fn reset(&mut self) {}
+        }
+
+        let factory = test_support::FakeFactory::default();
+        let mut pool = ConnectionPool::<_, u64>::new(
+            &factory,
+            "127.0.0.1:1".parse().unwrap(),
+            1,
+            1024,
+            Box::new(crate::scheduler::UniformPolicyScheduler::closed_loop()),
+            0,
+        )
+        .unwrap();
+        let protocol = PreloadProtocol;
+
+        pool.set_preloading(true);
+        assert_eq!(pool.pick_connection_at(0), Some(0));
+
+        // First request succeeds during preload; second is rejected by both
+        // try_schedule_connection and queue_request despite max_pending = 1024.
+        pool.queue_request(0, &0u64.to_le_bytes(), 0, true, None).unwrap();
+        assert_eq!(pool.get_state(0).unwrap().pending_count(), 1);
+        assert!(pool.get_state(0).unwrap().can_send());
+        assert!(!pool.try_schedule_connection(0, &protocol));
+        assert!(pool.queue_request(0, &1u64.to_le_bytes(), 1, true, None).is_err());
+
+        // Ending preload restores the full max_pending_requests capacity.
+        pool.set_preloading(false);
+        assert!(pool.try_schedule_connection(0, &protocol));
+        assert_eq!(pool.pick_connection_at(0), Some(0));
+        pool.queue_request(0, &1u64.to_le_bytes(), 1, false, None).unwrap();
+        pool.queue_request(0, &2u64.to_le_bytes(), 2, false, None).unwrap();
+        assert_eq!(pool.get_state(0).unwrap().pending_count(), 3);
+        assert!(pool.try_schedule_connection(0, &protocol));
     }
 }
 

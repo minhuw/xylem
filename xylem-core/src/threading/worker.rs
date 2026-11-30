@@ -5994,4 +5994,79 @@ mod tests {
         assert_eq!(unblocked_worker.write_blocked_sends(), 0);
         assert_eq!(unblocked_worker.cap_blocked_sends(), 0);
     }
+
+    #[test]
+    fn preload_caps_in_flight_depth_to_one_per_connection_while_measured_uses_full_cap() {
+        let factory = FakeFactory::default();
+        let mut stats = TupleStatsCollector::default();
+        stats.register_group_policy(0, SamplingPolicy::Limited { max_samples: 1000, rate: 1.0 });
+        let mut worker = Worker::new(
+            &factory,
+            FakeProtocol { preload: 6, ..Default::default() },
+            stats,
+            WorkerConfig {
+                target: "127.0.0.1:1".parse().unwrap(),
+                duration: Duration::from_millis(100),
+                conn_count: 2,
+                max_pending_per_conn: 1024,
+                drain_timeout: FAKE_DRAIN_TIMEOUT,
+            },
+            Box::new(UniformPolicyScheduler::fixed_rate(1_000_000.0)),
+        )
+        .unwrap();
+
+        worker.pool.set_preloading(true);
+        worker.anchor_schedules(timing::time_ns());
+
+        // Before any replies arrive, preload keeps at most 1 request in flight
+        // per connection (2 total across 2 connections), not 6 or 1024.
+        worker.send_requests().unwrap();
+        assert_eq!(worker.pool.get_state(0).unwrap().pending_count(), 1);
+        assert_eq!(worker.pool.get_state(1).unwrap().pending_count(), 1);
+        assert_eq!(sent_requests(&factory), 2);
+        assert_eq!(worker.cap_blocked_sends(), 0);
+
+        // Another send round without replies sends nothing further.
+        assert_eq!(worker.send_requests().unwrap(), 0);
+        assert_eq!(sent_requests(&factory), 2);
+
+        // Drain the remaining preload requests one reply per connection at a time.
+        let mut replied = 0;
+        while !worker.preload_done() {
+            let pending_frames: Vec<(usize, Vec<u8>)> = {
+                let io = factory.0.lock().unwrap();
+                io.sent_on[replied..]
+                    .iter()
+                    .copied()
+                    .zip(io.sent[replied..].iter().cloned())
+                    .collect()
+            };
+            assert!(!pending_frames.is_empty());
+            replied += pending_frames.len();
+            for (conn_id, frame) in pending_frames {
+                let mut io = factory.0.lock().unwrap();
+                io.response_connection_id = conn_id;
+                io.responses.push_back(Ok(frame));
+                drop(io);
+                worker.process_responses(Duration::ZERO).unwrap();
+            }
+            worker.send_requests().unwrap();
+            assert!(worker.pool.get_state(0).unwrap().pending_count() <= 1);
+            assert!(worker.pool.get_state(1).unwrap().pending_count() <= 1);
+            assert_eq!(worker.cap_blocked_sends(), 0);
+        }
+        assert_eq!(sent_requests(&factory), 6);
+        assert_eq!(worker.pool.get_state(0).unwrap().pending_count(), 0);
+        assert_eq!(worker.pool.get_state(1).unwrap().pending_count(), 0);
+        assert_eq!(worker.cap_blocked_sends(), 0);
+
+        // End preload and anchor the open-loop schedule in the past so plenty of
+        // measured arrivals are due: pipelining now uses the full 1024 cap.
+        worker.pool.set_preloading(false);
+        worker.anchor_schedules(timing::time_ns().saturating_sub(10_000_000));
+        while worker.send_requests().unwrap() > 0 {}
+        assert_eq!(worker.pool.get_state(0).unwrap().pending_count(), 1024);
+        assert_eq!(worker.pool.get_state(1).unwrap().pending_count(), 1024);
+        assert_eq!(worker.max_pending_depth(), 1024);
+    }
 }
