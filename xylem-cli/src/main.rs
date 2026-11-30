@@ -307,6 +307,11 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     // and until every worker finished
     #[cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
     let ntcp_dpdk_port = start_ntcp_dpdk(&config, &thread_assignment)?;
+    // Keep the DPDK port open past worker exit, `evalsync::end()`, and
+    // `output::write_results()` so an in-flight DPDK telemetry `/ethdev/*`
+    // query cannot race `rte_eth_dev_close` before results are written.
+    #[cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
+    let ntcp_dpdk_guard = ntcp_dpdk_port.clone();
     // Likewise the XDP program, addresses and steering rules of the ntcp
     // "af_xdp" backend
     #[cfg(all(target_os = "linux", feature = "ntcp-af-xdp"))]
@@ -1032,6 +1037,8 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
 
     // Print the summary and write output files if configured
     output::write_results(&detailed_results, &config.output.format, &config.output.file)?;
+    #[cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
+    drop(ntcp_dpdk_guard);
     Ok(verdict)
 }
 
