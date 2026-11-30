@@ -120,6 +120,45 @@ impl StartTicket {
             state = gate.released.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
     }
+
+    /// Arrive at the start gate without blocking, returning a [`StartWait`]
+    /// handle that can be polled while keeping the worker's transport active
+    pub fn arrive_for_run(mut self, preload: bool) -> StartWait {
+        let gate = self.gate.take().expect("a ticket arrives once");
+        drop(gate.arrive(preload));
+        StartWait { gate: Some(gate) }
+    }
+}
+
+/// Non-blocking handle returned by [`StartTicket::arrive_for_run`],
+/// allowing a worker to keep polling its transport (e.g. Queue 0's
+/// shared ARP RX on `ntcp-dpdk`) while other threads finish connecting.
+pub struct StartWait {
+    gate: Option<Arc<StartGate>>,
+}
+
+impl StartWait {
+    /// Poll whether every thread has reached the start gate, without blocking.
+    pub fn poll(&mut self) -> Option<(u64, Option<PreloadTicket>)> {
+        let gate = self.gate.as_ref()?;
+        let state = gate.lock();
+        let start_ns = state.start_ns?;
+        let preload = state.preload;
+        drop(state);
+        let gate = self.gate.take().expect("checked above");
+        let ticket = PreloadTicket { gate, arrived: false };
+        Some((start_ns, preload.then_some(ticket)))
+    }
+}
+
+impl Drop for StartWait {
+    /// If the worker exits early (error/panic while polling at the gate),
+    /// abandon the preload barrier so peers do not wait forever.
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            gate.lock().abandoned = true;
+        }
+    }
 }
 
 impl Drop for StartTicket {
@@ -821,5 +860,61 @@ mod tests {
             matches!(result, Err(crate::Error::Other(message)) if message == "failed to connect")
         );
         assert_eq!(started.load(Ordering::SeqCst), 2, "both waiting threads started");
+    }
+
+    #[test]
+    fn start_wait_polls_until_last_thread_arrives_and_returns_shared_start_and_preload() {
+        let mut tickets = StartGate::tickets(3);
+        let mut wait0 = tickets.remove(0).arrive_for_run(false);
+        assert!(wait0.poll().is_none(), "still waiting on two threads");
+
+        let mut wait1 = tickets.remove(0).arrive_for_run(true);
+        assert!(wait0.poll().is_none(), "still waiting on last thread");
+        assert!(wait1.poll().is_none(), "still waiting on last thread");
+
+        let before = crate::timing::time_ns();
+        let mut wait2 = tickets.remove(0).arrive_for_run(false);
+
+        let (start0, preload0) = wait0.poll().expect("all threads arrived");
+        let (start1, preload1) = wait1.poll().expect("all threads arrived");
+        let (start2, preload2) = wait2.poll().expect("all threads arrived");
+        assert_eq!(start0, start1);
+        assert_eq!(start1, start2);
+        assert!(start0 >= before + START_DELAY_NS, "start time is after last arrival");
+        assert!(wait0.poll().is_none(), "handle yields start only once");
+
+        let mut p0 = preload0.expect("thread 1 preloads");
+        let mut p1 = preload1.expect("thread 1 preloads");
+        let mut p2 = preload2.expect("thread 1 preloads");
+        p0.arrive();
+        p1.arrive();
+        assert_eq!(p0.poll(), PreloadWait::Waiting);
+        p2.arrive();
+        assert!(matches!(p0.poll(), PreloadWait::Start(_)));
+
+        // When no thread has preload work, poll returns None for the preload ticket
+        let mut no_preload = StartGate::tickets(2);
+        let mut a = no_preload.remove(0).arrive_for_run(false);
+        assert!(a.poll().is_none());
+        let mut b = no_preload.remove(0).arrive_for_run(false);
+        let (sa, pa) = a.poll().expect("both arrived");
+        let (sb, pb) = b.poll().expect("both arrived");
+        assert_eq!(sa, sb);
+        assert!(pa.is_none());
+        assert!(pb.is_none());
+    }
+
+    #[test]
+    fn dropping_start_wait_before_release_abandons_preload_barrier() {
+        let mut tickets = StartGate::tickets(2);
+        let wait0 = tickets.remove(0).arrive_for_run(false);
+        // Thread 0 exits early while polling at the start gate
+        drop(wait0);
+
+        let mut wait1 = tickets.remove(0).arrive_for_run(true);
+        let (_, preload1) = wait1.poll().expect("all threads accounted for");
+        let mut preload1 = preload1.expect("thread 1 preloads");
+        preload1.arrive();
+        assert_eq!(preload1.poll(), PreloadWait::Abandoned);
     }
 }

@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 /// Dynamic ARP entries of the port's shared table
 const NEIGHBOR_ENTRIES: usize = 64;
 
-/// ARP replies the shared table queues for transmission
+/// Minimum ARP replies the shared table queues for transmission
 const NEIGHBOR_REPLIES: usize = 16;
 
 impl NtcpBackend for HostedQueue {
@@ -245,7 +245,7 @@ impl NtcpDpdkPort {
                 entries: NEIGHBOR_ENTRIES,
                 // Each member reserves max_connections + 1 output owners
                 held: config.members.iter().map(|m| m.max_connections.max(1) + 1).sum(),
-                replies: NEIGHBOR_REPLIES,
+                replies: (members * 4).max(NEIGHBOR_REPLIES),
             },
         )
         .map_err(|e| ntcp_error("ntcp shared neighbour table", e))?;

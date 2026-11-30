@@ -57,6 +57,10 @@ const PREPARE_SLACK_NS: u64 = 200_000;
 /// others to finish
 const PRELOAD_BARRIER_POLL: Duration = Duration::from_millis(1);
 
+/// How long a worker waiting at the start gate polls its transport before
+/// re-checking whether every thread has finished opening connections
+const START_BARRIER_POLL: Duration = Duration::from_millis(1);
+
 /// How long after a worker that runs alone finished preloading its
 /// measured run starts, so its schedules are anchored before their start
 const ALONE_START_DELAY_NS: u64 = 1_000_000;
@@ -579,7 +583,13 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// first, this one returns without measuring, and the run's error is
     /// the other thread's.
     pub fn run_with_start(&mut self, start: StartTicket) -> Result<()> {
-        let (start_ns, preload) = start.wait_for_run(self.has_preload());
+        let mut wait = start.arrive_for_run(self.has_preload());
+        let (start_ns, preload) = loop {
+            if let Some(ready) = wait.poll() {
+                break ready;
+            }
+            self.pool.poll(START_BARRIER_POLL, &mut self.ready_ids)?;
+        };
         self.run_at_with_clock(start_ns, preload.map(PreloadBarrier::Shared), unix_time_us)
     }
 
@@ -6068,5 +6078,48 @@ mod tests {
         assert_eq!(worker.pool.get_state(0).unwrap().pending_count(), 1024);
         assert_eq!(worker.pool.get_state(1).unwrap().pending_count(), 1024);
         assert_eq!(worker.max_pending_depth(), 1024);
+    }
+
+    #[test]
+    fn run_with_start_polls_transport_while_waiting_for_peers() {
+        let io0 = FakeFactory::default().0;
+        let io1 = FakeFactory::default().0;
+        let runtime = crate::threading::ThreadingRuntime::new(2);
+
+        runtime
+            .run_workers_with_start(move |thread_id, start| {
+                let factory = match thread_id {
+                    0 => FakeFactory(Arc::clone(&io0)),
+                    _ => {
+                        // Wait until thread 0 has actively polled its transport while
+                        // waiting at the start gate before thread 1 arrives.
+                        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                        while !io0.lock().unwrap().timeouts.contains(&START_BARRIER_POLL) {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "thread 0 did not poll its transport while waiting at the start \
+                                 gate"
+                            );
+                            thread::yield_now();
+                        }
+                        FakeFactory(Arc::clone(&io1))
+                    }
+                };
+                let mut worker = Worker::with_closed_loop(
+                    &factory,
+                    FakeProtocol::default(),
+                    TupleStatsCollector::default(),
+                    WorkerConfig {
+                        target: "127.0.0.1:1".parse().unwrap(),
+                        duration: Duration::ZERO,
+                        conn_count: 1,
+                        max_pending_per_conn: 1,
+                        drain_timeout: Duration::ZERO,
+                    },
+                )?;
+                worker.run_with_start(start)?;
+                Ok(())
+            })
+            .unwrap();
     }
 }
