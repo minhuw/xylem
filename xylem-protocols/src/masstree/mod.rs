@@ -41,7 +41,6 @@ use crate::workload::{CommandSelector, FixedCommandSelector, ValueSizeGenerator}
 use crate::{ErrorReply, Parsed, Protocol};
 use anyhow::{anyhow, bail, ensure, Result};
 use rmp::encode;
-use std::io::Write;
 use std::ops::Range;
 use xylem_common::{FastHashMap, VerificationMismatch, VerificationReport};
 
@@ -613,9 +612,10 @@ impl InsertPhaseState {
 }
 
 /// Handshake state for a connection
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum HandshakeState {
     /// Handshake not yet sent
+    #[default]
     NotSent,
     /// Handshake sent, waiting for response
     Pending,
@@ -623,13 +623,55 @@ enum HandshakeState {
     Done,
 }
 
+#[derive(Default, Clone, Copy)]
+struct SendState {
+    handshake: HandshakeState,
+    next_seq: u16,
+}
+
+/// Bound groups usually have contiguous IDs. Unbound callers, sparse groups and
+/// connections opened later use the same state machine through the map.
+#[derive(Default)]
+struct SendStates {
+    first: usize,
+    bound: Vec<SendState>,
+    other: FastHashMap<usize, SendState>,
+}
+
+impl SendStates {
+    fn bind(&mut self, ids: &[usize]) {
+        if let Some(&first) = ids.first() {
+            if self.bound.is_empty()
+                && ids.iter().enumerate().all(|(i, &id)| first.checked_add(i) == Some(id))
+            {
+                self.first = first;
+                self.bound
+                    .extend(ids.iter().map(|id| self.other.remove(id).unwrap_or_default()));
+            }
+        }
+    }
+
+    fn handshake(&self, id: usize) -> HandshakeState {
+        self.bound
+            .get(id.wrapping_sub(self.first))
+            .or_else(|| self.other.get(&id))
+            .map(|state| state.handshake)
+            .unwrap_or_default()
+    }
+
+    fn get_mut(&mut self, id: usize) -> &mut SendState {
+        self.bound
+            .get_mut(id.wrapping_sub(self.first))
+            .unwrap_or_else(|| self.other.entry(id).or_default())
+    }
+}
+
 pub struct MasstreeProtocol {
     /// Operation of each measurement request
     selector: Box<dyn CommandSelector<MasstreeOp>>,
-    /// Per-connection sequence numbers
-    conn_send_seq: FastHashMap<usize, u16>,
-    /// Per-connection handshake state
-    conn_handshake_state: FastHashMap<usize, HandshakeState>,
+    send_states: SendStates,
+    /// Built-in selectors with no per-command generators always draw from `key_gen`.
+    global_keys_only: bool,
     /// Key generator for next_request()
     key_gen: Option<crate::workload::KeyGeneration>,
     /// Value size for next_request() without a size generator
@@ -638,8 +680,6 @@ pub struct MasstreeProtocol {
     value_sizes: Option<Box<dyn ValueSizeGenerator>>,
     /// Key prefix for generated keys (default: "key:")
     key_prefix: String,
-    /// Whether to use random data for values instead of repeated 'x'
-    random_data: bool,
     /// RNG for random data generation (only used when random_data is true)
     rng: Option<rand::rngs::SmallRng>,
     /// Insert phase state (None = no insert phase, go straight to measurement)
@@ -657,13 +697,12 @@ impl MasstreeProtocol {
     pub fn new(operation: MasstreeOp) -> Self {
         Self {
             selector: Box::new(FixedCommandSelector::new(operation)),
-            conn_send_seq: FastHashMap::default(),
-            conn_handshake_state: FastHashMap::default(),
+            send_states: SendStates::default(),
+            global_keys_only: true,
             key_gen: None,
             value_size: 64,
             value_sizes: None,
             key_prefix: "key:".to_string(),
-            random_data: false,
             rng: None,
             insert_phase: None,
             key_buf: String::new(),
@@ -712,13 +751,12 @@ impl MasstreeProtocol {
 
         Self {
             selector: Box::new(FixedCommandSelector::new(operation)),
-            conn_send_seq: FastHashMap::default(),
-            conn_handshake_state: FastHashMap::default(),
+            send_states: SendStates::default(),
+            global_keys_only: true,
             key_gen: Some(key_gen),
             value_size,
             value_sizes: None,
             key_prefix,
-            random_data,
             rng,
             insert_phase,
             key_buf: String::new(),
@@ -730,6 +768,7 @@ impl MasstreeProtocol {
     /// Select each measurement operation with `selector` instead of the one
     /// operation
     pub fn with_operations(mut self, selector: Box<dyn CommandSelector<MasstreeOp>>) -> Self {
+        self.global_keys_only = false;
         self.selector = selector;
         self
     }
@@ -753,29 +792,13 @@ impl MasstreeProtocol {
         self
     }
 
-    fn next_send_seq(&mut self, conn_id: usize) -> u16 {
-        let seq = self.conn_send_seq.entry(conn_id).or_insert(0);
-        let result = *seq;
-        *seq = seq.wrapping_add(1);
-        result
-    }
-
-    fn get_handshake_state(&self, conn_id: usize) -> HandshakeState {
-        *self.conn_handshake_state.get(&conn_id).unwrap_or(&HandshakeState::NotSent)
+    /// Mark a connection's handshake as complete. Useful for callers that perform setup themselves.
+    pub fn mark_handshake_done(&mut self, conn_id: usize) {
+        self.send_states.get_mut(conn_id).handshake = HandshakeState::Done;
     }
 
     fn is_handshake_done(&self, conn_id: usize) -> bool {
-        self.get_handshake_state(conn_id) == HandshakeState::Done
-    }
-
-    fn set_handshake_pending(&mut self, conn_id: usize) {
-        self.conn_handshake_state.insert(conn_id, HandshakeState::Pending);
-    }
-
-    /// Mark a connection's handshake as complete
-    /// This is useful for testing to skip the handshake phase
-    pub fn mark_handshake_done(&mut self, conn_id: usize) {
-        self.conn_handshake_state.insert(conn_id, HandshakeState::Done);
+        self.send_states.handshake(conn_id) == HandshakeState::Done
     }
 
     /// The key `key` with the configured prefix, written into the
@@ -788,19 +811,12 @@ impl MasstreeProtocol {
         out
     }
 
-    /// Generate value data of the specified size
-    fn generate_value(&mut self, size: usize) -> Vec<u8> {
-        if self.random_data {
-            if let Some(ref mut rng) = self.rng {
-                use rand::Rng;
-                // Generate printable ASCII characters (33-126)
-                (0..size).map(|_| rng.random_range(33u8..127u8)).collect()
-            } else {
-                // Fallback to 'x' if RNG not available
-                vec![b'x'; size]
-            }
+    fn append_generated_value(&mut self, out: &mut Vec<u8>, size: usize) {
+        if let Some(rng) = &mut self.rng {
+            use rand::Rng;
+            out.extend((0..size).map(|_| rng.random_range(33u8..127u8)));
         } else {
-            vec![b'x'; size]
+            out.resize(out.len() + size, b'x');
         }
     }
 
@@ -813,8 +829,8 @@ impl MasstreeProtocol {
     }
 
     /// Build a handshake request: [0, 14, {"core": -1, "maxkeylen": 255}]
-    fn build_handshake(&self) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(128);
+    fn build_handshake(mut buf: Vec<u8>) -> Result<Vec<u8>> {
+        buf.reserve(32);
 
         // Array of 3 elements: [seq, cmd, map]
         encode::write_array_len(&mut buf, 3)?;
@@ -847,128 +863,63 @@ impl MasstreeProtocol {
         Ok(())
     }
 
-    /// Write `value` as a msgpack string, as mtclient sends values
-    fn write_value(buf: &mut Vec<u8>, value: &[u8]) -> Result<()> {
-        encode::write_str_len(buf, u32::try_from(value.len())?)?;
-        buf.write_all(value)?;
-        Ok(())
-    }
-
-    /// Write a deterministic verification value directly into `buf` without an
-    /// intermediate allocation or copy.
-    fn write_verify_value(
+    /// Xylem sends fixed u32 and u8 integers even for sequence zero.
+    /// Write the header, prefix and decimal number straight into the eventual frame.
+    fn start_keyed_request(
+        &self,
         buf: &mut Vec<u8>,
-        seed: u64,
-        key: &[u8],
-        value_size: usize,
-        col_idx: u32,
-    ) -> Result<()> {
-        encode::write_str_len(buf, u32::try_from(value_size)?)?;
+        mut header: [u8; 8],
+        seq: u16,
+        key: u64,
+        payload_capacity: usize,
+    ) -> Result<Range<usize>> {
+        let mut scratch = [0; 20];
+        let digits = decimal_digits(key, &mut scratch);
+        let key_len = self.key_prefix.len() + digits.len();
+        buf.reserve(8 + 5 + key_len + payload_capacity);
+        header[4..6].copy_from_slice(&seq.to_be_bytes());
+        buf.extend_from_slice(&header);
+        if key_len < 32 {
+            buf.push(0xa0 | key_len as u8);
+        } else {
+            encode::write_str_len(buf, u32::try_from(key_len)?)?;
+        }
         let start = buf.len();
-        buf.resize(start + value_size, 0);
-        fill_verify_pattern(seed, key, value_size, col_idx, &mut buf[start..start + value_size]);
+        buf.extend_from_slice(self.key_prefix.as_bytes());
+        buf.extend_from_slice(digits);
+        Ok(start..buf.len())
+    }
+
+    fn build_set_request(
+        &mut self,
+        buf: &mut Vec<u8>,
+        seq: u16,
+        key: u64,
+        size: usize,
+    ) -> Result<()> {
+        const SET: [u8; 8] = [0x94, 0xce, 0, 0, 0, 0, 0xcc, CMD_REPLACE];
+        const VALUE_64: [u8; 66] = {
+            let mut suffix = [b'x'; 66];
+            suffix[0] = 0xd9;
+            suffix[1] = 64;
+            suffix
+        };
+        let size32 = u32::try_from(size)?;
+        let key_range = self.start_keyed_request(buf, SET, seq, key, 5 + size)?;
+        if size == 64 && self.rng.is_none() && self.verify.is_none() {
+            buf.extend_from_slice(&VALUE_64);
+        } else {
+            encode::write_str_len(buf, size32)?;
+            if let Some(verify) = &self.verify {
+                let start = buf.len();
+                buf.resize(start + size, 0);
+                let (header, payload) = buf.split_at_mut(start);
+                fill_verify_pattern(verify.seed, &header[key_range], size, 0, payload);
+            } else {
+                self.append_generated_value(buf, size);
+            }
+        }
         Ok(())
-    }
-
-    /// Build a GET request: [seq, 2, key_str]
-    fn build_get_request(&self, seq: u16, key: &str) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(32 + key.len());
-        Self::start_request(&mut buf, 3, seq, CMD_GET)?;
-        encode::write_str(&mut buf, key)?;
-        Ok(buf)
-    }
-
-    /// Build a SET/REPLACE request: [seq, 8, key_str, value_str]
-    fn build_set_request(&self, seq: u16, key: &str, value: &[u8]) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(32 + key.len() + value.len());
-        Self::start_request(&mut buf, 4, seq, CMD_REPLACE)?;
-        encode::write_str(&mut buf, key)?;
-        Self::write_value(&mut buf, value)?;
-        Ok(buf)
-    }
-
-    /// Build a SET/REPLACE request with deterministic verification payload
-    /// written directly into the request buffer.
-    fn build_set_verify_request(
-        &self,
-        seq: u16,
-        key: &str,
-        seed: u64,
-        value_size: usize,
-    ) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(32 + key.len() + value_size);
-        Self::start_request(&mut buf, 4, seq, CMD_REPLACE)?;
-        encode::write_str(&mut buf, key)?;
-        Self::write_verify_value(&mut buf, seed, key.as_bytes(), value_size, 0)?;
-        Ok(buf)
-    }
-
-    /// Build a PUT request: [seq, 6, key_str, col_idx, value, col_idx, value, ...]
-    fn build_put_request(&self, seq: u16, key: &str, columns: &[Vec<u8>]) -> Result<Vec<u8>> {
-        let total_value_size: usize = columns.iter().map(Vec::len).sum();
-        let mut buf = Vec::with_capacity(32 + key.len() + total_value_size + columns.len() * 10);
-        Self::start_request(&mut buf, 3 + 2 * columns.len() as u32, seq, CMD_PUT)?;
-        encode::write_str(&mut buf, key)?;
-        for (col_idx, value) in columns.iter().enumerate() {
-            encode::write_u32(&mut buf, col_idx as u32)?;
-            Self::write_value(&mut buf, value)?;
-        }
-        Ok(buf)
-    }
-
-    /// Build a PUT request with deterministic verification payloads written
-    /// directly into the request buffer.
-    fn build_put_verify_request(
-        &self,
-        seq: u16,
-        key: &str,
-        seed: u64,
-        column_sizes: &[usize],
-    ) -> Result<Vec<u8>> {
-        let total_value_size: usize = column_sizes.iter().sum();
-        let mut buf =
-            Vec::with_capacity(32 + key.len() + total_value_size + column_sizes.len() * 10);
-        Self::start_request(&mut buf, 3 + 2 * column_sizes.len() as u32, seq, CMD_PUT)?;
-        encode::write_str(&mut buf, key)?;
-        for (col_idx, &size) in column_sizes.iter().enumerate() {
-            encode::write_u32(&mut buf, col_idx as u32)?;
-            Self::write_verify_value(&mut buf, seed, key.as_bytes(), size, col_idx as u32)?;
-        }
-        Ok(buf)
-    }
-
-    /// Build a REMOVE request: [seq, 10, key_str]
-    fn build_remove_request(&self, seq: u16, key: &str) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(32 + key.len());
-        Self::start_request(&mut buf, 3, seq, CMD_REMOVE)?;
-        encode::write_str(&mut buf, key)?;
-        Ok(buf)
-    }
-
-    /// Build a SCAN request: [seq, 4, firstkey_str, count, field1_idx, field2_idx, ...]
-    fn build_scan_request(
-        &self,
-        seq: u16,
-        firstkey: &str,
-        count: u32,
-        fields: &[u32],
-    ) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(32 + firstkey.len() + fields.len() * 5);
-        Self::start_request(&mut buf, 4 + fields.len() as u32, seq, CMD_SCAN)?;
-        encode::write_str(&mut buf, firstkey)?;
-        // count (must be > 0: mtd asserts it)
-        encode::write_u32(&mut buf, count)?;
-        for field_idx in fields {
-            encode::write_u32(&mut buf, *field_idx)?;
-        }
-        Ok(buf)
-    }
-
-    /// Build a CHECKPOINT request: [seq, 12]
-    fn build_checkpoint_request(&self, seq: u16) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(8);
-        Self::start_request(&mut buf, 2, seq, CMD_CHECKPOINT)?;
-        Ok(buf)
     }
 }
 
@@ -979,50 +930,79 @@ impl Default for MasstreeProtocol {
 }
 
 impl MasstreeProtocol {
-    /// Encode the request of `op` on `key`
-    /// Note: Caller should check handshake state before calling this
-    fn encode(&mut self, conn_id: usize, op: &MasstreeOp, seq: u16, key: u64) -> Result<Vec<u8>> {
-        // Format key with configurable prefix
-        let key_str = self.format_key(key);
-        let request = match op {
+    fn encode(
+        &mut self,
+        buf: &mut Vec<u8>,
+        conn_id: usize,
+        op: &MasstreeOp,
+        seq: u16,
+        key: u64,
+    ) -> Result<()> {
+        match op {
             MasstreeOp::Get => {
-                if let Some(ref mut v) = self.verify {
-                    v.pending_gets.entry(conn_id).or_default().insert(seq, key);
+                const GET: [u8; 8] = [0x93, 0xce, 0, 0, 0, 0, 0xcc, CMD_GET];
+                self.start_keyed_request(buf, GET, seq, key, 0)?;
+                if let Some(verify) = &mut self.verify {
+                    verify.pending_gets.entry(conn_id).or_default().insert(seq, key);
                 }
-                self.build_get_request(seq, &key_str)
             }
             MasstreeOp::Set => {
                 let size = self.next_value_size(op);
-                if let Some(seed) = self.verify.as_ref().map(|v| v.seed) {
-                    self.build_set_verify_request(seq, &key_str, seed, size)
-                } else {
-                    let value = self.generate_value(size);
-                    self.build_set_request(seq, &key_str, &value)
-                }
+                self.build_set_request(buf, seq, key, size)?;
             }
+            MasstreeOp::Checkpoint => Self::start_request(buf, 2, seq, CMD_CHECKPOINT)?,
+            _ => self.encode_other_keyed(buf, op, seq, key)?,
+        }
+        Ok(())
+    }
+
+    fn encode_other_keyed(
+        &mut self,
+        buf: &mut Vec<u8>,
+        op: &MasstreeOp,
+        seq: u16,
+        key: u64,
+    ) -> Result<()> {
+        let key_str = self.format_key(key);
+        match op {
             MasstreeOp::Put { columns } => {
-                if let Some(seed) = self.verify.as_ref().map(|v| v.seed) {
-                    let sizes: Vec<usize> =
-                        (0..*columns).map(|_| self.next_value_size(op)).collect();
-                    self.build_put_verify_request(seq, &key_str, seed, &sizes)
-                } else {
-                    let values: Vec<_> = (0..*columns)
-                        .map(|_| {
-                            let size = self.next_value_size(op);
-                            self.generate_value(size)
-                        })
-                        .collect();
-                    self.build_put_request(seq, &key_str, &values)
+                Self::start_request(buf, 3 + 2 * columns, seq, CMD_PUT)?;
+                encode::write_str(buf, &key_str)?;
+                for col in 0..*columns {
+                    let size = self.next_value_size(op);
+                    encode::write_u32(buf, col)?;
+                    encode::write_str_len(buf, u32::try_from(size)?)?;
+                    if let Some(verify) = &self.verify {
+                        let start = buf.len();
+                        buf.resize(start + size, 0);
+                        fill_verify_pattern(
+                            verify.seed,
+                            key_str.as_bytes(),
+                            size,
+                            col,
+                            &mut buf[start..],
+                        );
+                    } else {
+                        self.append_generated_value(buf, size);
+                    }
                 }
             }
-            MasstreeOp::Remove => self.build_remove_request(seq, &key_str),
             MasstreeOp::Scan { count, fields } => {
-                self.build_scan_request(seq, &key_str, *count, fields)
+                Self::start_request(buf, 4 + fields.len() as u32, seq, CMD_SCAN)?;
+                encode::write_str(buf, &key_str)?;
+                encode::write_u32(buf, *count)?;
+                for field in fields {
+                    encode::write_u32(buf, *field)?;
+                }
             }
-            MasstreeOp::Checkpoint => self.build_checkpoint_request(seq),
-        };
+            MasstreeOp::Remove => {
+                Self::start_request(buf, 3, seq, CMD_REMOVE)?;
+                encode::write_str(buf, &key_str)?;
+            }
+            _ => unreachable!("handled by encode"),
+        }
         self.key_buf = key_str;
-        request
+        Ok(())
     }
 
     fn complete_parsed_response<'a>(
@@ -1242,46 +1222,45 @@ impl Protocol for MasstreeProtocol {
     type RequestId = (usize, u16);
 
     fn next_request(&mut self, conn_id: usize) -> crate::Request<Self::RequestId> {
-        // Phase 1: Handshake (connection setup)
-        if !self.is_handshake_done(conn_id) {
-            let handshake = self.build_handshake().expect("Failed to build handshake request");
-            // Mark handshake as pending to prevent duplicate handshakes
-            self.set_handshake_pending(conn_id);
+        self.next_request_in(conn_id, Vec::new())
+    }
+
+    fn next_request_in(
+        &mut self,
+        conn_id: usize,
+        mut buf: Vec<u8>,
+    ) -> crate::Request<Self::RequestId> {
+        buf.clear();
+        let state = self.send_states.get_mut(conn_id);
+        if state.handshake != HandshakeState::Done {
+            state.handshake = HandshakeState::Pending;
+            let handshake = Self::build_handshake(buf).expect("Failed to build handshake request");
             return crate::Request::setup(handshake, (conn_id, 0));
         }
 
-        // Phase 2: Insert phase (warmup) - populate data before measurement
-        if let Some(ref mut insert_state) = self.insert_phase {
-            if let Some(key) = insert_state.next_key() {
-                let value_size = insert_state.value_size;
-                let seq = self.next_send_seq(conn_id);
-                let key_str = self.format_key(key);
-                let request = if let Some(seed) = self.verify.as_ref().map(|v| v.seed) {
-                    self.build_set_verify_request(seq, &key_str, seed, value_size)
-                } else {
-                    let value = self.generate_value(value_size);
-                    self.build_set_request(seq, &key_str, &value)
-                }
-                .expect("Failed to build SET request for insert phase");
-                self.key_buf = key_str;
-                return crate::Request::warmup(request, (conn_id, seq));
+        let seq = state.next_seq;
+        state.next_seq = seq.wrapping_add(1);
+        if let Some(insert) = &mut self.insert_phase {
+            if let Some(key) = insert.next_key() {
+                let size = insert.value_size;
+                self.build_set_request(&mut buf, seq, key, size)
+                    .expect("Failed to build SET request for insert phase");
+                return crate::Request::warmup(buf, (conn_id, seq));
             }
+            self.insert_phase = None;
         }
 
-        // Phase 3: Normal measurement phase
         let op = self.selector.next_command();
-        let key = if self.selector.has_per_command_keys() {
+        let key = if !self.global_keys_only && self.selector.has_per_command_keys() {
             self.selector
                 .generate_key_for_command(&op)
                 .expect("a selector with per-command keys generates them")
         } else {
             self.key_gen.as_mut().map(|g| g.next_key()).unwrap_or(0)
         };
-        let seq = self.next_send_seq(conn_id);
-        let request = self
-            .encode(conn_id, &op, seq, key)
+        self.encode(&mut buf, conn_id, &op, seq, key)
             .unwrap_or_else(|e| panic!("Failed to build {} request: {e}", op.name()));
-        crate::Request::measurement(request, (conn_id, seq))
+        crate::Request::measurement(buf, (conn_id, seq))
     }
 
     fn parse_response<'a>(
@@ -1291,6 +1270,12 @@ impl Protocol for MasstreeProtocol {
     ) -> Result<Parsed<'a, (usize, u16)>> {
         if !self.conn_rx.is_empty() && self.conn_rx.contains_key(&conn_id) {
             return self.parse_streaming(conn_id, data);
+        }
+
+        if self.verify.is_none() {
+            if let Some(frame) = compact_reply(conn_id, data) {
+                return Ok(frame);
+            }
         }
 
         let mut response_exceeded_max = false;
@@ -1316,9 +1301,13 @@ impl Protocol for MasstreeProtocol {
         "masstree"
     }
 
+    fn bind_connections(&mut self, ids: &[usize]) {
+        self.send_states.bind(ids);
+    }
+
     fn reset(&mut self) {
-        self.conn_send_seq.clear();
-        self.conn_handshake_state.clear();
+        self.send_states.bound.fill(SendState::default());
+        self.send_states.other.clear();
         self.conn_rx.clear();
         self.selector.reset();
         if let Some(ref mut key_gen) = self.key_gen {
@@ -1347,7 +1336,7 @@ impl Protocol for MasstreeProtocol {
         // - NotSent → can send (will send handshake)
         // - Pending → CANNOT send (waiting for handshake response)
         // - Done → can send (normal operation)
-        let state = self.get_handshake_state(conn_id);
+        let state = self.send_states.handshake(conn_id);
         state != HandshakeState::Pending
     }
 
@@ -1371,18 +1360,66 @@ fn format_key_into<'a>(prefix: &str, key: u64, buf: &'a mut String) -> &'a str {
 }
 
 /// Append `n` in decimal to `out`, as `{n}` formats it
-fn push_decimal(out: &mut String, mut n: u64) {
-    let mut digits = [0u8; 20];
-    let mut start = digits.len();
-    loop {
-        start -= 1;
-        digits[start] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
+fn push_decimal(out: &mut String, n: u64) {
+    let mut digits = [0; 20];
+    out.push_str(
+        std::str::from_utf8(decimal_digits(n, &mut digits)).expect("decimal digits are ASCII"),
+    );
+}
+
+fn decimal_digits(mut n: u64, digits: &mut [u8; 20]) -> &[u8] {
+    const PAIRS: [u8; 200] = {
+        let mut pairs = [0; 200];
+        let mut i = 0;
+        while i < 100 {
+            pairs[2 * i] = b'0' + (i / 10) as u8;
+            pairs[2 * i + 1] = b'0' + (i % 10) as u8;
+            i += 1;
         }
+        pairs
+    };
+    let mut start = digits.len();
+    while n >= 100 {
+        let pair = (n % 100) as usize * 2;
+        start -= 2;
+        digits[start..start + 2].copy_from_slice(&PAIRS[pair..pair + 2]);
+        n /= 100;
     }
-    out.push_str(std::str::from_utf8(&digits[start..]).expect("decimal digits are ASCII"));
+    if n >= 10 {
+        let pair = n as usize * 2;
+        start -= 2;
+        digits[start..start + 2].copy_from_slice(&PAIRS[pair..pair + 2]);
+    } else {
+        start -= 1;
+        digits[start] = b'0' + n as u8;
+    }
+    &digits[start..]
+}
+
+/// A complete single-column GET or REPLACE response using mtd's compact
+/// integer encodings. The general parser handles any unrecognized prefix.
+/// Probe only bytes: on a miss all streaming and verification state is intact.
+fn compact_reply(conn_id: usize, data: &[u8]) -> Option<Parsed<'static, (usize, u16)>> {
+    let (seq, body) = match data {
+        [0x93, seq @ 0..=0x7f, body @ ..] => (u16::from(*seq), body),
+        [0x93, 0xcc, seq, body @ ..] => (u16::from(*seq), body),
+        [0x93, 0xcd, hi, lo, body @ ..] => (u16::from_be_bytes([*hi, *lo]), body),
+        _ => return None,
+    };
+    let (body_len, error) = match body {
+        [3, 0xd9, len, ..] => (3 + usize::from(*len), None),
+        [3, marker @ 0xa0..=0xbf, ..] => (2 + usize::from(marker & 31), None),
+        [9, status @ (0..=0x7f | 0xe0..=0xff), ..] => (2, result_error(i64::from(*status as i8))),
+        _ => return None,
+    };
+    if body.len() < body_len {
+        return None;
+    }
+    Some(Parsed::Complete {
+        consumed: data.len() - body.len() + body_len,
+        id: (conn_id, seq),
+        error,
+    })
 }
 
 /// One complete response
@@ -2170,6 +2207,80 @@ mod tests {
                 assert_eq!(parse(&response[..len]).unwrap(), Parsed::Incomplete, "{response:?}");
             }
         }
+    }
+
+    #[test]
+    fn compact_replies_match_the_general_parser_at_peer_integer_boundaries() {
+        let mut proto = MasstreeProtocol::default();
+        for (seq, encoded) in [
+            (0, &b"\x00"[..]),
+            (127, b"\x7f"),
+            (128, b"\xcc\x80"),
+            (255, b"\xcc\xff"),
+            (256, b"\xcd\x01\x00"),
+            (65535, b"\xcd\xff\xff"),
+        ] {
+            let mut hit = vec![3, 0xd9, 64];
+            hit.extend(0..64);
+            for body in [
+                &hit[..],
+                b"\x03\xa5key:0",
+                b"\x09\x01",
+                b"\x09\x00",
+                b"\x09\xff",
+                b"\x09\xfe",
+                b"\x09\x7f",
+            ] {
+                let mut wire = [&[0x93][..], encoded, body].concat();
+                for cut in 0..wire.len() {
+                    assert_eq!(proto.parse_response(7, &wire[..cut]).unwrap(), Parsed::Incomplete);
+                }
+                let end = wire.len();
+                wire.extend_from_slice(b"\x93\x00\x09\xc1");
+                let response = Response::parse(&wire).unwrap().unwrap();
+                let expected = proto.complete_parsed_response(7, &wire, response).unwrap();
+                assert!(
+                    matches!(expected, Parsed::Complete { consumed, id: (7, n), .. } if consumed == end && n == seq)
+                );
+                assert_eq!(compact_reply(7, &wire), Some(expected));
+                assert_eq!(proto.parse_response(7, &wire).unwrap(), expected);
+                assert!(proto.parse_response(7, &wire[end..]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn noncompact_integer_encodings_keep_the_general_parsers_tags_and_status() {
+        let mut proto = MasstreeProtocol::default();
+        for (wire, seq) in [
+            (&b"\x93\xce\x00\x01\x00\x05\xcc\x09\xd1\xff\xff"[..], 5),
+            (b"\x93\xd2\x00\x00\xff\xff\xd0\x09\xd3\xff\xff\xff\xff\xff\xff\xff\xff", 65535),
+            (b"\xdc\x00\x03\xcf\x00\x00\x00\x00\x00\x00\x01\x00\xcd\x00\x09\xff", 256),
+        ] {
+            assert!(compact_reply(8, wire).is_none());
+            for cut in 0..wire.len() {
+                assert_eq!(proto.parse_response(8, &wire[..cut]).unwrap(), Parsed::Incomplete);
+            }
+            assert_eq!(
+                proto.parse_response(8, wire).unwrap(),
+                Parsed::error(wire.len(), (8, seq), ErrorReply::new("Retry", "Retry"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_streamed_value_can_contain_a_whole_compact_reply() {
+        let mut proto = MasstreeProtocol::default();
+        let header = b"\x93\x2a\x03\xdb\x00\x01\x00\x00";
+        assert_eq!(proto.parse_response(9, header).unwrap(), Parsed::Absorbed(header.len()));
+        let reply = b"\x93\x00\x09\x01";
+        assert_eq!(proto.parse_response(8, reply).unwrap(), Parsed::ok(4, (8, 0)));
+        assert_eq!(proto.parse_response(9, reply).unwrap(), Parsed::Absorbed(4));
+        let mut rest = vec![0; 65536 - 4];
+        let end = rest.len();
+        rest.extend_from_slice(reply);
+        assert_eq!(proto.parse_response(9, &rest).unwrap(), Parsed::ok(end, (9, 42)));
+        assert_eq!(proto.parse_response(9, &rest[end..]).unwrap(), Parsed::ok(4, (9, 0)));
     }
 
     #[test]

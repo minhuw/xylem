@@ -717,6 +717,13 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         !self.unsent_bytes().is_empty()
     }
 
+    /// The picker reserved this connection's sole credit. Its preceding
+    /// frame has reached the transport in full; only its allocation remains.
+    pub(crate) fn take_steady_request_storage(&mut self) -> Vec<u8> {
+        assert!(self.out.is_empty(), "steady pick has unsent bytes");
+        std::mem::take(&mut self.out)
+    }
+
     /// Get maximum pending requests allowed
     pub fn max_pending(&self) -> usize {
         self.max_pending_requests

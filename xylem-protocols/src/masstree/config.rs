@@ -19,6 +19,7 @@ impl MasstreeProtocol {
             None, // insert_phase handled below
         )
         .with_operations(config.operation_selector(seed)?);
+        protocol.global_keys_only = !protocol.selector.has_per_command_keys();
         if let Some(sizes) = &config.value_size {
             protocol = protocol.with_value_size_generator(sizes.to_generator(seed)?);
         }
@@ -195,6 +196,32 @@ mod tests {
         ] {
             assert_eq!(op(config.clone()).unwrap(), expected, "{config}");
         }
+    }
+
+    #[test]
+    fn weighted_entries_with_the_same_opcode_keep_independent_key_cursors() {
+        use crate::Protocol;
+        let cfg = config(json!({
+            "keys": {"strategy": "sequential", "start": 1000, "value_size": 64},
+            "operations": {"strategy": "weighted", "commands": [
+                {"name": "get", "weight": 1},
+                {"name": "get", "weight": 1, "keys": {"strategy": "sequential", "start": 0, "value_size": 64}}
+            ]}
+        }));
+        let mut proto = MasstreeProtocol::from_config(&cfg, Some(1501)).unwrap();
+        let mut selector = cfg.operation_selector(Some(1501)).unwrap();
+        let mut seen = [false; 2];
+        for conn in [3, 4] {
+            proto.mark_handshake_done(conn);
+        }
+        for conn in [3, 4].into_iter().cycle().take(100) {
+            let op = selector.next_command();
+            let key = selector.generate_key_for_command(&op).unwrap();
+            seen[usize::from(key >= 1000)] = true;
+            let request = proto.next_request(conn);
+            assert_eq!(&request.data[9..], format!("key:{key}").as_bytes());
+        }
+        assert_eq!(seen, [true, true]);
     }
 
     #[test]

@@ -960,6 +960,56 @@ fn complete_masstree_handshake(protocol: &mut MasstreeProtocol, conn_id: usize) 
 }
 
 #[test]
+fn masstree_preload_templates_follow_the_shared_cursor_and_actual_wrapping_connection() {
+    let mut protocol =
+        MasstreeProtocol::with_workload(MasstreeOp::Get, KeyGeneration::sequential(99_999), 64)
+            .with_insert_phase(100_000, 64);
+    let ids = [usize::MAX - 1, usize::MAX];
+    protocol.bind_connections(&ids);
+    for id in ids {
+        complete_masstree_handshake(&mut protocol, id);
+    }
+    let mut seqs = [0u16; 2];
+    let mut buf = vec![0xff; 128];
+    let storage = buf.as_ptr();
+    for key in 0..100_000 {
+        let slot = usize::from(key % 4 == 0);
+        let conn = ids[slot];
+        let seq = seqs[slot];
+        assert!(protocol.preload_pending(conn));
+        let req = protocol.next_request_in(conn, buf);
+        assert_eq!(
+            req,
+            Request::warmup(
+                masstree_set(seq.into(), &format!("key:{key}"), &[b'x'; 64]),
+                (conn, seq)
+            )
+        );
+        assert_eq!(req.data.as_ptr(), storage);
+        buf = req.data;
+        seqs[slot] = seq.wrapping_add(1);
+    }
+    assert!(!protocol.preload_pending(ids[0]));
+    let first = protocol.next_request_in(ids[1], buf);
+    assert_eq!(
+        first,
+        Request::measurement(masstree_get(seqs[1].into(), "key:99999"), (ids[1], seqs[1]))
+    );
+    protocol.on_measurement_start();
+    let next = protocol.next_request(ids[0]);
+    assert_eq!(
+        next,
+        Request::measurement(masstree_get(seqs[0].into(), "key:100000"), (ids[0], seqs[0]))
+    );
+    assert_ne!(first.data.as_ptr(), next.data.as_ptr());
+    // An unbound ID below the dense interval has its own setup and sequence.
+    complete_masstree_handshake(&mut protocol, 0);
+    assert_eq!(protocol.next_request(0).request_id, (0, 0));
+    protocol.reset();
+    assert!(ids.into_iter().chain([0]).all(|conn| protocol.setup_pending(conn)));
+}
+
+#[test]
 fn masstree_new_and_default_handshake_each_connection_before_key_zero_gets() {
     #[rustfmt::skip]
     let second_get = vec![
@@ -1231,6 +1281,32 @@ fn masstree_set_value_sizes_cross_string_header_boundaries() {
                 (0, Request::measurement(set(1, b'2'), (0, 1))),
             ],
         );
+    }
+}
+
+#[test]
+fn masstree_templates_use_byte_lengths_at_each_key_header_boundary() {
+    for key_len in [31, 32, 255, 256, 65535, 65536] {
+        let prefix_len = key_len - u64::MAX.to_string().len();
+        let prefix = "é".repeat(prefix_len / 2) + if prefix_len % 2 == 1 { ":" } else { "" };
+        let key = format!("{prefix}{}", u64::MAX);
+        for (op, expected) in [
+            (MasstreeOp::Get, masstree_get(0, &key)),
+            (MasstreeOp::Set, masstree_set(0, &key, &[b'x'; 64])),
+        ] {
+            let mut protocol = MasstreeProtocol::with_workload_and_options(
+                op,
+                KeyGeneration::sequential(u64::MAX),
+                64,
+                prefix.clone(),
+                false,
+                None,
+                None,
+            );
+            protocol.mark_handshake_done(3);
+            let req = protocol.next_request_in(3, vec![0; key_len]);
+            assert_eq!(req, Request::measurement(expected, (3, 0)));
+        }
     }
 }
 

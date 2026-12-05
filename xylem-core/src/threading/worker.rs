@@ -233,6 +233,8 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     awaiting_steady: u64,
     /// Map of traffic group ID to protocol instance
     protocols: crate::slots::Slots<P>,
+    /// Storage from the last frame copied into a connection's send queue.
+    request_storage: Vec<u8>,
     stats: S,
     config: WorkerConfig,
     /// Optional request dumper for recording all requests
@@ -386,6 +388,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             awaiting_steady: 0,
             pool,
             protocols: bound,
+            request_storage: Vec::new(),
             stats,
             config,
             request_dumper: None,
@@ -1162,12 +1165,18 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         intended_ns: Option<u64>,
         connect_start_ts: Option<xylem_transport::Timestamp>,
     ) -> Result<(bool, bool, bool)> {
-        let state = self.pool.get_state(connection_id).expect("Connection state not found");
+        let steady = self.pool.steady();
+        let state = self.pool.get_state_mut(connection_id).expect("Connection state not found");
         let is_control = state.is_control();
         let protocol = self.protocols.at_mut(state.protocol_slot);
-        let request = protocol.next_request(connection_id);
+        let storage = if steady {
+            state.take_steady_request_storage()
+        } else {
+            std::mem::take(&mut self.request_storage)
+        };
+        let request = protocol.next_request_in(connection_id, storage);
         let preloading = self.pool.is_preloading();
-        if self.pool.steady() {
+        if steady {
             if request.metadata.expects_response
                 && !request.metadata.is_setup
                 && !request.metadata.is_warmup
@@ -1192,11 +1201,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             )));
         }
 
-        if request.metadata.is_setup {
+        let outcome = if request.metadata.is_setup {
             // Connection setup (a handshake, AUTH, ...) may carry
             // credentials: it is never dumped, measured or scheduled.
             self.pool.queue_setup(connection_id, &request.data, request.request_id)?;
-            Ok((true, false, false))
+            (true, false, false)
         } else {
             // Record request to dump file if enabled
             if let Some(ref dumper) = self.request_dumper {
@@ -1235,8 +1244,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     self.max_pending_depth = self.max_pending_depth.max(state.pending_count());
                 }
             }
-            Ok((false, is_one_way, is_measured))
-        }
+            (false, is_one_way, is_measured)
+        };
+        self.request_storage = request.data;
+        self.request_storage.clear();
+        Ok(outcome)
     }
 
     /// Write what was queued since the last flush and put it on the wire,

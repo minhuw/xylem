@@ -177,6 +177,14 @@ pub trait Protocol: Send {
     /// whether this is a warm-up request (stats should not be collected)
     fn next_request(&mut self, conn_id: usize) -> Request<Self::RequestId>;
 
+    /// Generate once, optionally reusing `storage` for the returned frame. Its
+    /// previous contents are disposable. Ownership of the result is the same
+    /// as for [`Self::next_request`], including through transport retries.
+    fn next_request_in(&mut self, conn_id: usize, storage: Vec<u8>) -> Request<Self::RequestId> {
+        drop(storage);
+        self.next_request(conn_id)
+    }
+
     /// Parse the response at the start of `data`
     ///
     /// # Arguments

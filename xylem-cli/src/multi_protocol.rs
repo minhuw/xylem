@@ -110,14 +110,18 @@ impl Protocol for MultiProtocol {
     type RequestId = (usize, u64);
 
     fn next_request(&mut self, conn_id: usize) -> Request<Self::RequestId> {
+        self.next_request_in(conn_id, Vec::new())
+    }
+
+    fn next_request_in(&mut self, conn_id: usize, storage: Vec<u8>) -> Request<Self::RequestId> {
         match self {
-            MultiProtocol::Redis(p) => p.next_request(conn_id),
-            MultiProtocol::MemcachedBinary(p) => p.next_request(conn_id),
-            MultiProtocol::MemcachedAscii(p) => p.next_request(conn_id),
-            MultiProtocol::Http(p) => p.next_request(conn_id),
-            MultiProtocol::XylemEcho(p) => p.next_request(conn_id),
+            MultiProtocol::Redis(p) => p.next_request_in(conn_id, storage),
+            MultiProtocol::MemcachedBinary(p) => p.next_request_in(conn_id, storage),
+            MultiProtocol::MemcachedAscii(p) => p.next_request_in(conn_id, storage),
+            MultiProtocol::Http(p) => p.next_request_in(conn_id, storage),
+            MultiProtocol::XylemEcho(p) => p.next_request_in(conn_id, storage),
             MultiProtocol::Masstree(p) => {
-                let request = p.next_request(conn_id);
+                let request = p.next_request_in(conn_id, storage);
                 Request::new(
                     request.data,
                     (request.request_id.0, request.request_id.1 as u64),
@@ -125,22 +129,22 @@ impl Protocol for MultiProtocol {
                 )
             }
             MultiProtocol::Dns(p) => {
-                let request = p.next_request(conn_id);
+                let request = p.next_request_in(conn_id, storage);
                 let (conn, id) = request.request_id;
                 Request::new(request.data, (conn, u64::from(id)), request.metadata)
             }
             MultiProtocol::NvmeTcp(p) => {
-                let request = p.next_request(conn_id);
+                let request = p.next_request_in(conn_id, storage);
                 let (conn, tag) = request.request_id;
                 Request::new(request.data, (conn, u64::from(tag)), request.metadata)
             }
             MultiProtocol::Http2(p) | MultiProtocol::Grpc(p) => {
-                let request = p.next_request(conn_id);
+                let request = p.next_request_in(conn_id, storage);
                 let (conn, stream) = request.request_id;
                 Request::new(request.data, (conn, u64::from(stream)), request.metadata)
             }
-            MultiProtocol::ClickHouse(p) => p.next_request(conn_id),
-            MultiProtocol::Stream(p) => p.next_request(conn_id),
+            MultiProtocol::ClickHouse(p) => p.next_request_in(conn_id, storage),
+            MultiProtocol::Stream(p) => p.next_request_in(conn_id, storage),
         }
     }
 
@@ -406,6 +410,22 @@ mod tests {
             Box::new(xylem_protocols::FixedCommandSelector::new(xylem_protocols::RedisOp::Get));
         let protocol = create_redis_protocol(selector);
         assert_eq!(protocol.name(), "redis");
+    }
+
+    #[test]
+    fn masstree_reuses_caller_storage_and_keeps_owned_frames_independent() {
+        let mut protocol = MultiProtocol::Masstree(xylem_protocols::MasstreeProtocol::default());
+        let storage = Vec::with_capacity(128);
+        let allocation = storage.as_ptr();
+        let setup = protocol.next_request_in(5, storage);
+        assert!(setup.metadata.is_setup);
+        protocol.parse_response(5, b"\x95\x00\x0f\xc3\x00\xa3Bag").unwrap();
+        let first = protocol.next_request_in(5, setup.data);
+        let next = protocol.next_request(5);
+        assert_eq!(first.data.as_ptr(), allocation);
+        assert_eq!(first.data, b"\x93\xce\x00\x00\x00\x00\xcc\x02\xa5key:0");
+        assert_eq!(next.request_id, (5, 1));
+        assert_ne!(next.data.as_ptr(), allocation);
     }
 
     #[test]
