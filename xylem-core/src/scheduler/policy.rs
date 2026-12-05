@@ -48,6 +48,13 @@ use xylem_common::ExponentialDistribution;
 /// Think of this like a coroutine in an async runtime - each connection is independent,
 /// and the scheduler just picks whichever connection's next request is ready.
 pub trait Policy: Send {
+    /// Whether requests are always due and the policy ignores the timestamps in
+    /// its scheduling callbacks for its entire lifetime. A worker running only
+    /// such policies can reuse its loop timestamp for these callbacks.
+    fn is_closed_loop(&self) -> bool {
+        false
+    }
+
     /// Get the absolute time (in nanoseconds) when this connection should next wake
     ///
     /// The first call starts a rate-driven policy's intended schedule: at its
@@ -228,6 +235,10 @@ impl Default for ClosedLoopPolicy {
 }
 
 impl Policy for ClosedLoopPolicy {
+    fn is_closed_loop(&self) -> bool {
+        true
+    }
+
     fn next_send_time(&mut self, _current_time_ns: u64) -> Option<u64> {
         None // Always ready to send
     }

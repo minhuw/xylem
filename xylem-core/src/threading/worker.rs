@@ -225,6 +225,8 @@ impl ThreadSendLagTracker {
 /// (time_bucket, group_id, connection_id).
 pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStatsCollector> {
     pool: ConnectionPool<G, P::RequestId>,
+    /// All policies ignore scheduling timestamps and there is no group dispatcher.
+    closed_loop: bool,
     /// Map of traffic group ID to protocol instance
     protocols: FastHashMap<usize, P>,
     stats: S,
@@ -368,6 +370,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             protocol.bind_connections(&pool.group_connection_ids(group_id));
         }
         Self {
+            closed_loop: pool.is_closed_loop(),
             pool,
             protocols,
             stats,
@@ -639,7 +642,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                         "All connections closed during warm-up".to_string(),
                     ));
                 }
-                match self.send_requests_before(warmup_end_ns) {
+                match self.send_requests_before(now_ns, warmup_end_ns) {
                     Ok(0) => {}
                     Ok(_) => self.last_io_ns = now_ns,
                     Err(error) => break Err(error),
@@ -715,7 +718,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 ));
             }
 
-            match self.send_requests_before(end_ns) {
+            match self.send_requests_before(now_ns, end_ns) {
                 Ok(0) => {}
                 Ok(_) => self.last_io_ns = now_ns,
                 Err(error) => break Err(error),
@@ -927,7 +930,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 stall_end_ns
             };
 
-            if self.send_requests()? > 0 {
+            if self.send_requests_before(now_ns, u64::MAX)? > 0 {
                 self.last_io_ns = now_ns;
             }
             let poll_timeout = self.poll_timeout(now_ns, wait_end_ns);
@@ -971,8 +974,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     }
 
     /// Send the requests due now; see [`Self::send_requests_before`]
+    #[cfg(test)]
     fn send_requests(&mut self) -> Result<usize> {
-        self.send_requests_before(u64::MAX)
+        self.send_requests_before(timing::time_ns(), u64::MAX)
     }
 
     /// Returns the number of requests it picked, setup requests included
@@ -981,7 +985,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// measurement window, even once the clock passed it: the window's
     /// arrivals are those intended before its end, each counted once as
     /// sent or unsent.
-    fn send_requests_before(&mut self, end_ns: u64) -> Result<usize> {
+    fn send_requests_before(&mut self, now_ns: u64, end_ns: u64) -> Result<usize> {
         // SEND PHASE: Send requests to ready connections
         // Rate limiting is handled by connection-level policies via pool's
         // ready_heap, or for group dispatch, by each group's arrival process
@@ -996,7 +1000,10 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let mut first_connection = None;
 
         let last_ns = end_ns.saturating_sub(1);
-        while let Some(pick) = self.pool.pick_send_at(timing::time_ns().min(last_ns)) {
+        let pass_ns = self.closed_loop.then_some(now_ns);
+        while let Some(pick) =
+            self.pool.pick_send_at(pass_ns.unwrap_or_else(timing::time_ns).min(last_ns))
+        {
             let connection_id = pick.connection_id;
             // The round's first connection sends at once when the round
             // moves on, as a kernel socket would have sent its first request;
@@ -1064,7 +1071,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
 
             if !was_setup && !preloading {
-                self.pool.on_request_sent(pick, timing::time_ns());
+                self.pool.on_request_sent(pick, pass_ns.unwrap_or_else(timing::time_ns));
             }
 
             // Try to re-add connection to heap if it still has capacity
@@ -1075,7 +1082,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             //
             // This maintains invariant: connection on heap ⟺ can send (pipeline not full AND protocol ready)
             let protocol = self.protocols.get(&group_id).expect("Protocol not found for group_id");
-            self.pool.try_schedule_connection(connection_id, protocol);
+            self.pool.try_schedule_connection_with_time(connection_id, protocol, pass_ns);
 
             sends_this_iteration += 1;
             if saw_one_way && end_ns != u64::MAX && timing::time_ns() >= end_ns {
@@ -1308,6 +1315,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.maintain_tx_queues(now_ns);
 
         let mut driven_sends = false;
+        let pass_ns = self.closed_loop.then_some(now_ns);
         for &connection_id in &ready_ids {
             let state = match self.pool.get_state(connection_id) {
                 Some(s) => s,
@@ -1458,7 +1466,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             // 1. Pipeline transitioned from full to available
             // 2. Protocol became ready (e.g., handshake completed)
             let protocol = self.protocols.get(&group_id).expect("Protocol not found for group_id");
-            self.pool.try_schedule_connection(connection_id, protocol);
+            self.pool.try_schedule_connection_with_time(connection_id, protocol, pass_ns);
         }
         self.ready_ids = ready_ids;
         // Driven sends answer the peer at once, like the first send of a round
@@ -2198,6 +2206,73 @@ mod tests {
         assert_eq!(io.sent_on, [0, 1, 2, 0]);
         let sizes: Vec<usize> = io.sent.iter().map(Vec::len).collect();
         assert_eq!(sizes, [8, 16, 16, 8]);
+    }
+
+    #[test]
+    fn closed_loop_pass_clock_preserves_request_order_and_transport_latencies() {
+        use xylem_transport::TxTimestampInfo;
+
+        // Both policies are always ready. The custom policy takes fresh clock
+        // readings, providing a reference for the built-in closed-loop path.
+        for closed_loop in [false, true] {
+            let factory = FakeFactory::default();
+            let scheduler = if closed_loop {
+                UniformPolicyScheduler::closed_loop()
+            } else {
+                UniformPolicyScheduler::new(|| Box::new(FeedbackPolicy(Default::default())))
+            };
+            let config = WorkerConfig {
+                target: "127.0.0.1:1".parse().unwrap(),
+                duration: Duration::from_secs(1),
+                conn_count: 3,
+                max_pending_per_conn: 1,
+                drain_timeout: FAKE_DRAIN_TIMEOUT,
+            };
+            let mut stats = TupleStatsCollector::default();
+            stats.register_group_policy(0, SamplingPolicy::Limited { max_samples: 16, rate: 1.0 });
+            let mut worker =
+                Worker::new(&factory, FakeProtocol::default(), stats, config, Box::new(scheduler))
+                    .unwrap();
+            assert_eq!(worker.closed_loop, closed_loop);
+            assert_eq!(worker.send_requests_before(17, u64::MAX).unwrap(), 3);
+
+            // Free the full pipelines in a different order. Each request has
+            // its own transport TX/RX pair, independent of either pass time.
+            for id in [2u64, 0, 1] {
+                let tx_ns = 10_000 + 300 * id;
+                let rx_ns = tx_ns + 1_000 * (id + 1);
+                {
+                    let mut io = factory.0.lock().unwrap();
+                    io.response_connection_id = id as usize;
+                    io.tx_timestamps.push(TxTimestampInfo {
+                        conn_id: id as usize,
+                        tx_end: id as u32 + 1,
+                        cumulative: true,
+                        timestamp: sw_stamp(tx_ns),
+                    });
+                }
+                respond_with_rx_stamp(&factory, id, rx_ns);
+                worker.process_responses(Duration::ZERO).unwrap();
+            }
+            assert_eq!(worker.send_requests_before(29, u64::MAX).unwrap(), 3);
+            let io = factory.0.lock().unwrap();
+            let stream: Vec<_> = io
+                .sent_on
+                .iter()
+                .zip(&io.sent)
+                .map(|(&conn, data)| {
+                    (conn, u64::from_le_bytes(data.as_slice().try_into().unwrap()))
+                })
+                .collect();
+            assert_eq!(stream, [(0, 0), (1, 1), (2, 2), (2, 3), (0, 4), (1, 5)]);
+            let connections = worker.stats.aggregate_by_connection(0, Duration::from_secs(1));
+            for id in 0..3 {
+                let latency = &connections[&(0, id)].latency;
+                assert_eq!(latency.latency_sample_count, 1);
+                assert_eq!(latency.mean_latency, Duration::from_micros(id as u64 + 1));
+            }
+            assert_eq!(worker.stats.send_lag_global().sample_count, 0);
+        }
     }
 
     #[test]
@@ -3770,7 +3845,7 @@ mod tests {
         let end_ns = start_ns + 3_000_000;
         worker.anchor_schedules(start_ns);
         timing::busy_wait_until(end_ns + 2_000_000);
-        assert_eq!(worker.send_requests_before(end_ns).unwrap(), 3);
+        assert_eq!(worker.send_requests_before(start_ns, end_ns).unwrap(), 3);
         worker.record_unsent(end_ns);
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.unsent), (3, 0));

@@ -2485,6 +2485,13 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         total_removed
     }
 
+    /// Group dispatchers run their own arrival processes even though their
+    /// individual connections have closed-loop policies.
+    pub(crate) fn is_closed_loop(&self) -> bool {
+        self.dispatchers.is_empty()
+            && self.connection_states.values().all(|state| state.policy.is_closed_loop())
+    }
+
     /// Pick the next ready connection (O(log N) via min-heap)
     ///
     /// Pops the next ready connection from the heap and marks it as off-heap.
@@ -2600,6 +2607,15 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     where
         P: Protocol,
     {
+        self.try_schedule_connection_with_time(connection_id, protocol, None)
+    }
+
+    pub(crate) fn try_schedule_connection_with_time<P: Protocol>(
+        &mut self,
+        connection_id: usize,
+        protocol: &P,
+        pass_ns: Option<u64>,
+    ) -> bool {
         let preloading = self.preloading;
         let Some(state) = self.connection_states.get_mut(&connection_id) else {
             return false;
@@ -2630,7 +2646,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         if !protocol.can_send(connection_id) {
             return false;
         }
-        let current_time_ns = crate::timing::time_ns();
+        let current_time_ns = pass_ns.unwrap_or_else(crate::timing::time_ns);
 
         // Add to heap regardless of next_send_time
         // - Connection setup or closed-loop (None): ready immediately
