@@ -1333,6 +1333,10 @@ impl Protocol for MasstreeProtocol {
         }
     }
 
+    fn steady_request_response(&self, conn_id: usize) -> bool {
+        self.verify.is_none() && self.is_handshake_done(conn_id) && !self.preload_pending(conn_id)
+    }
+
     fn can_send(&self, conn_id: usize) -> bool {
         // Allow sending unless handshake is pending (sent but not responded)
         //

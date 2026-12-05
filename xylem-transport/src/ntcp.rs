@@ -1318,6 +1318,10 @@ fn stamp_records(connection: ConnId) -> Vec<TimestampEvent> {
 }
 
 impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
+    fn user_timestamped_stream(&self) -> bool {
+        self.nic.is_none()
+    }
+
     fn add_connection(&mut self, target: &SocketAddr) -> Result<usize> {
         // Take an id only once ntcp accepted the connection, so that a
         // refused `connect` leaves nothing behind

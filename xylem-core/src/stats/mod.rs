@@ -42,6 +42,11 @@ pub struct ReceivedAt {
 /// `TupleStatsCollector` implements this trait and groups stats by
 /// (time_bucket, group_id, connection_id).
 pub trait StatsRecorder: Send {
+    /// Both the group and global distributions keep all samples, with no per-connection records.
+    fn unlimited_totals(&self, _group: usize) -> bool {
+        false
+    }
+
     /// Record a latency sample of a request completed by a successful response
     ///
     /// A latency recorded after [`Self::end_measurement`] belongs to a request
@@ -166,6 +171,10 @@ pub trait StatsRecorder: Send {
 
 // Implement StatsRecorder for TupleStatsCollector (uses all dimensions)
 impl StatsRecorder for TupleStatsCollector {
+    fn unlimited_totals(&self, group: usize) -> bool {
+        self.has_unlimited_totals(group)
+    }
+
     fn record_latency(&mut self, group_id: usize, connection_id: usize, latency: Duration) {
         TupleStatsCollector::record_latency(self, group_id, connection_id, latency);
     }

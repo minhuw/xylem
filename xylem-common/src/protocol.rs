@@ -227,6 +227,14 @@ pub trait Protocol: Send {
         data: &'a [u8],
     ) -> anyhow::Result<Parsed<'a, Self::RequestId>>;
 
+    /// Opt in after setup/preload on this live connection. Until close or
+    /// reset, every next request is a load request expecting a reply, always
+    /// eligible when credit is free. There is no quota, unsolicited traffic,
+    /// driven output or cross-connection wakeup. Framing remains unchanged.
+    fn steady_request_response(&self, _conn_id: usize) -> bool {
+        false
+    }
+
     /// Check if the protocol is ready to send a request on this connection
     ///
     /// This allows protocols to impose their own constraints beyond pipeline depth.

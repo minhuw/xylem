@@ -204,6 +204,10 @@ impl Protocol for MultiProtocol {
         }
     }
 
+    fn steady_request_response(&self, conn_id: usize) -> bool {
+        matches!(self, Self::Masstree(p) if p.steady_request_response(conn_id))
+    }
+
     fn can_send(&self, conn_id: usize) -> bool {
         match self {
             MultiProtocol::Redis(p) => p.can_send(conn_id),

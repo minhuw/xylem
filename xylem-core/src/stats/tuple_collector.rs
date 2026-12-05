@@ -1046,6 +1046,12 @@ impl TupleStatsCollector {
         self.group_sampling_policies.insert(group_id, policy);
     }
 
+    pub(super) fn has_unlimited_totals(&self, group: usize) -> bool {
+        !self.keep_records
+            && matches!(self.sampling_policy, SamplingPolicy::Unlimited)
+            && matches!(self.get_group_policy(group), SamplingPolicy::Unlimited)
+    }
+
     fn get_group_policy(&self, group_id: usize) -> &SamplingPolicy {
         self.group_sampling_policies.get(&group_id).unwrap_or(&self.sampling_policy)
     }

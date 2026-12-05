@@ -55,6 +55,12 @@ pub trait Policy: Send {
         false
     }
 
+    /// A stateless immediate policy has no schedule or feedback side effects.
+    /// The worker may elide its ready, sent, intended and response callbacks.
+    fn is_stateless_immediate(&self) -> bool {
+        false
+    }
+
     /// Get the absolute time (in nanoseconds) when this connection should next wake
     ///
     /// The first call starts a rate-driven policy's intended schedule: at its
@@ -235,6 +241,10 @@ impl Default for ClosedLoopPolicy {
 }
 
 impl Policy for ClosedLoopPolicy {
+    fn is_stateless_immediate(&self) -> bool {
+        true
+    }
+
     fn is_closed_loop(&self) -> bool {
         true
     }

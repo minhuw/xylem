@@ -6,6 +6,7 @@
 //! Uses `ConnectionGroup` internally for efficient I/O multiplexing - a single
 //! poll syscall checks all connections in the pool.
 
+use crate::scheduler::ready_heap::SlotKey;
 use crate::scheduler::{GroupDispatcher, Policy, ReadyHeap};
 use crate::stats::{LatencyBreakdown, MAX_ERROR_KINDS, MAX_ERROR_KIND_LEN, OTHER_ERROR_KIND};
 use crate::traffic_group::OnError;
@@ -142,8 +143,42 @@ pub struct Completion<ReqId> {
     pub deferred: bool,
     /// True when this completion came from an unsolicited server payload on a
     /// protocol where [`Protocol::accepts_unsolicited_responses`] is true and
-    /// no matching request was in `pending_map`.
+    /// no matching request was in `pending`.
     pub unsolicited: bool,
+}
+
+/// A read usually finishes one response. Extra coalesced completions reuse
+/// the worker's overflow storage. Neither feedback nor reporting can see a
+/// partial batch after a trailing parse error.
+pub(crate) struct ReadBatch<Id> {
+    first: Option<Completion<Id>>,
+    extra: Vec<Completion<Id>>,
+}
+
+impl<Id> ReadBatch<Id> {
+    pub fn new() -> Self {
+        Self { first: None, extra: Vec::new() }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+    fn clear(&mut self) {
+        self.first = None;
+        self.extra.clear();
+    }
+    fn push(&mut self, response: Completion<Id>) {
+        if self.first.is_none() {
+            self.first = Some(response);
+        } else {
+            self.extra.push(response);
+        }
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &Completion<Id>> {
+        self.first.iter().chain(&self.extra)
+    }
+    fn into_vec(self) -> Vec<Completion<Id>> {
+        self.first.into_iter().chain(self.extra).collect()
+    }
 }
 
 /// The latency sample of a measurement request whose successful response
@@ -348,13 +383,17 @@ struct TxEntry<ReqId> {
     seq: u64,
 }
 
+mod requests;
+use requests::Requests;
+
 /// Per-connection application state (no transport - I/O goes through ConnectionGroup)
 ///
 /// # Pending Request Tracking
 ///
 /// Uses two data structures for efficient request tracking:
 ///
-/// 1. `pending_map: FastHashMap<ReqId, PendingRequest>` - Primary storage, O(1) lookup by request ID
+/// 1. `requests` holds queued frames and their last-byte receipts. Depth one stores
+///    one inline tagged request; deeper pipelines index receipts by the full ID.
 ///    Used when responses arrive (protocol provides req_id)
 ///
 /// 2. `tx_pending_queue: VecDeque<TxEntry>` - Queue for TX timestamp correlation
@@ -364,11 +403,11 @@ struct TxEntry<ReqId> {
 ///    ends wrapping), TX timestamps are matched from front (kernel delivers in order).
 ///
 /// Flow (see `xylem_transport`'s "TX Timestamp Correlation" for the contract):
-/// - send() -> push_back to tx_pending_queue if `tx` is Some, insert into pending_map
+/// - send() -> push_back to tx_pending_queue if `tx` is Some, insert into pending
 /// - poll_tx_timestamps() -> a cumulative stamp pops from front while end <= tx_end; an
-///   exact stamp removes only the entry with end == tx_end; set pending_map[req_id].tx_kernel_ts,
+///   exact stamp removes only the entry with end == tx_end; set pending[req_id].tx_kernel_ts,
 ///   or take the sample of a deferred response
-/// - recv() -> lookup pending_map by req_id, compute latency
+/// - recv() -> lookup pending by req_id, compute latency
 ///
 /// A successful measurement response with a kernel RX timestamp that arrives before its
 /// request's TX timestamp completes the request at once, but its latency sample waits in
@@ -384,9 +423,9 @@ struct TxEntry<ReqId> {
 /// connection leave in one write at the pool's flush, or in writes of
 /// [`WRITE_BATCH_BYTES`] as they are queued, and bytes the
 /// transport does not take wait for the connection to become writable,
-/// ahead of anything queued later. A request enters `pending_map`, with
+/// ahead of anything queued later. A request enters `pending`, with
 /// the timestamp of the write that took its last byte, only then; until
-/// then it waits in `unsent` and holds its pipeline slot.
+/// then it waits in the queued state and holds its pipeline slot.
 ///
 /// # Scheduling Invariant
 ///
@@ -402,6 +441,9 @@ struct TxEntry<ReqId> {
 pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     /// Connection ID in the ConnectionGroup
     connection_id: usize,
+    /// Incarnation at which the current socket was opened.
+    generation: u64,
+    pub(crate) protocol_slot: usize,
     /// Target address
     target: SocketAddr,
     /// Local socket address, if the transport has one (see
@@ -409,8 +451,8 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     local_addr: Option<SocketAddr>,
     /// Maximum pending requests allowed
     max_pending_requests: usize,
-    /// Primary storage: ReqId -> PendingRequest for O(1) response lookup
-    pending_map: FastHashMap<ReqId, PendingRequest>,
+    /// Owns each queued or awaiting request and its pipeline credit.
+    requests: Requests<ReqId>,
     /// Sends waiting for their TX timestamps, in send order - push back, pop front
     tx_pending_queue: VecDeque<TxEntry<ReqId>>,
     /// [`TxEntry::seq`] of the next stamped send
@@ -472,9 +514,7 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     /// Bytes ever queued, and ever taken by the transport: stream offsets
     queued_bytes: u64,
     sent_bytes: u64,
-    /// Queued requests whose last byte the transport has not taken, in order
-    unsent: VecDeque<QueuedRequest<ReqId>>,
-    /// Number of entries in `unsent` with `expects_response == false`
+    /// Number of queued requests with `expects_response == false`
     unsent_one_way: usize,
     /// On the pool's list of connections to write at its next flush
     staged: bool,
@@ -506,13 +546,12 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     ) -> Self {
         Self {
             connection_id,
+            generation: 0,
+            protocol_slot: usize::MAX,
             target,
             local_addr: None,
             max_pending_requests,
-            pending_map: FastHashMap::with_capacity_and_hasher(
-                max_pending_requests.min(INITIAL_PENDING_CAPACITY),
-                Default::default(),
-            ),
+            requests: Requests::new(max_pending_requests),
             tx_pending_queue: VecDeque::new(),
             next_tx_seq: 0,
             deferred: FastHashMap::default(),
@@ -541,7 +580,6 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             out_head: 0,
             queued_bytes: 0,
             sent_bytes: 0,
-            unsent: VecDeque::new(),
             unsent_one_way: 0,
             staged: false,
             write_blocked: false,
@@ -624,19 +662,27 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     fn reset_io_for_reconnect(&mut self, next_state: ReconnectState) {
         self.recv_len = 0;
         self.tx_pending_queue.clear();
-        self.next_tx_seq = 0;
+        // Old deferred deadlines can remain until the next maintenance pass.
+        // Never recycle their sequence numbers on the replacement socket.
         self.absorbed_bytes = 0;
         self.write_blocked = false;
         self.out.clear();
         self.out_head = 0;
         self.queued_bytes = 0;
         self.sent_bytes = 0;
-        self.unsent.clear();
+        self.requests.clear_queued();
         self.unsent_one_way = 0;
         self.staged = false;
         self.requests_sent_on_conn = 0;
         self.cap_blocked = false;
         self.reconnect_state = next_state;
+    }
+
+    fn key(&self) -> SlotKey {
+        SlotKey {
+            id: self.connection_id,
+            generation: self.generation,
+        }
     }
 
     /// Get connection ID
@@ -658,7 +704,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// Get pending request count: requests sent and waiting for their
     /// responses, and requests queued but not yet taken by the transport
     pub fn pending_count(&self) -> usize {
-        self.pending_map.len() + self.unsent.len()
+        self.requests.depth()
     }
 
     /// Whether queued bytes wait for the connection to become writable
@@ -710,7 +756,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
 
     /// Number of pending measurement (non-warmup) requests the transport took
     pub fn measured_pending_count(&self) -> usize {
-        self.pending_map.values().filter(|pending| !pending.is_warmup).count()
+        self.requests.count(|p| !p.is_warmup)
     }
 
     /// Notify the policy that a request was sent
@@ -742,7 +788,11 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// request it carries, if any
     fn queue(&mut self, data: &[u8], request: Option<QueueMeta<ReqId>>) {
         self.out.extend_from_slice(data);
-        self.queued_bytes += data.len() as u64;
+        self.queue_metadata(data.len(), request);
+    }
+
+    fn queue_metadata(&mut self, len: usize, request: Option<QueueMeta<ReqId>>) {
+        self.queued_bytes += len as u64;
         if let Some(meta) = request {
             if !meta.is_setup {
                 self.requests_sent_on_conn += 1;
@@ -750,9 +800,9 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             if !meta.expects_response {
                 self.unsent_one_way += 1;
             }
-            self.unsent.push_back(QueuedRequest {
+            self.requests.queue(QueuedRequest {
                 end: self.queued_bytes,
-                len: data.len(),
+                len,
                 req_id: meta.req_id,
                 intended_ns: meta.intended_ns,
                 is_warmup: meta.is_warmup,
@@ -767,7 +817,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// Mark queued requests whose last byte the transport has not taken yet as
     /// having hit transport write backpressure.
     fn mark_unsent_write_blocked(&mut self) {
-        for request in self.unsent.iter_mut().rev() {
+        for request in self.requests.queued_mut().rev() {
             if request.write_blocked {
                 break;
             }
@@ -792,7 +842,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     fn abandon_unsent_with_write_blocked(&mut self) -> (u64, u64) {
         let mut abandoned = 0;
         let mut abandoned_write_blocked = 0;
-        for request in &mut self.unsent {
+        for request in self.requests.queued_mut() {
             if request.intended_ns.is_some() && !request.is_warmup && !request.is_setup {
                 request.is_warmup = true;
                 abandoned += 1;
@@ -816,8 +866,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// Mark the connection closed and drop its pending and queued requests
     fn close(&mut self) {
         self.closed = true;
-        self.pending_map.clear();
-        self.unsent.clear();
+        self.requests.clear();
         self.unsent_one_way = 0;
         self.out.clear();
         self.out_head = 0;
@@ -837,7 +886,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// The TX range of the write is given to its last request; one ending
     /// earlier in it ends that many bytes into the range. Datagram
     /// transports count datagrams, but write one request at a time.
-    fn on_progress(&mut self, progress: SendProgress, sent: &mut Vec<SentRequest>) {
+    fn on_progress(&mut self, progress: SendProgress, mut sent: impl FnMut(SentRequest)) {
         let before = self.sent_bytes;
         self.sent_bytes += progress.accepted as u64;
         self.out_head += progress.accepted;
@@ -849,8 +898,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             self.out_head = 0;
         }
         let receipt = progress.receipt;
-        while self.unsent.front().is_some_and(|request| request.end <= self.sent_bytes) {
-            let request = self.unsent.pop_front().expect("checked the front");
+        while let Some(request) = self.requests.take_accepted(self.sent_bytes) {
             if !request.expects_response {
                 self.unsent_one_way = self.unsent_one_way.saturating_sub(1);
             }
@@ -877,7 +925,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                     request.connect_start_ts,
                 );
             }
-            sent.push(SentRequest {
+            sent(SentRequest {
                 group_id: self.group_id,
                 connection_id: self.connection_id,
                 bytes: request.len,
@@ -935,7 +983,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             let deadline_ns = send_ts.clock_ns().saturating_add(timeout_ns);
             self.deadlines.push_back((deadline_ns, req_id.clone()));
         }
-        self.pending_map.insert(
+        self.requests.insert(
             req_id,
             PendingRequest {
                 send_ts,
@@ -955,8 +1003,8 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// spent waiting for setup replies into send lag and a burst of overdue
     /// sends. The schedule restarts at its first intended time from then on.
     fn finish_setup_request(&mut self) {
-        let unsent_setup = self.unsent.iter().any(|request| request.is_setup);
-        if !unsent_setup && !self.pending_map.values().any(|pending| pending.is_setup) {
+        let unsent_setup = self.requests.queued_mut().any(|request| request.is_setup);
+        if !unsent_setup && self.requests.count(|p| p.is_setup) == 0 {
             self.policy.reset();
         }
     }
@@ -1018,7 +1066,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             return true;
         }
         // A request that reused the ID of a completed one is another send
-        match self.pending_map.get_mut(&entry.req_id) {
+        match self.requests.get_mut(&entry.req_id) {
             Some(pending) if pending.tx_seq == Some(entry.seq) => {
                 pending.tx_kernel_ts = Some(tx_ts);
                 true
@@ -1110,7 +1158,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// entries of completed requests in front of it
     fn next_deadline(&mut self) -> Option<u64> {
         while let Some((deadline_ns, req_id)) = self.deadlines.front() {
-            if self.pending_map.contains_key(req_id) {
+            if self.requests.get(req_id).is_some() {
                 return Some(*deadline_ns);
             }
             self.deadlines.pop_front();
@@ -1130,7 +1178,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 break;
             }
             let (_, req_id) = self.deadlines.pop_front().expect("next_deadline found an entry");
-            let pending = self.pending_map.remove(&req_id).expect("next_deadline checked it");
+            let pending = self.requests.remove(&req_id).expect("next_deadline checked it");
             if let (None, Some(seq)) = (pending.tx_kernel_ts, pending.tx_seq) {
                 self.remove_tx_entry(seq);
             }
@@ -1173,7 +1221,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         accepts_unsolicited: bool,
         error: Option<ErrorKindId>,
     ) -> Result<Option<Completion<ReqId>>> {
-        let Some(pending) = self.pending_map.remove(&req_id) else {
+        let Some(pending) = self.requests.remove(&req_id) else {
             if let Some(is_warmup) = self.timed_out_ids.remove(&req_id) {
                 if !is_warmup {
                     self.late_responses += 1;
@@ -1271,7 +1319,9 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             self.recv_buffer.resize(needed, 0);
         }
         self.recv_buffer[self.recv_len..needed].copy_from_slice(data);
-        self.process_received(data.len(), recv_ts, false, process_fn)
+        let mut responses = ReadBatch::new();
+        self.process_received(data.len(), recv_ts, false, &mut responses, process_fn)?;
+        Ok(responses.into_vec())
     }
 
     /// Unparsed bytes buffered from earlier reads
@@ -1296,7 +1346,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
 
     /// Process `len` bytes the transport read into `recv_spare()`
     ///
-    /// Returns a [`Completion`] for each completed response; its error kind
+    /// Appends a [`Completion`] for each completed response; its error kind
     /// is set for an error reply. Bytes the parser absorbs count toward the
     /// next completed response. The latency is the request's send lag plus
     /// its service latency, from the send to the receive timestamp. With
@@ -1306,19 +1356,19 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         len: usize,
         recv_ts: Timestamp,
         accepts_unsolicited: bool,
+        responses: &mut ReadBatch<ReqId>,
         mut process_fn: F,
-    ) -> Result<Vec<Completion<ReqId>>>
+    ) -> Result<()>
     where
         F: for<'a> FnMut(&'a [u8]) -> Result<Parsed<'a, ReqId>>,
     {
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         // A read can finish a near-limit frame and contain subsequent frames.
         // Limit individual frames, not the sum of buffered and newly read bytes.
         self.recv_len += len;
-        let mut responses = Vec::new();
         let mut cursor = 0;
         while cursor < self.recv_len {
             let available = self.recv_len - cursor;
@@ -1355,7 +1405,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         self.recv_buffer.copy_within(cursor..self.recv_len, 0);
         self.recv_len -= cursor;
 
-        Ok(responses)
+        Ok(())
     }
 
     /// Process one datagram of `len` bytes the transport read into `recv_spare()`
@@ -1363,20 +1413,20 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// The datagram is parsed on its own: nothing of it is kept for the next
     /// one. The parser may absorb bytes without completing a request (a
     /// fragment, duplicate, or stray), but must consume the whole datagram.
-    /// Returns the completed responses like [`Self::process_received`]; each
+    /// Appends the completed responses like [`Self::process_received`]; each
     /// one's byte count includes the absorbed bytes before it.
     fn process_datagram<F>(
         &mut self,
         len: usize,
         recv_ts: Timestamp,
         accepts_unsolicited: bool,
+        responses: &mut ReadBatch<ReqId>,
         mut process_fn: F,
-    ) -> Result<Vec<Completion<ReqId>>>
+    ) -> Result<()>
     where
         F: for<'a> FnMut(&'a [u8]) -> Result<Parsed<'a, ReqId>>,
     {
         debug_assert_eq!(self.recv_len, 0, "datagrams leave no unparsed bytes");
-        let mut responses = Vec::new();
         let mut cursor = 0;
         while cursor < len {
             let available = len - cursor;
@@ -1406,7 +1456,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 responses.push(completion);
             }
         }
-        Ok(responses)
+        Ok(())
     }
 }
 
@@ -1420,6 +1470,13 @@ pub struct Pick {
     dispatcher: Option<usize>,
 }
 
+/// The flush list doubles as the commit order for depth-one writes. A zero
+/// length means this flush did not accept a measured request's last byte.
+struct StagedWrite {
+    id: usize,
+    measured_bytes: usize,
+}
+
 /// Connection pool managing multiple connections with per-connection policies
 ///
 /// Uses a single `ConnectionGroup` internally for efficient I/O multiplexing.
@@ -1431,7 +1488,9 @@ pub struct ConnectionPool<G: ConnectionGroup, ReqId: Eq + Hash + Clone> {
     /// Connection group for I/O (single multiplexer for all connections)
     group: G,
     /// Per-connection application state
-    connection_states: FastHashMap<usize, ConnectionState<ReqId>>,
+    connection_states: crate::slots::Slots<ConnectionState<ReqId>>,
+    /// Poll snapshots predate all subsequent socket incarnations.
+    generation: u64,
     /// Ordered list of connection IDs for iteration
     connection_ids: Vec<usize>,
     /// Min-heap for O(log N) lookup of next ready connection
@@ -1447,7 +1506,7 @@ pub struct ConnectionPool<G: ConnectionGroup, ReqId: Eq + Hash + Clone> {
     /// `None` when none can. May be earlier than the true next deadline.
     next_deadline_ns: Option<u64>,
     /// Connections with bytes queued since the last flush, which writes them
-    staged: Vec<usize>,
+    staged: Vec<StagedWrite>,
     /// Requests the transport took since the last [`Self::take_sent`]
     sent: Vec<SentRequest>,
     /// See [`Self::set_preloading`]
@@ -1561,8 +1620,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             .iter()
             .map(|(group_id, _, count, _, _)| roles.get(group_id).map_or(*count, Vec::len))
             .sum();
-        let mut connection_states =
-            FastHashMap::with_capacity_and_hasher(total_connections, Default::default());
+        let mut connection_states = crate::slots::Slots::with_capacity(total_connections);
         let mut connection_ids = Vec::with_capacity(total_connections);
         let mut ready_heap = ReadyHeap::new();
         let mut dispatchers: Vec<GroupDispatcher> = Vec::new();
@@ -1648,6 +1706,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             datagram: group.is_datagram(),
             group,
             connection_states,
+            generation: 0,
             connection_ids,
             ready_heap,
             dispatchers,
@@ -1673,6 +1732,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// regardless of `max_pending_requests`, and holds the others until
     /// preload ends and their schedules are anchored again
     pub fn set_preloading(&mut self, preloading: bool) {
+        self.leave_steady();
         self.preloading = preloading;
     }
 
@@ -1777,6 +1837,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// pipeline, gets no latency, and a late response to it is dropped.
     /// `None` (the default) waits forever. Applies to requests sent from now on.
     pub fn set_request_timeout(&mut self, group_id: usize, timeout: Option<Duration>) {
+        self.leave_steady();
         for state in self.connection_states.values_mut() {
             if state.group_id == group_id {
                 state.request_timeout = timeout;
@@ -1797,6 +1858,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// Set the maximum requests per connection for traffic group `group_id`
     /// before closing and reconnecting (`None` keeps connections persistent)
     pub fn set_max_requests_per_connection(&mut self, group_id: usize, limit: Option<u64>) {
+        self.leave_steady();
         for state in self.connection_states.values_mut() {
             if state.group_id == group_id {
                 state.max_requests_per_connection = limit;
@@ -1874,7 +1936,9 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         let connect_start_ts = Timestamp::now();
         let started_ns = crate::timing::time_ns();
 
-        if self.group.start_reconnect(connection_id, &target)? {
+        let connected = self.group.start_reconnect(connection_id, &target)?;
+        self.invalidate_socket(connection_id);
+        if connected {
             let local_addr = self.group.local_addr(connection_id);
             let state = self
                 .connection_states
@@ -1948,16 +2012,13 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// ready to reconnect on the next scheduled send (keeps slot and buffers).
     pub fn close_for_reconnect(&mut self, connection_id: usize) -> Result<()> {
         self.group.close(connection_id)?;
+        self.invalidate_socket(connection_id);
         if let Some(state) = self.connection_states.get_mut(&connection_id) {
             if state.is_draining_for_reconnect() {
                 self.draining_for_reconnect -= 1;
             }
             state.give_up_all_deferred(&mut self.deferred_samples);
-            let was_staged = state.staged;
             state.reset_io_for_reconnect(ReconnectState::NeedsReconnect);
-            if was_staged {
-                self.staged.retain(|&id| id != connection_id);
-            }
         }
         Ok(())
     }
@@ -2052,22 +2113,54 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// A connection waiting to become writable is left for
     /// [`Self::write_queued`] once it is.
     pub fn flush(&mut self) -> Result<()> {
-        let mut staged = std::mem::take(&mut self.staged);
+        self.flush_reporting(None::<fn(usize, usize, usize)>)
+    }
+
+    /// Finish stats after the group flush (including its accepted prefix on
+    /// error). An immediate threshold write can already have sent events;
+    /// in that case keep them together in their original acceptance order.
+    pub(crate) fn flush_reporting(
+        &mut self,
+        record: Option<impl FnMut(usize, usize, usize)>,
+    ) -> Result<()> {
+        let mut record = record.filter(|_| self.steady() && self.sent.is_empty());
         let mut result = Ok(());
-        for &connection_id in &staged {
-            let Some(state) = self.connection_states.get_mut(&connection_id) else {
+        for entry in &mut self.staged {
+            let Some(state) = self.connection_states.get_mut(&entry.id) else {
                 continue;
             };
             state.staged = false;
-            if result.is_ok() && !state.write_blocked {
-                result = self.write_queued(connection_id);
+            if result.is_err() || state.write_blocked {
+                continue;
+            }
+            result =
+                Self::write_state(&mut self.group, state, &mut self.next_deadline_ns, |sent| {
+                    if record.is_none() {
+                        self.sent.push(sent);
+                        return;
+                    }
+                    debug_assert!(
+                        sent.expects_response && sent.lag.is_none() && !sent.write_blocked
+                    );
+                    if sent.measured {
+                        entry.measured_bytes = sent.bytes;
+                    }
+                });
+        }
+        let result = result.and_then(|_| self.group.flush().map_err(Into::into));
+        if let Some(record) = &mut record {
+            for entry in &self.staged {
+                if entry.measured_bytes != 0 {
+                    record(
+                        self.connection_states.at(entry.id).group_id,
+                        entry.id,
+                        entry.measured_bytes,
+                    );
+                }
             }
         }
-        staged.clear();
-        self.staged = staged;
-        result?;
-        self.group.flush()?;
-        Ok(())
+        self.staged.clear();
+        result
     }
 
     /// Hand the bytes queued on `connection_id` to the transport, as many as
@@ -2082,19 +2175,30 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             .connection_states
             .get_mut(&connection_id)
             .ok_or_else(|| crate::Error::Connection("Connection not found".to_string()))?;
+        Self::write_state(&mut self.group, state, &mut self.next_deadline_ns, |sent| {
+            self.sent.push(sent)
+        })
+    }
+
+    fn write_state(
+        group: &mut G,
+        state: &mut ConnectionState<ReqId>,
+        next_deadline_ns: &mut Option<u64>,
+        sent: impl FnMut(SentRequest),
+    ) -> Result<()> {
         if state.closed {
             return Ok(());
         }
         let data = state.unsent_bytes();
         if !data.is_empty() {
-            let progress = self.group.try_send(connection_id, data)?;
+            let progress = group.try_send(state.connection_id, data)?;
             let deadlines = state.deadlines.len();
-            state.on_progress(progress, &mut self.sent);
+            state.on_progress(progress, sent);
             if state.deadlines.len() > deadlines {
                 // Deadlines grow in send order, so the first new one is the earliest
                 let deadline_ns = state.deadlines[deadlines].0;
-                self.next_deadline_ns =
-                    Some(self.next_deadline_ns.map_or(deadline_ns, |next| next.min(deadline_ns)));
+                *next_deadline_ns =
+                    Some(next_deadline_ns.map_or(deadline_ns, |next| next.min(deadline_ns)));
             }
         }
         let blocked = !state.unsent_bytes().is_empty();
@@ -2103,9 +2207,13 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         }
         if blocked != state.write_blocked {
             state.write_blocked = blocked;
-            self.group.set_write_interest(connection_id, blocked)?;
+            group.set_write_interest(state.connection_id, blocked)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn has_sent_events(&self) -> bool {
+        !self.sent.is_empty()
     }
 
     /// Take the requests the transport took the last byte of since the last
@@ -2149,7 +2257,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         }
         if !state.staged {
             state.staged = true;
-            self.staged.push(connection_id);
+            self.staged.push(StagedWrite { id: connection_id, measured_bytes: 0 });
         }
         Ok(())
     }
@@ -2161,7 +2269,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     pub fn poll(&mut self, timeout: Duration, ready: &mut Vec<usize>) -> Result<()> {
         self.group.poll(timeout, ready)?;
         // Filter to only include connections we're tracking
-        ready.retain(|id| self.connection_states.contains_key(id));
+        ready.retain(|id| self.connection_states.get(id).is_some());
         Ok(())
     }
 
@@ -2229,12 +2337,38 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         )
     }
 
+    /// The pick reserved this slot's sole credit. Move the generated frame
+    /// into its normal byte queue so retries use the same bytes and tag.
+    pub(crate) fn queue_steady(&mut self, id: usize, frame: Vec<u8>, req_id: ReqId) -> Result<()> {
+        let state = self.connection_states.at_mut(id);
+        debug_assert!(!state.staged && state.out.is_empty() && state.can_send());
+        let len = frame.len();
+        state.out = frame;
+        state.queue_metadata(
+            len,
+            Some(QueueMeta {
+                req_id,
+                intended_ns: None,
+                is_warmup: false,
+                is_setup: false,
+                expects_response: true,
+                connect_start_ts: None,
+            }),
+        );
+        if len >= WRITE_BATCH_BYTES {
+            return self.write_queued(id);
+        }
+        state.staged = true;
+        self.staged.push(StagedWrite { id, measured_bytes: 0 });
+        Ok(())
+    }
+
     /// Queue a one-way write that expects no server response (see
     /// [`xylem_common::RequestMeta::expects_response`]).
     ///
     /// When the transport takes its last byte, it is reported via
     /// [`Self::take_sent`] with `expects_response = false`, without inserting
-    /// into `pending_map` or arming a response timeout.
+    /// into `pending` or arming a response timeout.
     pub fn queue_one_way(
         &mut self,
         connection_id: usize,
@@ -2338,7 +2472,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
 
     /// Like [`Self::recv_responses`], allowing protocols with
     /// [`Protocol::accepts_unsolicited_responses`] to emit unsolicited
-    /// completions when `pending_map` has no matching request ID.
+    /// completions when `pending` has no matching request ID.
     pub fn recv_responses_with_options<F>(
         &mut self,
         connection_id: usize,
@@ -2348,6 +2482,29 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     where
         F: for<'a> FnMut(&'a [u8]) -> Result<Parsed<'a, ReqId>>,
     {
+        let mut responses = ReadBatch::new();
+        self.recv_responses_with_buffer(
+            connection_id,
+            accepts_unsolicited,
+            &mut responses,
+            process_fn,
+        )?;
+        Ok(responses.into_vec())
+    }
+
+    /// Receives one read's completions, reusing the previous read's storage.
+    /// A failed read drops the entire batch before any policy feedback.
+    pub(crate) fn recv_responses_with_buffer<F>(
+        &mut self,
+        connection_id: usize,
+        accepts_unsolicited: bool,
+        responses: &mut ReadBatch<ReqId>,
+        process_fn: F,
+    ) -> Result<()>
+    where
+        F: for<'a> FnMut(&'a [u8]) -> Result<Parsed<'a, ReqId>>,
+    {
+        responses.clear();
         let state = self
             .connection_states
             .get_mut(&connection_id)
@@ -2355,18 +2512,22 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
 
         // The transport reads straight into the state's buffer, after any
         // partial frame left by earlier reads.
-        let responses = match self.group.recv(connection_id, state.recv_spare())? {
+        let parsed = match self.group.recv(connection_id, state.recv_spare())? {
             RecvOutcome::Data { len, timestamp } if self.datagram => {
-                state.process_datagram(len, timestamp, accepts_unsolicited, process_fn)?
+                state.process_datagram(len, timestamp, accepts_unsolicited, responses, process_fn)
             }
             RecvOutcome::Data { len, timestamp } => {
-                state.process_received(len, timestamp, accepts_unsolicited, process_fn)?
+                state.process_received(len, timestamp, accepts_unsolicited, responses, process_fn)
             }
-            RecvOutcome::WouldBlock => return Ok(Vec::new()),
+            RecvOutcome::WouldBlock => return Ok(()),
             RecvOutcome::Eof => {
                 return Err(crate::Error::Connection("Connection closed by peer".to_string()))
             }
         };
+        if let Err(error) = parsed {
+            responses.clear();
+            return Err(error);
+        }
         let timeout_ns = self.tx_timestamp_timeout_ns;
         for (seq, received_ns) in state.newly_deferred.drain(..) {
             let deadline_ns = received_ns.saturating_add(timeout_ns);
@@ -2374,7 +2535,10 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         }
         // A deferred response gives the policy its latency measured so far:
         // waiting for the TX timestamp would delay the policy's feedback
-        for response in &responses {
+        if self.ready_heap.batches_enabled() {
+            return Ok(());
+        }
+        for response in responses.iter() {
             // A fast error reply would make an adaptive policy speed up
             if !response.is_warmup && !response.unsolicited && response.error.is_none() {
                 match state.dispatcher {
@@ -2383,7 +2547,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                 }
             }
         }
-        Ok(responses)
+        Ok(())
     }
 
     /// Clear write interest on every open connection that was write-blocked
@@ -2492,6 +2656,89 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             && self.connection_states.values().all(|state| state.policy.is_closed_loop())
     }
 
+    pub(crate) fn steady(&self) -> bool {
+        self.ready_heap.batches_enabled()
+    }
+
+    /// Bind once all live connections can use the same immediate policy.
+    /// During initial setup or a blocked write, return the IDs whose eventual
+    /// rearm should retry binding. No poll-time scan is needed.
+    pub(crate) fn bind_steady<P: Protocol>(&mut self, protocol: &P) -> u64 {
+        if self.steady()
+            || self.preloading
+            || !self.group.user_timestamped_stream()
+            || !self.connection_states.is_dense()
+            || self.connection_ids.is_empty()
+            || self.connection_states.len() > u64::BITS as usize
+            || !self.dispatchers.is_empty()
+        {
+            return 0;
+        }
+        let mut waiting = 0;
+        for state in self.connection_states.values() {
+            if state.closed
+                || state.protocol_slot != 0
+                || state.control
+                || !matches!(state.reconnect_state, ReconnectState::Connected)
+                || state.max_pending_requests != 1
+                || !state.policy.is_stateless_immediate()
+                || state.max_requests_per_connection.is_some()
+                || state.request_timeout.is_some()
+            {
+                return 0;
+            }
+            if state.in_setup
+                || protocol.setup_pending(state.connection_id)
+                || state.has_queued_writes()
+                || state.staged
+            {
+                waiting |= 1 << state.connection_id;
+            } else if !protocol.steady_request_response(state.connection_id) {
+                return 0;
+            }
+        }
+        if waiting == 0 {
+            self.ready_heap.enable_batches();
+        }
+        waiting
+    }
+
+    pub(crate) fn leave_steady(&mut self) {
+        self.ready_heap.disable_batches();
+    }
+
+    /// A matched reply returned the sole credit. Its next pick is in the
+    /// send phase, after the whole current receive burst has been visited.
+    pub(crate) fn rearm_completed(&mut self, id: usize) {
+        let state = self.connection_states.at_mut(id);
+        debug_assert!(!state.on_heap && state.pending_count() == 0 && !state.closed);
+        state.on_heap = true;
+        self.ready_heap.push_slot(state.key(), None);
+    }
+
+    /// Every ID in this poll predates a subsequent socket replacement. The
+    /// worker checks the snapshot while visiting each ID in transport order.
+    pub(crate) fn poll_snapshot(&mut self, timeout: Duration, ids: &mut Vec<usize>) -> Result<u64> {
+        self.group.poll(timeout, ids)?;
+        Ok(self.generation)
+    }
+
+    pub(crate) fn polled_state(&self, id: usize, snapshot: u64) -> Option<&ConnectionState<ReqId>> {
+        self.get_state(id).filter(|s| !s.closed && s.generation <= snapshot)
+    }
+
+    fn invalidate_socket(&mut self, id: usize) {
+        self.leave_steady();
+        if let Some(state) = self.connection_states.get_mut(&id) {
+            self.generation = self.generation.checked_add(1).expect("socket generation exhausted");
+            state.generation = self.generation;
+            state.on_heap = false;
+            if std::mem::take(&mut state.staged) {
+                self.staged.retain(|entry| entry.id != id);
+            }
+        }
+    }
+
     /// Pick the next ready connection (O(log N) via min-heap)
     ///
     /// Pops the next ready connection from the heap and marks it as off-heap.
@@ -2556,11 +2803,18 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
 
     pub(crate) fn pick_connection_at(&mut self, current_time_ns: u64) -> Option<usize> {
         let preloading = self.preloading;
-        while let Some(connection_id) = self.ready_heap.pop_ready(current_time_ns) {
+        while let Some(key) = self.ready_heap.pop_slot(current_time_ns) {
+            let connection_id = key.id;
             let Some(state) = self.connection_states.get_mut(&connection_id) else {
                 continue;
             };
+            if state.generation != key.generation {
+                continue;
+            }
             state.set_on_heap(false);
+            if self.ready_heap.batches_enabled() {
+                return Some(connection_id);
+            }
             if !Self::can_send_state(preloading, state) {
                 continue;
             }
@@ -2571,7 +2825,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             // waiting for a much later send. Recalculate only those popped entries.
             let next_wakeup = state.next_send_time(current_time_ns);
             state.set_on_heap(true);
-            self.ready_heap.push(connection_id, next_wakeup);
+            self.ready_heap.push_slot(state.key(), next_wakeup);
         }
         None
     }
@@ -2674,7 +2928,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             next_send_time
         };
         state.set_on_heap(true);
-        self.ready_heap.push(connection_id, next_send_time);
+        self.ready_heap.push_slot(state.key(), next_send_time);
         true
     }
 
@@ -2710,6 +2964,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// [`Self::try_schedule_connection`]; a schedule then starts at its first
     /// intended time at or after both `start_ns` and that call.
     pub fn anchor_schedules(&mut self, start_ns: u64) {
+        self.leave_steady();
         self.ready_heap.clear();
         for dispatcher in &mut self.dispatchers {
             dispatcher.anchor(start_ns);
@@ -2891,6 +3146,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// Its deferred responses stop waiting for their TX timestamps, as in
     /// [`Self::give_up_deferred`].
     pub fn close(&mut self, connection_id: usize) -> Result<()> {
+        self.invalidate_socket(connection_id);
         if let Some(state) = self.connection_states.get_mut(&connection_id) {
             if state.is_draining_for_reconnect() {
                 self.draining_for_reconnect -= 1;
@@ -2907,6 +3163,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// Close all connections; their deferred responses stop waiting for
     /// their TX timestamps, as in [`Self::give_up_deferred`]
     pub fn close_all(&mut self) -> Result<()> {
+        self.leave_steady();
         self.give_up_deferred();
         for state in self.connection_states.values_mut() {
             state.close();
@@ -3269,7 +3526,7 @@ mod tests {
     }
 
     fn stamped(state: &ConnectionState<u64>, id: u64) -> Option<u64> {
-        state.pending_map[&id].tx_kernel_ts.map(|k| k.nanos)
+        state.requests.get(&id).unwrap().tx_kernel_ts.map(|k| k.nanos)
     }
 
     fn sw(nanos: u64) -> KernelTimestamp {
@@ -3654,7 +3911,7 @@ mod tests {
         assert_eq!((sent.len(), sent[0].bytes, sent[0].measured), (2, 1, true));
         let state = pool.get_state(0).unwrap();
         assert_eq!((state.measured_pending_count(), state.pending_count()), (1, 2));
-        let send_ns = |id: u64| state.pending_map[&id].send_ts.clock_ns();
+        let send_ns = |id: u64| state.requests.get(&id).unwrap().send_ts.clock_ns();
         assert_eq!(send_ns(1), send_ns(2), "one send timestamp");
         assert_eq!(sent[0].sent_ns, Some(send_ns(1)));
     }
@@ -3699,7 +3956,7 @@ mod tests {
             pool.take_sent(&mut sent);
             assert_eq!(written(&factory), expected);
             assert!(sent.is_empty());
-            assert!(pool.get_state(0).unwrap().pending_map.is_empty());
+            assert!(pool.get_state(0).unwrap().requests.get(&7).is_none());
         }
         pool.write_queued(0).unwrap();
         pool.take_sent(&mut sent);
@@ -3716,7 +3973,7 @@ mod tests {
         };
         assert_eq!(sent, [request]);
         let state = pool.get_state(0).unwrap();
-        assert!(state.pending_map.contains_key(&7));
+        assert!(state.requests.get(&7).is_some());
         assert_eq!(state.pending_count(), 1);
 
         // Everything went out: no more write interest, and a write is a no-op
@@ -3755,7 +4012,7 @@ mod tests {
         let tx = Some(TxRange { start: 100, end: 108 });
         let receipt = xylem_transport::SendReceipt { timestamp: Timestamp::now(), tx };
         let mut sent = Vec::new();
-        state.on_progress(SendProgress { accepted: 8, receipt }, &mut sent);
+        state.on_progress(SendProgress { accepted: 8, receipt }, |request| sent.push(request));
         let ends: Vec<_> = state.tx_pending_queue.iter().map(|e| (e.req_id, e.end)).collect();
         assert_eq!(ends, [(1, 103), (2, 108)]);
         // The warmup request is sent, but not measured
@@ -3778,6 +4035,99 @@ mod tests {
         )
         .unwrap();
         (factory, pool)
+    }
+
+    #[test]
+    fn a_deferred_deadline_cannot_expire_a_reused_tag_on_a_new_socket() {
+        let (factory, mut pool) = fake_pool(false, 1);
+        factory.0.lock().unwrap().timestamp = Timestamp::now().with_kernel(sw(5_000));
+        let defer = |pool: &mut ConnectionPool<test_support::FakeGroup, u64>| {
+            pool.send(0, &[0], 7u64, false).unwrap();
+            factory.0.lock().unwrap().responses.push_back(Ok(frame(7, 8)));
+            assert!(pool.recv_responses(0, parse_frame).unwrap()[0].deferred);
+        };
+        pool.set_tx_timestamp_timeout(Duration::from_nanos(1));
+        defer(&mut pool);
+        let old_deadline = pool.next_deferred_deadline().unwrap();
+        pool.close_for_reconnect(0).unwrap();
+        pool.start_reconnect(0, None).unwrap();
+        pool.set_tx_timestamp_timeout(Duration::from_secs(1));
+        defer(&mut pool);
+        pool.expire_deferred_at(old_deadline);
+        assert!(pool.get_state(0).unwrap().has_deferred());
+        assert!(pool.next_deferred_deadline().unwrap() > old_deadline);
+    }
+
+    #[test]
+    fn an_old_ready_key_and_poll_snapshot_cannot_select_a_reconnected_socket() {
+        let (_, mut pool) = fake_pool(false, 1);
+        let snapshot = pool.generation;
+        let old = pool.get_state(0).unwrap().key(); // still on the ready heap
+        pool.close_for_reconnect(0).unwrap();
+        assert!(pool.start_reconnect(0, None).unwrap().is_some());
+        let state = pool.get_state_mut(0).unwrap();
+        let new = state.key();
+        assert_ne!(new, old);
+        state.on_heap = true;
+        pool.ready_heap.push_slot(new, None);
+        assert!(pool.polled_state(0, snapshot).is_none());
+        assert!(pool.polled_state(0, pool.generation).is_some());
+        assert_eq!(pool.pick_connection_at(0), Some(0));
+        assert_eq!(pool.pick_connection_at(0), None);
+    }
+
+    #[test]
+    fn single_credit_matches_the_full_tag_across_sequence_wrap_and_retries() {
+        use std::hash::{Hash, Hasher};
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct Tag(usize, u16);
+        impl Hash for Tag {
+            fn hash<H: Hasher>(&self, _: &mut H) {
+                panic!("depth-one live tag was hashed")
+            }
+        }
+        let mut state = ConnectionState::new(
+            4,
+            "127.0.0.1:1".parse().unwrap(),
+            1,
+            Box::new(crate::scheduler::ClosedLoopPolicy),
+            71,
+        );
+        for seq in [u16::MAX, 0] {
+            state.queue(
+                &[1, 2, 3],
+                Some(QueueMeta {
+                    req_id: Tag(4, seq),
+                    is_warmup: false,
+                    is_setup: false,
+                    expects_response: true,
+                    intended_ns: None,
+                    connect_start_ts: None,
+                }),
+            );
+            let mut recorded = Vec::new();
+            let mut stamp = Timestamp::now();
+            for accepted in [0, 2, 1] {
+                stamp = Timestamp::now();
+                state.on_progress(
+                    SendProgress {
+                        accepted,
+                        receipt: xylem_transport::SendReceipt { timestamp: stamp, tx: None },
+                    },
+                    |s| recorded.push(s),
+                );
+                assert_eq!(recorded.len(), usize::from(accepted == 1));
+                assert_eq!(state.pending_count(), 1);
+                assert!(!state.can_send());
+            }
+            assert!(state.requests.remove(&Tag(5, seq)).is_none());
+            assert!(state.requests.remove(&Tag(4, seq.wrapping_add(1))).is_none());
+            let rx = Timestamp::now();
+            let response = state.complete(Tag(4, seq), rx, false, false, None).unwrap().unwrap();
+            assert_eq!(response.latency, rx.duration_since(&stamp));
+            assert_eq!(recorded[0].bytes, 3);
+            assert_eq!(state.pending_count(), 0);
+        }
     }
 
     #[test]
@@ -3915,7 +4265,7 @@ mod tests {
                 "Protocol error: Traffic group 0, connection 0: error reply MOVED \
                  (on_error = \"abort\"): test error"
             );
-            assert!(pool.get_state(0).unwrap().pending_map.contains_key(&2));
+            assert!(pool.get_state(0).unwrap().requests.get(&2).is_some());
 
             // Counted, the default, the reply completes its request
             let (factory, mut pool) = fake_pool(datagram, 4);
@@ -3939,6 +4289,45 @@ mod tests {
         fn reset(&mut self) {}
         fn name(&self) -> &'static str {
             "Feedback"
+        }
+    }
+
+    #[test]
+    fn reused_completion_batch_is_replaced_on_each_read() {
+        for datagram in [false, true] {
+            let (factory, mut pool) = fake_pool(datagram, 4);
+            let feedback = std::sync::Arc::<std::sync::Mutex<Vec<Duration>>>::default();
+            pool.get_state_mut(0).unwrap().policy = Box::new(FeedbackPolicy(feedback.clone()));
+            pool.set_on_error(0, OnError::Abort);
+            for id in 1..=4 {
+                pool.send(0, &[0], id, false).unwrap();
+            }
+            let mut batch = ReadBatch::new();
+            batch.extra.reserve(4);
+            let storage = batch.extra.as_ptr();
+            factory
+                .0
+                .lock()
+                .unwrap()
+                .responses
+                .push_back(Ok([frame(1, 8), frame(2, 8)].concat()));
+            pool.recv_responses_with_buffer(0, false, &mut batch, parse_error_frame)
+                .unwrap();
+            assert_eq!(batch.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2]);
+            assert_eq!(batch.extra.as_ptr(), storage);
+            pool.recv_responses_with_buffer(0, false, &mut batch, parse_error_frame)
+                .unwrap();
+            assert!(batch.is_empty()); // WouldBlock after a coalesced read
+            assert_eq!(batch.extra.as_ptr(), storage);
+
+            let data = [frame(3, 8), error_frame(4, "ERR")].concat();
+            factory.0.lock().unwrap().responses.push_back(Ok(data));
+            assert!(pool
+                .recv_responses_with_buffer(0, false, &mut batch, parse_error_frame)
+                .is_err());
+            assert!(batch.is_empty());
+            assert_eq!(feedback.lock().unwrap().len(), 2);
+            assert!(pool.recv_responses(0, parse_error_frame).unwrap().is_empty());
         }
     }
 
@@ -4134,11 +4523,10 @@ mod tests {
             0,
         );
         assert_eq!(state.max_pending(), 65_536);
-        assert!(
-            state.pending_map.capacity() <= 128,
-            "expected bounded pending_map capacity, got {}",
-            state.pending_map.capacity()
-        );
+        let Requests::Pipelined { awaiting: map, .. } = state.requests else {
+            panic!("expected keyed pipeline")
+        };
+        assert!(map.capacity() <= 128);
         assert_eq!(state.tx_pending_queue.capacity(), 0);
     }
 
@@ -4238,6 +4626,7 @@ pub(crate) mod test_support {
         /// The connection of each of `sent`
         pub sent_on: Vec<usize>,
         pub fail_send: bool,
+        pub fail_send_at: Option<usize>,
         pub timeouts: Vec<Duration>,
         /// When each poll of `timeouts` was made (`timing::time_ns`)
         pub poll_times: Vec<u64>,
@@ -4246,6 +4635,7 @@ pub(crate) mod test_support {
         pub closed_conns: Vec<usize>,
         pub timestamp: Timestamp,
         pub response_connection_id: usize,
+        pub response_ids: Vec<usize>,
         pub tx_timestamps: Vec<xylem_transport::TxTimestampInfo>,
         /// Report EOF once `responses` is empty
         pub eof: bool,
@@ -4253,6 +4643,7 @@ pub(crate) mod test_support {
         pub live_timestamps: bool,
         /// Report a datagram group; read when the pool is built
         pub datagram: bool,
+        pub user_stream: bool,
         /// The number of sends made when each `flush` was called
         pub flushes: Vec<usize>,
         /// Most bytes each `try_send` takes; `None` takes all
@@ -4296,6 +4687,7 @@ pub(crate) mod test_support {
                 sent: Vec::new(),
                 sent_on: Vec::new(),
                 fail_send: false,
+                fail_send_at: None,
                 timeouts: Vec::new(),
                 poll_times: Vec::new(),
                 tx_polls: 0,
@@ -4303,10 +4695,12 @@ pub(crate) mod test_support {
                 closed_conns: Vec::new(),
                 timestamp: Timestamp::now(),
                 response_connection_id: 0,
+                response_ids: Vec::new(),
                 tx_timestamps: Vec::new(),
                 eof: false,
                 live_timestamps: false,
                 datagram: false,
+                user_stream: false,
                 flushes: Vec::new(),
                 accept_limit: None,
                 capacity: None,
@@ -4356,6 +4750,10 @@ pub(crate) mod test_support {
     }
 
     impl ConnectionGroup for FakeGroup {
+        fn user_timestamped_stream(&self) -> bool {
+            self.io.lock().unwrap().user_stream
+        }
+
         fn add_connection(&mut self, _: &SocketAddr) -> xylem_transport::Result<usize> {
             if let Some(error) = self.io.lock().unwrap().connect_error {
                 return Err(error());
@@ -4372,7 +4770,7 @@ pub(crate) mod test_support {
         ) -> xylem_transport::Result<xylem_transport::SendReceipt> {
             self.check(conn_id)?;
             let mut io = self.io.lock().unwrap();
-            if io.fail_send {
+            if io.fail_send || io.fail_send_at == Some(io.sent.len()) {
                 return Err(xylem_transport::Error::Io(std::io::Error::other("send failed")));
             }
             io.sent.push(data.to_vec());
@@ -4380,7 +4778,7 @@ pub(crate) mod test_support {
             let end = io.sent.len() as u32;
             Ok(xylem_transport::SendReceipt {
                 timestamp: io.now(),
-                tx: Some(TxRange { start: end - 1, end }),
+                tx: (!io.user_stream).then_some(TxRange { start: end - 1, end }),
             })
         }
 
@@ -4461,7 +4859,9 @@ pub(crate) mod test_support {
             io.timeouts.push(timeout);
             io.poll_times.push(crate::timing::time_ns());
             ready.clear();
-            if !io.responses.is_empty() {
+            if !io.response_ids.is_empty() {
+                ready.append(&mut io.response_ids);
+            } else if !io.responses.is_empty() {
                 ready.push(io.response_connection_id);
             }
             if io.writable {

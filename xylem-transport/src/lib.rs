@@ -276,6 +276,11 @@ pub enum RecvOutcome {
 /// not be `Send`: typical usage creates one `ConnectionGroup` per thread,
 /// from a shared `TransportFactory`.
 pub trait ConnectionGroup {
+    /// This group's byte stream uses only per-read and per-write user timestamps.
+    fn user_timestamped_stream(&self) -> bool {
+        false
+    }
+
     /// Create and connect a new connection in this group
     ///
     /// Blocks until the connection is established. Returns the connection ID

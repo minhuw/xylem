@@ -37,6 +37,40 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotKey {
+    pub id: usize,
+    pub generation: u64,
+}
+
+const MAX_BATCH: usize = 64;
+
+/// With identical deadlines, BinaryHeap's pop order depends only on the
+/// number of insertions. Use the actual heap to derive that permutation.
+fn pop_orders() -> &'static [[u8; MAX_BATCH]; MAX_BATCH + 1] {
+    static ORDERS: std::sync::OnceLock<[[u8; MAX_BATCH]; MAX_BATCH + 1]> =
+        std::sync::OnceLock::new();
+    ORDERS.get_or_init(|| {
+        let mut orders = [[0; MAX_BATCH]; MAX_BATCH + 1];
+        let mut heap = BinaryHeap::with_capacity(MAX_BATCH);
+        for (n, order) in orders.iter_mut().enumerate() {
+            for i in 0..n {
+                heap.push(HeapEntry::new(None, i));
+            }
+            for entry in &mut order[..n] {
+                *entry = heap.pop().unwrap().key.id as u8;
+            }
+        }
+        orders
+    })
+}
+
+struct ImmediateBatch {
+    entries: Vec<SlotKey>,
+    consumed: usize,
+    orders: &'static [[u8; MAX_BATCH]; MAX_BATCH + 1],
+}
+
 /// Entry in the ready heap
 ///
 /// Orders connections by their next send time (earliest first).
@@ -46,12 +80,15 @@ struct HeapEntry {
     /// When this connection should send next (None = ready immediately)
     next_send_time_ns: Option<u64>,
     /// Connection index
-    conn_idx: usize,
+    key: SlotKey,
 }
 
 impl HeapEntry {
     fn new(next_send_time_ns: Option<u64>, conn_idx: usize) -> Self {
-        Self { next_send_time_ns, conn_idx }
+        Self {
+            next_send_time_ns,
+            key: SlotKey { id: conn_idx, generation: 0 },
+        }
     }
 }
 
@@ -101,12 +138,13 @@ impl PartialOrd for HeapEntry {
 pub struct ReadyHeap {
     /// Min-heap of connections ordered by next send time
     heap: BinaryHeap<HeapEntry>,
+    batch: Option<ImmediateBatch>,
 }
 
 impl ReadyHeap {
     /// Create a new ready heap
     pub fn new() -> Self {
-        Self { heap: BinaryHeap::new() }
+        Self { heap: BinaryHeap::new(), batch: None }
     }
 
     /// Add a connection to the heap with its next send time
@@ -115,7 +153,53 @@ impl ReadyHeap {
     /// - `connection_id`: Connection ID
     /// - `next_send_time_ns`: When this connection should send next (None = ready immediately)
     pub fn push(&mut self, connection_id: usize, next_send_time_ns: Option<u64>) {
-        self.heap.push(HeapEntry::new(next_send_time_ns, connection_id));
+        self.push_slot(SlotKey { id: connection_id, generation: 0 }, next_send_time_ns);
+    }
+
+    pub(crate) fn batches_enabled(&self) -> bool {
+        self.batch.is_some()
+    }
+
+    pub(crate) fn enable_batches(&mut self) {
+        self.batch = Some(ImmediateBatch {
+            entries: Vec::with_capacity(MAX_BATCH),
+            consumed: 0,
+            orders: pop_orders(),
+        });
+    }
+
+    /// Replay membership mutations only. Generating, submitting and sampling
+    /// are worker operations and are never replayed.
+    fn restore_heap(&mut self) {
+        if let Some(batch) = &mut self.batch {
+            for key in batch.entries.drain(..) {
+                self.heap.push(HeapEntry { next_send_time_ns: None, key });
+            }
+            for _ in 0..batch.consumed {
+                self.heap.pop().unwrap();
+            }
+            batch.consumed = 0;
+        }
+    }
+
+    pub(crate) fn disable_batches(&mut self) {
+        self.restore_heap();
+        self.batch = None;
+    }
+
+    pub(crate) fn push_slot(&mut self, key: SlotKey, next_send_time_ns: Option<u64>) {
+        if let Some(batch) = &mut self.batch {
+            if self.heap.is_empty()
+                && next_send_time_ns.is_none()
+                && batch.consumed == 0
+                && batch.entries.len() < MAX_BATCH
+            {
+                batch.entries.push(key);
+                return;
+            }
+            self.restore_heap();
+        }
+        self.heap.push(HeapEntry { next_send_time_ns, key });
     }
 
     /// Pop the next connection that is ready to send
@@ -130,25 +214,26 @@ impl ReadyHeap {
     /// - `Some(connection_id)`: Connection ID that is ready to send
     /// - `None`: No connection is ready yet
     pub fn pop_ready(&mut self, current_time_ns: u64) -> Option<usize> {
-        // Peek at the top of the heap (earliest ready time)
-        if let Some(entry) = self.heap.peek() {
-            match entry.next_send_time_ns {
-                None => {
-                    // Closed-loop: always ready
-                    self.heap.pop().map(|e| e.conn_idx)
+        self.pop_slot(current_time_ns).map(|key| key.id)
+    }
+
+    pub(crate) fn pop_slot(&mut self, now: u64) -> Option<SlotKey> {
+        if let Some(batch) = &mut self.batch {
+            if !batch.entries.is_empty() {
+                let order = &batch.orders[batch.entries.len()];
+                let key = batch.entries[order[batch.consumed] as usize];
+                batch.consumed += 1;
+                if batch.consumed == batch.entries.len() {
+                    batch.entries.clear();
+                    batch.consumed = 0;
                 }
-                Some(ready_time) if ready_time <= current_time_ns => {
-                    // Ready to send
-                    self.heap.pop().map(|e| e.conn_idx)
-                }
-                Some(_) => {
-                    // Not ready yet (and nothing else in heap will be ready either)
-                    None
-                }
+                return Some(key);
             }
-        } else {
-            None
         }
+        if self.heap.peek()?.next_send_time_ns.is_some_and(|t| t > now) {
+            return None;
+        }
+        self.heap.pop().map(|entry| entry.key)
     }
 
     /// Peek at the next ready time (when the next connection will be ready)
@@ -167,6 +252,9 @@ impl ReadyHeap {
     /// # Parameters
     /// - `current_time_ns`: Current time in nanoseconds
     pub fn has_ready(&self, current_time_ns: u64) -> bool {
+        if self.batch.as_ref().is_some_and(|b| !b.entries.is_empty()) {
+            return true;
+        }
         if let Some(entry) = self.heap.peek() {
             match entry.next_send_time_ns {
                 None => true, // Closed-loop: always ready
@@ -180,16 +268,20 @@ impl ReadyHeap {
     /// Clear all entries from the heap
     pub fn clear(&mut self) {
         self.heap.clear();
+        if let Some(b) = &mut self.batch {
+            b.entries.clear();
+            b.consumed = 0;
+        }
     }
 
     /// Get the number of entries in the heap
     pub fn len(&self) -> usize {
-        self.heap.len()
+        self.heap.len() + self.batch.as_ref().map_or(0, |b| b.entries.len() - b.consumed)
     }
 
     /// Check if the heap is empty
     pub fn is_empty(&self) -> bool {
-        self.heap.is_empty()
+        self.len() == 0
     }
 }
 
@@ -202,6 +294,43 @@ impl Default for ReadyHeap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immediate_bursts_match_heap_ties_through_interleaving_and_overflow() {
+        for n in 0..=MAX_BATCH + 1 {
+            for boundary in 0..=n {
+                let mut reference = ReadyHeap::new();
+                let mut candidate = ReadyHeap::new();
+                candidate.enable_batches();
+                for i in 0..n {
+                    let key = SlotKey {
+                        id: i * 73 % 257,
+                        generation: i as u64 + 1,
+                    };
+                    reference.push_slot(key, None);
+                    candidate.push_slot(key, None);
+                }
+                for _ in 0..boundary {
+                    assert_eq!(candidate.pop_slot(0), reference.pop_slot(0));
+                }
+                if boundary % 2 == 0 {
+                    candidate.disable_batches();
+                }
+                // Interleaved insertion after consuming a prefix must restore
+                // the precise parent heap, including tied original entries.
+                reference.push(500, None);
+                candidate.push(500, None);
+                reference.push(501, Some(17));
+                candidate.push(501, Some(17));
+                while reference.has_ready(0) {
+                    assert_eq!(candidate.pop_slot(0), reference.pop_slot(0));
+                }
+                assert_eq!(candidate.peek_next_time(), Some(17));
+                assert_eq!(candidate.pop_slot(17), reference.pop_slot(17));
+                assert!(candidate.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn test_heap_entry_ordering() {

@@ -239,6 +239,17 @@ impl Default for TcpConnectionGroup {
 }
 
 impl ConnectionGroup for TcpConnectionGroup {
+    fn user_timestamped_stream(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.timestamp_source == TimestampSource::UserSpace
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
+
     fn add_connection(&mut self, target: &SocketAddr) -> Result<usize> {
         let conn_id = self.core.reserve_id();
 
