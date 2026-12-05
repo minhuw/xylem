@@ -5,6 +5,9 @@
 //! (see [`TupleStatsCollector::set_keep_records`]), groups whose policy
 //! merges exactly keep one total each instead.
 
+mod ordered;
+use ordered::{OrderedTotal, RANKS};
+
 use super::breakdown::{BreakdownStats, BreakdownSummary, LatencyBreakdown};
 use super::policy::SamplingPolicy;
 use super::requests::{RequestCounts, SendLagStats, SendLagSummary, LATE_SEND_THRESHOLD};
@@ -663,20 +666,7 @@ impl LatencyStorage {
     pub fn percentiles(&self, ps: &[f64]) -> Vec<u64> {
         match &self.quantiles {
             Quantiles::None => vec![0; ps.len()],
-            Quantiles::Samples(reservoir) => {
-                if reservoir.samples.is_empty() {
-                    return vec![0; ps.len()];
-                }
-                let mut sorted = reservoir.samples.clone();
-                sorted.sort_unstable();
-                let last = sorted.len() - 1;
-                ps.iter()
-                    .map(|&p| {
-                        let idx = ((p * last as f64).round() as usize).min(last);
-                        sorted[idx]
-                    })
-                    .collect()
-            }
+            Quantiles::Samples(reservoir) => sample_percentiles(&mut reservoir.samples.clone(), ps),
             Quantiles::DdSketch(sketch) => ps
                 .iter()
                 .map(|&p| sketch.quantile(p).ok().flatten().map(|v| v as u64).unwrap_or(0))
@@ -714,6 +704,17 @@ impl LatencyStorage {
     pub fn std_dev(&self) -> Option<f64> {
         self.moments.std_dev()
     }
+}
+
+fn sample_percentiles(samples: &mut [u64], ps: &[f64]) -> Vec<u64> {
+    if samples.is_empty() {
+        return vec![0; ps.len()];
+    }
+    samples.sort_unstable();
+    let last = samples.len() - 1;
+    ps.iter()
+        .map(|&p| samples[((p * last as f64).round() as usize).min(last)])
+        .collect()
 }
 
 /// Returns a copy of `digest` that also holds the `pending` values.
@@ -897,6 +898,8 @@ fn merges_exactly(policy: &SamplingPolicy) -> bool {
 /// sample keeps its entries either way: its merged estimate depends on how
 /// its latencies were split and merged.
 pub struct TupleStatsCollector {
+    ordered: Option<Box<OrderedTotal>>,
+    ordered_window: Option<Box<OrderedWindow>>,
     /// Entries of each time bucket
     buckets: BTreeMap<u64, Bucket>,
     /// Whether every group and the global storage keep entries per time
@@ -953,6 +956,15 @@ pub struct TupleStatsCollector {
     breakdowns: FastHashMap<usize, BreakdownStats>,
 }
 
+// Keep observer state off the recorder's hot cache lines, including after
+// a cold event switches the owner to ordinary collection.
+#[derive(Default)]
+struct OrderedWindow {
+    start: Option<super::PhaseCost>,
+    end: Option<super::PhaseCost>,
+    usage: Option<(usize, usize, usize)>,
+}
+
 impl TupleStatsCollector {
     /// Create a new tuple stats collector
     pub fn new(sampling_policy: SamplingPolicy, bucket_duration: Duration) -> Self {
@@ -967,6 +979,8 @@ impl TupleStatsCollector {
     ) -> Self {
         let global_error_latency = LatencyStorage::from_policy(&sampling_policy);
         Self {
+            ordered: None,
+            ordered_window: None,
             buckets: BTreeMap::new(),
             keep_records: true,
             group_totals: FastHashMap::default(),
@@ -990,6 +1004,111 @@ impl TupleStatsCollector {
         }
     }
 
+    /// Enable a shared ordered log for a worker with a sole, explicitly
+    /// registered unlimited group and unlimited global sampling. Call before
+    /// recording or reserving. Every actual response checks its own timestamps.
+    pub fn use_ordered_samples(&mut self, group: usize, reserve_limit: usize) -> bool {
+        if self.keep_records
+            || self.sampling_policy != SamplingPolicy::Unlimited
+            || self.group_sampling_policies.len() != 1
+            || self.group_sampling_policies.get(&group) != Some(&SamplingPolicy::Unlimited)
+            || self.first_record_ns.is_some()
+            || !self.request_counts.is_empty()
+            || !self.breakdowns.is_empty()
+            || self.ordered.is_some()
+            || self.reserved_global_samples.is_some()
+            || !self.reserved_group_samples.is_empty()
+        {
+            return false;
+        }
+        self.ordered = Some(Box::new(OrderedTotal::new(group, reserve_limit)));
+        self.ordered_window = Some(Box::default());
+        true
+    }
+
+    /// Reserve and first-touch sample pages on the owning worker. The configured limit
+    /// bounds speculative allocation only. Growth always retains the tail.
+    pub fn reserve_ordered_samples(&mut self, expected: usize) {
+        let log = self.ordered.as_mut().expect("ordered samples enabled");
+        let cost = super::PhaseCost::worker();
+        log.reserve(expected, log.reserve_limit);
+        cost.report_until(super::PhaseCost::worker(), "owner prefault", Some(self.thread_id));
+        tracing::info!(
+            thread = self.thread_id,
+            expected,
+            reserved = log.reserved,
+            "ordered latency reservation"
+        );
+    }
+
+    pub(super) fn reserve_from_warmup(
+        &mut self,
+        responses: u64,
+        elapsed: Duration,
+        duration: Duration,
+    ) {
+        if responses == 0 || elapsed.is_zero() || duration.is_zero() || self.ordered.is_none() {
+            return;
+        }
+        let estimate = responses as f64 / elapsed.as_secs_f64() * duration.as_secs_f64();
+        let expected = ((estimate * 1.25).ceil() as usize).saturating_add(4096);
+        tracing::info!(
+            thread = self.thread_id,
+            responses,
+            elapsed_ns = elapsed.as_nanos(),
+            expected,
+            "warmup latency sample estimate"
+        );
+        self.reserve_ordered_samples(expected);
+    }
+
+    /// (Pre-touched samples, recorded samples, additional chunks) for the
+    /// active ordered log, including samples received during the drain.
+    pub fn ordered_sample_usage(&self) -> Option<(usize, usize, usize)> {
+        self.ordered.as_deref().map(OrderedTotal::usage)
+    }
+
+    /// Emit window and drain diagnostics after the worker has left the timed loop.
+    pub fn report_ordered_usage(&self) {
+        let Some(window) = &self.ordered_window else {
+            return;
+        };
+        if let Some((start, end)) = window.start.zip(window.end) {
+            start.report_until(end, "owner measurement", Some(self.thread_id));
+        }
+        tracing::info!(worker=self.thread_id, window=?window.usage, after_drain=?self.ordered_sample_usage(), "ordered latency log (reserved, recorded, growths)");
+    }
+
+    /// Recreate ordinary collector state before the first incompatible event.
+    /// Sent counts alone do not create an entry. Each scope sees the same
+    /// chronological prefix it would have seen recording eagerly.
+    #[cold]
+    fn materialize_ordered(&mut self) {
+        let Some(log) = self.ordered.take() else {
+            return;
+        };
+        tracing::info!(
+            thread = self.thread_id,
+            reserved = log.reserved,
+            recorded = log.len(),
+            growths = log.growths,
+            "materializing ordered latency log"
+        );
+        self.request_counts.entry(log.group).or_default().merge(&log.counts());
+        if self.first_record_ns.is_none() {
+            return;
+        }
+        let id = log.group;
+        let (global, breakdown) = log.into_entry();
+        if global.latency.count() != 0 {
+            self.breakdowns.insert(id, breakdown);
+        }
+        let mut group = StatsEntry::new(&SamplingPolicy::Unlimited);
+        group.merge_from(&global);
+        self.group_totals.insert(id, group);
+        self.global_total = Some(global);
+    }
+
     /// Set whether to keep statistics per time bucket and connection, which
     /// records ([`Self::entries`]), time series and per-connection
     /// aggregates need; the default keeps them. Without them, a group or the
@@ -1000,6 +1119,9 @@ impl TupleStatsCollector {
     /// # Panics
     /// Panics once something was recorded.
     pub fn set_keep_records(&mut self, keep_records: bool) {
+        if self.ordered.is_some() {
+            self.materialize_ordered();
+        }
         assert!(
             self.buckets.is_empty() && self.group_totals.is_empty() && self.global_total.is_none(),
             "Cannot change whether records are kept after recording data"
@@ -1043,6 +1165,13 @@ impl TupleStatsCollector {
             !self.group_ids().contains(&group_id) || self.get_group_policy(group_id) == &policy,
             "Cannot change a group's sampling policy after recording data"
         );
+        if self
+            .ordered
+            .as_ref()
+            .is_some_and(|log| log.group != group_id || policy != SamplingPolicy::Unlimited)
+        {
+            self.materialize_ordered();
+        }
         self.group_sampling_policies.insert(group_id, policy);
     }
 
@@ -1063,6 +1192,9 @@ impl TupleStatsCollector {
     /// Returns the actual reserved sample capacity (capped at
     /// [`MAX_PREALLOC_SAMPLES`]), or `0` if preallocation was skipped.
     pub fn reserve_group_samples(&mut self, group_id: usize, expected_samples: usize) -> usize {
+        if self.ordered.is_some() {
+            self.materialize_ordered();
+        }
         if self.keep_records || expected_samples == 0 {
             return 0;
         }
@@ -1082,6 +1214,9 @@ impl TupleStatsCollector {
     /// Returns the actual reserved sample capacity (capped at
     /// [`MAX_PREALLOC_SAMPLES`]), or `0` if preallocation was skipped.
     pub fn reserve_global_samples(&mut self, expected_samples: usize) -> usize {
+        if self.ordered.is_some() {
+            self.materialize_ordered();
+        }
         if self.keep_records || expected_samples == 0 {
             return 0;
         }
@@ -1279,6 +1414,20 @@ impl TupleStatsCollector {
         latency: Duration,
         breakdown: &LatencyBreakdown,
     ) {
+        if let Some(log) = &mut self.ordered {
+            if log.group == group_id && breakdown.is_plain_service(latency) {
+                self.first_record_ns
+                    .get_or_insert_with(|| first_event_ns(self.measurement_end_ns));
+                log.push(latency.as_nanos().min(u64::MAX as u128) as u64);
+                if self.measurement_end_ns.is_some() {
+                    log.drained += 1;
+                } else {
+                    log.rx_bytes += bytes as u64;
+                }
+                return;
+            }
+        }
+
         self.request_counts_mut(group_id).completed += 1;
         let draining = self.measurement_end_ns.is_some();
         let (entry, global) = self.recording_entries(group_id, connection_id);
@@ -1307,6 +1456,9 @@ impl TupleStatsCollector {
         breakdown: &LatencyBreakdown,
         received: ReceivedAt,
     ) {
+        if self.ordered.is_some() {
+            self.materialize_ordered();
+        }
         self.request_counts_mut(group_id).completed += 1;
         let (entry, global) = self.recording_entries_at(group_id, connection_id, Some(received));
         if received.drained {
@@ -1374,6 +1526,14 @@ impl TupleStatsCollector {
     /// Record a sent measurement request with its send lag (`None` without
     /// an intended send time); lags above [`LATE_SEND_THRESHOLD`] are late.
     pub fn record_sent(&mut self, group_id: usize, lag: Option<Duration>) {
+        if let Some(log) = &mut self.ordered {
+            if log.group == group_id && lag.is_none() {
+                log.sent += 1;
+                return;
+            }
+            self.materialize_ordered();
+        }
+
         let counts = self.request_counts.entry(group_id).or_default();
         counts.sent += 1;
         if let Some(lag) = lag {
@@ -1389,21 +1549,37 @@ impl TupleStatsCollector {
     /// error reply is not: its latency goes to the error latency instead.
     #[inline]
     pub fn record_breakdown(&mut self, group_id: usize, breakdown: &LatencyBreakdown) {
+        if self.ordered.is_some() {
+            self.materialize_ordered();
+        }
         self.breakdowns.entry(group_id).or_default().record(breakdown);
     }
 
     /// Request counts of a group, to add to
     pub fn request_counts_mut(&mut self, group_id: usize) -> &mut RequestCounts {
+        if self.ordered.is_some() {
+            self.materialize_ordered();
+        }
         self.request_counts.entry(group_id).or_default()
     }
 
     /// Request counts of a group; zero for a group that recorded none
     pub fn request_counts(&self, group_id: usize) -> RequestCounts {
+        if let Some(log) = &self.ordered {
+            if log.group == group_id {
+                return log.counts();
+            }
+        }
+
         self.request_counts.get(&group_id).cloned().unwrap_or_default()
     }
 
     /// Request counts of every group together
     pub fn request_counts_global(&self) -> RequestCounts {
+        if let Some(log) = &self.ordered {
+            return log.counts();
+        }
+
         let mut total = RequestCounts::default();
         for counts in self.request_counts.values() {
             total.merge(counts);
@@ -1427,11 +1603,21 @@ impl TupleStatsCollector {
 
     /// Latency breakdown of a group's completed measurement requests
     pub fn latency_breakdown(&self, group_id: usize) -> BreakdownSummary {
+        if let Some(log) = &self.ordered {
+            if log.group == group_id {
+                return log.breakdown();
+            }
+        }
+
         self.breakdowns.get(&group_id).map(BreakdownStats::summary).unwrap_or_default()
     }
 
     /// Latency breakdown of every group's completed measurement requests
     pub fn latency_breakdown_global(&self) -> BreakdownSummary {
+        if let Some(log) = &self.ordered {
+            return log.breakdown();
+        }
+
         let mut total = BreakdownStats::default();
         for breakdowns in self.breakdowns.values() {
             total.merge(breakdowns);
@@ -1441,6 +1627,16 @@ impl TupleStatsCollector {
 
     /// Record transmitted bytes
     pub fn record_tx_bytes(&mut self, group_id: usize, connection_id: usize, bytes: usize) {
+        if let Some(log) = &mut self.ordered {
+            if log.group == group_id {
+                self.first_record_ns
+                    .get_or_insert_with(|| first_event_ns(self.measurement_end_ns));
+                log.tx_bytes += bytes as u64;
+                return;
+            }
+            self.materialize_ordered();
+        }
+
         let (entry, global) = self.recording_entries(group_id, connection_id);
         entry.record_tx_bytes(bytes);
         global.record_tx_bytes(bytes);
@@ -1451,6 +1647,9 @@ impl TupleStatsCollector {
     pub fn record_rx_bytes(&mut self, group_id: usize, connection_id: usize, bytes: usize) {
         if self.measurement_end_ns.is_some() {
             return;
+        }
+        if self.ordered.is_some() {
+            self.materialize_ordered();
         }
         let (entry, global) = self.recording_entries(group_id, connection_id);
         entry.record_rx_bytes(bytes);
@@ -1478,6 +1677,10 @@ impl TupleStatsCollector {
 
     /// Get all unique group IDs
     pub fn group_ids(&self) -> Vec<usize> {
+        if let Some(log) = &self.ordered {
+            return self.first_record_ns.map(|_| log.group).into_iter().collect();
+        }
+
         let mut ids: Vec<usize> = self
             .buckets
             .values()
@@ -1524,6 +1727,10 @@ impl TupleStatsCollector {
     /// Global sampling is independent of group sampling, including when groups
     /// disable sampling or use different sketch types.
     pub fn aggregate_global(&self, duration: Duration) -> AggregatedStats {
+        if let Some(log) = &self.ordered {
+            return log.aggregate(duration);
+        }
+
         let mut total_requests = 0u64;
         let mut total_tx_bytes = 0u64;
         let mut total_rx_bytes = 0u64;
@@ -1555,6 +1762,14 @@ impl TupleStatsCollector {
 
     /// Aggregate entries by group (collapse time and connection dimensions)
     pub fn aggregate_by_group(&self, duration: Duration) -> HashMap<usize, AggregatedStats> {
+        if let Some(log) = &self.ordered {
+            return self
+                .first_record_ns
+                .map(|_| (log.group, log.aggregate(duration)))
+                .into_iter()
+                .collect();
+        }
+
         let mut totals: HashMap<usize, (u64, u64, u64, LatencyStorage)> = HashMap::new();
         let entries = self
             .group_totals
@@ -1732,6 +1947,8 @@ impl TupleStatsCollector {
 
         let first = &collectors[0];
         let mut merged = Self {
+            ordered: None,
+            ordered_window: None,
             buckets: BTreeMap::new(),
             keep_records: first.keep_records,
             group_totals: FastHashMap::default(),
@@ -1783,7 +2000,23 @@ impl TupleStatsCollector {
                 );
             }
         }
-        for collector in collectors {
+        let shared_group = first.ordered.as_ref().map(|log| log.group).filter(|&group| {
+            collectors
+                .iter()
+                .all(|c| c.ordered.as_ref().is_some_and(|log| log.group == group))
+        });
+        for mut collector in collectors {
+            if shared_group.is_some() {
+                let log = collector.ordered.take().expect("all workers share this group");
+                if let Some(total) = &mut merged.ordered {
+                    total.merge(*log);
+                } else {
+                    merged.ordered = Some(log);
+                }
+            } else if collector.ordered.is_some() {
+                collector.materialize_ordered();
+            }
+
             for (group_id, counts) in &collector.request_counts {
                 merged.request_counts.entry(*group_id).or_default().merge(counts);
             }
@@ -1837,6 +2070,9 @@ impl TupleStatsCollector {
     /// epoch of the time buckets. Ignored once something was recorded, whose
     /// bucket was computed from the previous epoch.
     pub fn start_measurement(&mut self, start_ns: u64) {
+        if let Some(window) = &mut self.ordered_window {
+            window.start = Some(super::PhaseCost::worker());
+        }
         if self.first_record_ns.is_none() {
             self.experiment_start_ns = start_ns;
         }
@@ -1844,6 +2080,10 @@ impl TupleStatsCollector {
 
     /// Record the end of the measurement loop; a merge keeps the latest end.
     pub fn end_measurement(&mut self, end_ns: u64) {
+        if let Some(window) = &mut self.ordered_window {
+            window.end = Some(super::PhaseCost::worker());
+            window.usage = self.ordered.as_deref().map(OrderedTotal::usage);
+        }
         self.measurement_end_ns = Some(self.measurement_end_ns.map_or(end_ns, |e| e.max(end_ns)));
     }
 
@@ -1932,53 +2172,80 @@ impl TupleStatsCollector {
         total_rx_bytes: u64,
         duration: Duration,
     ) -> AggregatedStats {
-        let duration_secs = duration.as_secs_f64();
-        let total_bytes = (total_tx_bytes + total_rx_bytes) as f64;
-        let latency_percentiles = latency.percentiles(&[0.5, 0.95, 0.99, 0.999, 0.9999, 0.99999]);
-        // Seconds, for Duration::from_secs_f64.
-        let std_dev = latency.std_dev().map(|ns| ns / 1e9);
-
-        AggregatedStats {
-            latency_p50: Duration::from_nanos(latency_percentiles[0]),
-            latency_p95: Duration::from_nanos(latency_percentiles[1]),
-            latency_p99: Duration::from_nanos(latency_percentiles[2]),
-            latency_p999: Duration::from_nanos(latency_percentiles[3]),
-            latency_p9999: Duration::from_nanos(latency_percentiles[4]),
-            latency_p99999: Duration::from_nanos(latency_percentiles[5]),
-            mean_latency: Duration::from_nanos(latency.mean()),
-            min_latency: latency.min().map(Duration::from_nanos),
-            max_latency: latency.max().map(Duration::from_nanos),
-            std_dev: std_dev.map(Duration::from_secs_f64),
-            confidence_interval: std_dev
-                .map(|sd| Duration::from_secs_f64(1.96 * sd / (latency.count() as f64).sqrt())),
-            latency_sample_count: latency.count(),
-            percentile_sample_count: Some(latency.percentile_sample_count()),
-            clamped_samples: latency.clamped_count(),
-            throughput_rps: if duration_secs > 0.0 {
-                total_requests as f64 / duration_secs
-            } else {
-                0.0
-            },
-            throughput_mbps: if duration_secs > 0.0 {
-                (total_bytes * 8.0) / (duration_secs * 1_000_000.0)
-            } else {
-                0.0
-            },
-            tx_bytes: total_tx_bytes,
-            rx_bytes: total_rx_bytes,
-            tx_mbps: if duration_secs > 0.0 {
-                (total_tx_bytes as f64 * 8.0) / (duration_secs * 1_000_000.0)
-            } else {
-                0.0
-            },
-            rx_mbps: if duration_secs > 0.0 {
-                (total_rx_bytes as f64 * 8.0) / (duration_secs * 1_000_000.0)
-            } else {
-                0.0
-            },
+        aggregate(
+            &latency.moments,
+            &latency.percentiles(&RANKS),
+            latency.percentile_sample_count(),
+            latency.clamped_count(),
             total_requests,
-        }
+            total_tx_bytes,
+            total_rx_bytes,
+            duration,
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aggregate(
+    moments: &Moments,
+    latency_percentiles: &[u64],
+    percentile_sample_count: u64,
+    clamped_samples: Option<u64>,
+    total_requests: u64,
+    total_tx_bytes: u64,
+    total_rx_bytes: u64,
+    duration: Duration,
+) -> AggregatedStats {
+    let duration_secs = duration.as_secs_f64();
+    let total_bytes = (total_tx_bytes + total_rx_bytes) as f64;
+    // Seconds, for Duration::from_secs_f64.
+    let std_dev = moments.std_dev().map(|ns| ns / 1e9);
+
+    AggregatedStats {
+        latency_p50: Duration::from_nanos(latency_percentiles[0]),
+        latency_p95: Duration::from_nanos(latency_percentiles[1]),
+        latency_p99: Duration::from_nanos(latency_percentiles[2]),
+        latency_p999: Duration::from_nanos(latency_percentiles[3]),
+        latency_p9999: Duration::from_nanos(latency_percentiles[4]),
+        latency_p99999: Duration::from_nanos(latency_percentiles[5]),
+        mean_latency: Duration::from_nanos(moments.mean().map_or(0, |mean| mean.round() as u64)),
+        min_latency: (moments.count > 0).then(|| Duration::from_nanos(moments.min)),
+        max_latency: (moments.count > 0).then(|| Duration::from_nanos(moments.max)),
+        std_dev: std_dev.map(Duration::from_secs_f64),
+        confidence_interval: std_dev
+            .map(|sd| Duration::from_secs_f64(1.96 * sd / (moments.count as f64).sqrt())),
+        latency_sample_count: moments.count,
+        percentile_sample_count: Some(percentile_sample_count),
+        clamped_samples,
+        throughput_rps: if duration_secs > 0.0 {
+            total_requests as f64 / duration_secs
+        } else {
+            0.0
+        },
+        throughput_mbps: if duration_secs > 0.0 {
+            (total_bytes * 8.0) / (duration_secs * 1_000_000.0)
+        } else {
+            0.0
+        },
+        tx_bytes: total_tx_bytes,
+        rx_bytes: total_rx_bytes,
+        tx_mbps: if duration_secs > 0.0 {
+            (total_tx_bytes as f64 * 8.0) / (duration_secs * 1_000_000.0)
+        } else {
+            0.0
+        },
+        rx_mbps: if duration_secs > 0.0 {
+            (total_rx_bytes as f64 * 8.0) / (duration_secs * 1_000_000.0)
+        } else {
+            0.0
+        },
+        total_requests,
+    }
+}
+
+fn first_event_ns(end: Option<u64>) -> u64 {
+    let now = crate::timing::time_ns();
+    end.map_or(now, |ns| now.min(ns.saturating_sub(1)))
 }
 
 /// Merge `entry` into `target`, or make it `target` if there is none
@@ -4239,6 +4506,145 @@ mod tests {
             format!("{:?}", without_percentiles(stats.clone())),
             format!("{:?}", without_percentiles(old.aggregate_by_group(d)[&group].clone())),
         );
+    }
+
+    #[test]
+    fn ordered_log_requires_one_recordless_unlimited_group_and_global_policy() {
+        for policy in equivalence_policies() {
+            for (global, group) in
+                [(SamplingPolicy::Unlimited, policy.clone()), (policy, SamplingPolicy::Unlimited)]
+            {
+                for records in [false, true] {
+                    let mut c = TupleStatsCollector::new(global.clone(), BUCKET);
+                    c.set_keep_records(records);
+                    assert!(!c.use_ordered_samples(9, 32));
+                    c.register_group_policy(9, group.clone());
+                    let eligible = !records
+                        && matches!(
+                            (&global, &group),
+                            (SamplingPolicy::Unlimited, SamplingPolicy::Unlimited)
+                        );
+                    assert_eq!(c.use_ordered_samples(9, 32), eligible);
+                }
+            }
+        }
+        let mut c = TupleStatsCollector::new(SamplingPolicy::Unlimited, BUCKET);
+        c.set_keep_records(false);
+        for id in [0, 1] {
+            c.register_group_policy(id, SamplingPolicy::Unlimited);
+        }
+        assert!(!c.use_ordered_samples(0, 32));
+    }
+
+    #[test]
+    fn ordered_chunks_and_mixed_merges_preserve_chronology() {
+        let worker = |group, limit| {
+            let mut c = TupleStatsCollector::new(SamplingPolicy::Unlimited, BUCKET);
+            c.set_keep_records(false);
+            c.register_group_policy(group, SamplingPolicy::Unlimited);
+            assert!(c.use_ordered_samples(group, limit));
+            c
+        };
+        let push = |c: &mut TupleStatsCollector, ns| {
+            let d = Duration::from_nanos(ns);
+            c.record_response(4, 1, 17, d, &LatencyBreakdown::user_space(d));
+        };
+        let mut a = worker(4, 2);
+        a.reserve_from_warmup(2, Duration::ZERO, BUCKET);
+        a.reserve_from_warmup(0, BUCKET, BUCKET);
+        assert_eq!(a.ordered_sample_usage(), Some((0, 0, 0)));
+        a.reserve_from_warmup(500, BUCKET, BUCKET);
+        for ns in [100, 1, 0, 80] {
+            push(&mut a, ns);
+        }
+        assert_eq!(a.ordered_sample_usage(), Some((2, 4, 1)));
+        let mut b = worker(4, 2);
+        for ns in [40, 23] {
+            push(&mut b, ns);
+        }
+        let c = TupleStatsCollector::merge(vec![a, b]);
+        let expected = [100, 1, 0, 80, 40, 23];
+        c.aggregate_by_group(BUCKET);
+        assert!(c.ordered.as_ref().unwrap().samples().eq(expected));
+        let mut other = worker(7, 0);
+        other.record_latency(7, 1, Duration::from_nanos(19));
+        let merged = TupleStatsCollector::merge(vec![c, other]);
+        let raw = |entry: &StatsEntry| match &entry.latency.quantiles {
+            Quantiles::Samples(reservoir) => reservoir.samples.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(raw(&merged.group_totals[&4]), expected);
+        assert!(raw(merged.global_total.as_ref().unwrap())
+            .into_iter()
+            .eq(expected.into_iter().chain([19])));
+    }
+
+    #[test]
+    fn incompatible_events_materialize_the_ordered_prefix() {
+        use crate::stats::{KernelSplit, SplitMiss, StatsRecorder};
+        let user = LatencyBreakdown::user_space(Duration::from_nanos(101));
+        let kernel = KernelSplit {
+            clock: xylem_transport::KernelClock::Realtime,
+            network_server: user.service,
+            host_stack: Duration::from_nanos(10),
+            user_round_trip: Duration::from_nanos(111),
+        };
+        for event in 0..12 {
+            let run = |ordered| {
+                let mut c = TupleStatsCollector::new(SamplingPolicy::Unlimited, BUCKET);
+                c.set_keep_records(false);
+                c.register_group_policy(0, SamplingPolicy::Unlimited);
+                if ordered {
+                    assert!(c.use_ordered_samples(0, 0));
+                }
+                c.record_sent(0, None);
+                c.record_response(0, 3, 9, user.service, &user);
+                match event {
+                    0 => c.record_response(0, 3, 21, Duration::ZERO, &user),
+                    1 => c.record_response(
+                        0,
+                        3,
+                        21,
+                        user.service,
+                        &LatencyBreakdown { kernel: Some(kernel), miss: None, ..user },
+                    ),
+                    2 => c.record_response(
+                        0,
+                        3,
+                        21,
+                        user.service,
+                        &LatencyBreakdown { miss: Some(SplitMiss::Rx), ..user },
+                    ),
+                    3 => c.record_response(
+                        0,
+                        3,
+                        21,
+                        user.service,
+                        &user.with_connect(Duration::ZERO, user.service),
+                    ),
+                    4 => c.record_response(1, 3, 21, user.service, &user),
+                    5 => c.record_latency(0, 3, Duration::ZERO),
+                    6 => c.record_breakdown(0, &user),
+                    7 => c.record_sent(0, Some(Duration::from_millis(3))),
+                    8 => c.register_group_policy(1, SamplingPolicy::None),
+                    9 => c.record_error_reply(0, 3, "ERR", user.service),
+                    10 => c.record_timed_out(0, 3, 1),
+                    11 => c.record_rx_bytes(0, 3, 5),
+                    _ => unreachable!(),
+                }
+                assert!(c.ordered.is_none());
+                let by_group = c.aggregate_by_group(BUCKET).into_iter().collect::<BTreeMap<_, _>>();
+                format!(
+                    "{:?}{by_group:?}{:?}{:?}{:?}{:?}",
+                    c.aggregate_global(BUCKET),
+                    c.request_counts_global(),
+                    c.error_latency_global(),
+                    c.latency_breakdown_global(),
+                    c.send_lag_global()
+                )
+            };
+            assert_eq!(run(true), run(false), "event {event}");
+        }
     }
 
     #[test]

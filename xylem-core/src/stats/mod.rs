@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 pub mod breakdown;
+mod cost;
+pub use cost::PhaseCost;
 #[cfg(test)]
 mod legacy_tuple_collector;
 pub mod policy;
@@ -124,6 +126,10 @@ pub trait StatsRecorder: Send {
     /// Record received bytes
     fn record_rx_bytes(&mut self, group_id: usize, connection_id: usize, bytes: usize);
 
+    /// Size owner-local statistics from the timed warmup's successful data
+    /// replies. Called only when a prepared measurement start was requested.
+    fn prepare_after_warmup(&mut self, _responses: u64, _elapsed: Duration, _duration: Duration) {}
+
     /// Mark the start of the measurement loop (a `timing::time_ns` value),
     /// which every thread shares, before anything is recorded. Collectors
     /// take it as the epoch of their time buckets.
@@ -242,6 +248,10 @@ impl StatsRecorder for TupleStatsCollector {
 
     fn record_rx_bytes(&mut self, group_id: usize, connection_id: usize, bytes: usize) {
         TupleStatsCollector::record_rx_bytes(self, group_id, connection_id, bytes);
+    }
+
+    fn prepare_after_warmup(&mut self, responses: u64, elapsed: Duration, duration: Duration) {
+        self.reserve_from_warmup(responses, elapsed, duration);
     }
 
     fn start_measurement(&mut self, start_ns: u64) {

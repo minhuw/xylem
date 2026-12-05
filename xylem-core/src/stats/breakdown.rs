@@ -171,6 +171,14 @@ impl LatencyBreakdown {
         }
     }
 
+    pub(super) fn is_plain_service(&self, latency: Duration) -> bool {
+        self.service == latency
+            && self.kernel.is_none()
+            && self.miss == Some(SplitMiss::TxAndRx)
+            && self.connect.is_none()
+            && self.connect_request.is_none()
+    }
+
     /// Attach TCP connect and combined connect+request durations (SW cycles)
     #[inline]
     pub fn with_connect(mut self, connect: Duration, connect_request: Duration) -> Self {
@@ -218,6 +226,10 @@ impl PartStats {
     #[inline]
     pub fn record(&mut self, duration: Duration) {
         let ns = duration.as_nanos().min(u64::MAX as u128) as u64;
+        self.record_ns(ns);
+    }
+
+    fn record_ns(&mut self, ns: u64) {
         self.count += 1;
         self.sum_ns = self.sum_ns.saturating_add(ns as u128);
         self.max_ns = self.max_ns.max(ns);
@@ -317,6 +329,12 @@ pub struct BreakdownStats {
 }
 
 impl BreakdownStats {
+    pub(super) fn record_user_service_ns(&mut self, ns: u64) {
+        self.clocks |= BreakdownClock::UserSpace.bit();
+        self.missing.record(SplitMiss::TxAndRx);
+        self.service.record_ns(ns);
+    }
+
     /// Record one request's breakdown
     #[inline]
     pub fn record(&mut self, breakdown: &LatencyBreakdown) {

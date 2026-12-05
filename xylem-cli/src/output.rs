@@ -1939,6 +1939,93 @@ mod raw_record_tests {
     }
 
     #[test]
+    fn ordered_latency_reports_match_eager_reports_byte_for_byte() {
+        use xylem_core::stats::{LatencyBreakdown, ReceivedAt, StatsRecorder};
+        let groups = [group(0, SamplingPolicy::Unlimited), group(1, SamplingPolicy::None)];
+        let report = |c: &TupleStatsCollector| {
+            serde_json::to_vec(&build_results(c, &groups, false)).unwrap()
+        };
+        let worker = |ordered: bool, id: usize| {
+            let mut c = TupleStatsCollector::with_start_time(
+                SamplingPolicy::Unlimited,
+                Duration::from_secs(1),
+                0,
+            );
+            c.set_thread_id(id);
+            c.set_keep_records(false);
+            c.register_group_policy(0, SamplingPolicy::Unlimited);
+            if ordered {
+                assert!(c.use_ordered_samples(0, 32));
+                c.reserve_ordered_samples(64);
+            }
+            c
+        };
+        let response = |c: &mut TupleStatsCollector, ns| {
+            let d = Duration::from_nanos(ns);
+            c.record_response(0, 1, 13, d, &LatencyBreakdown::user_space(d));
+        };
+        let pair = |id| [worker(true, id), worker(false, id)];
+        let [mut a, mut b] = pair(0);
+        assert_eq!(report(&a), report(&b));
+        for ns in [65_536, 65_537] {
+            for c in [&mut a, &mut b] {
+                c.record_sent(0, None);
+                c.record_tx_bytes(0, 1, 17);
+                response(c, ns);
+            }
+            assert_eq!(report(&a), report(&b));
+        }
+        let exact = a.aggregate_global(Duration::from_secs(1));
+        let service = a.latency_breakdown_global().service;
+        assert_eq!(
+            (exact.latency_p50.as_nanos(), service.p50.unwrap().as_nanos()),
+            (65_537, 65_599)
+        );
+        assert_eq!(
+            (exact.mean_latency.as_nanos(), service.mean.unwrap().as_nanos()),
+            (65_537, 65_536)
+        );
+        let [mut a2, mut b2] = pair(1);
+        for c in [&mut a2, &mut b2] {
+            for ns in (0..100_002).rev().chain([0, 0, 1, 1, 65_537, 1 << 42, u64::MAX]) {
+                response(c, ns);
+            }
+        }
+        let mut a = TupleStatsCollector::merge(vec![a, a2]);
+        let mut b = TupleStatsCollector::merge(vec![b, b2]);
+        assert_eq!(report(&a), report(&b));
+        for c in [&mut a, &mut b] {
+            c.end_measurement(0);
+            let first = c.measurement_window_ns().unwrap().0;
+            c.end_measurement(first + 1_000_000);
+            c.record_actual_load_loop(4_000, 5_000);
+            response(c, 93);
+        }
+        assert_eq!(report(&a), report(&b));
+        assert_eq!(a.ordered_sample_usage().unwrap().1 as u64, a.request_counts_global().completed);
+        for c in [&mut a, &mut b] {
+            let first = c.measurement_window_ns().unwrap().0;
+            let latency = Duration::from_nanos(999);
+            c.record_response_at(
+                0,
+                9,
+                23,
+                latency,
+                &LatencyBreakdown::user_space(latency),
+                ReceivedAt { ns: first, drained: false },
+            );
+            c.record_error_reply(0, 1, "ERR", Duration::from_micros(10));
+            c.record_timed_out(0, 1, 3);
+            c.record_late_responses(0, 1, 2);
+            c.record_failed(0, 1, 1);
+            c.register_group_policy(1, SamplingPolicy::None);
+            c.record_response(1, 0, 50, latency, &LatencyBreakdown::user_space(Duration::ZERO));
+        }
+        assert!(a.ordered_sample_usage().is_none());
+        assert_eq!(report(&a), report(&b));
+    }
+
+    #[test]
     fn records_use_their_own_collector_counts_and_preserve_numeric_latencies() {
         let policies = [
             SamplingPolicy::None,

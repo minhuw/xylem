@@ -195,6 +195,7 @@ type WorkerReport = (
 );
 
 fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict> {
+    let lifecycle = xylem_core::stats::PhaseCost::process();
     tracing::info!("Xylem latency measurement tool (config-first mode)");
     tracing::info!("Loading profile: {}", profile.display());
 
@@ -390,6 +391,24 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         .clone()
         .unwrap_or_else(|| config.traffic_groups[0].sampling_policy.clone());
 
+    // The common recordless, persistent, user-stamped workload can store a
+    // successful response once for the primary and service distributions.
+    let ordered = matches!(config.traffic_groups.as_slice(), [group] if group.timestamps.is_user()
+        && matches!(group.traffic_policy, xylem_core::traffic_group::PolicyConfig::ClosedLoop)
+        && group.max_requests_per_connection.is_none()
+        && group.sampling_policy == xylem_core::stats::SamplingPolicy::Unlimited)
+        && !config.stats.include_records
+        && global_sampling_policy == xylem_core::stats::SamplingPolicy::Unlimited;
+    let warmup_reservation =
+        ordered && !config.experiment.warmup.is_zero() && config.experiment.duration.is_some();
+    // Bound speculative prefault across all owners, independently of how
+    // many actual samples the measurement and drain produce.
+    let reserve_limit = if ordered {
+        ordered_reservation_limit() / thread_ids.len().max(1)
+    } else {
+        0
+    };
+
     // Clone config for use in worker closure
     let config_for_worker = config.clone();
 
@@ -430,7 +449,8 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     // Support multiple traffic groups per thread with per-group protocols.
     // Each thread connects, then waits at the start gate: every thread starts
     // at the same time, which anchors every schedule and the stats' buckets.
-    let run_result = runtime.run_workers_with_start(move |thread_idx, start| {
+    let build_worker = move |thread_idx, start, prepared| {
+        let start = (start, prepared);
         // Abort the idle_hold barrier if this thread fails or unwinds before
         // reaching idle_hold, so peers waiting at the barrier unblock cleanly.
         let mut idle_hold_guard = idle_hold_barrier.as_ref().map(IdleHoldBarrier::guard);
@@ -497,7 +517,9 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         // worker thread (with numa_membind already active) before the start barrier.
         let mut reserved_global: usize = 0;
         let mut reserved_groups: Vec<(usize, usize)> = Vec::new();
-        if let Some(duration) = config_for_worker.experiment.duration {
+        if ordered {
+            assert!(stats.use_ordered_samples(groups_for_thread[0].0, reserve_limit));
+        } else if let Some(duration) = config_for_worker.experiment.duration {
             let mut group_expected: std::collections::BTreeMap<usize, usize> =
                 std::collections::BTreeMap::new();
             let mut global_expected: usize = 0;
@@ -659,7 +681,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             experiment: &config::ExperimentConfig,
             idle_hold_barrier: Option<Arc<IdleHoldBarrier>>,
             measurement_hook: Option<Arc<MeasurementHook>>,
-            start: StartTicket,
+            start: (StartTicket, Option<xylem_core::threading::PreloadTicket>),
         ) -> xylem_core::Result<(S, WorkerReport, WorkerDiagnostics)>
         where
             G: xylem_transport::ConnectionGroup,
@@ -687,7 +709,8 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             worker.set_measurement_hook(measurement_hook);
             worker.set_unbounded_duration(experiment.duration.is_none());
 
-            worker.run_with_start(start)?;
+            worker.set_warmup_preparation(start.1);
+            worker.run_with_start(start.0)?;
             let calibration = worker
                 .clock_calibration()
                 .map(|report| output::NicClockCalibration::new(thread_idx, &report));
@@ -913,6 +936,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             }
         }
         result.map(|(stats, report, diag)| {
+            stats.report_ordered_usage();
             for (group_id, recorded, reserved) in
                 stats.sample_reservation_overflow(reserved_global, &reserved_groups)
             {
@@ -931,7 +955,8 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             worker_thread.max_pending_depth = diag.max_pending_depth;
             ((stats, report), worker_thread)
         })
-    });
+    };
+    let run_result = runtime.run_workers_with_preparation(warmup_reservation, build_worker);
 
     let results = match run_result {
         Ok(results) => results,
@@ -994,6 +1019,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             }
         }
     }
+    let finalization = ordered.then(xylem_core::stats::PhaseCost::process);
     let stats = xylem_core::stats::TupleStatsCollector::merge(results);
 
     // Get transport summary from traffic groups
@@ -1039,7 +1065,52 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     output::write_results(&detailed_results, &config.output.format, &config.output.file)?;
     #[cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
     drop(ntcp_dpdk_guard);
+    if let Some(cost) = finalization {
+        cost.report("merge, replay, sort and output");
+        lifecycle.report("startup through output");
+    }
     Ok(verdict)
+}
+
+/// Limit speculative resident storage to 512 MiB across workers and, on
+/// Linux, a quarter of the available host and cgroup-v2 memory. Leave room
+/// for the application and the sort scratch. Actual log growth is uncapped.
+fn ordered_reservation_limit() -> usize {
+    let mut bytes = 512 * 1024 * 1024;
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(info) = std::fs::read_to_string("/proc/meminfo") {
+            if let Some(kib) = info.lines().find_map(|line| {
+                line.strip_prefix("MemAvailable:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<usize>()
+                    .ok()
+            }) {
+                bytes = bytes.min(kib.saturating_mul(1024) / 4);
+            }
+        }
+        if let Some(available) = cgroup_available_bytes() {
+            bytes = bytes.min(available / 4);
+        }
+    }
+    bytes / size_of::<u64>()
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_available_bytes() -> Option<usize> {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = cgroups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    root.join(path)
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .filter_map(|dir| {
+            let read =
+                |name| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<usize>().ok();
+            Some(read("memory.max")?.saturating_sub(read("memory.current")?))
+        })
+        .min()
 }
 
 /// Total connections an ntcp DPDK or AF_XDP member opens on its thread,

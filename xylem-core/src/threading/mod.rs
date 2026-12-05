@@ -47,8 +47,8 @@ struct GateState {
 }
 
 impl StartGate {
-    fn tickets(count: usize) -> Vec<StartTicket> {
-        let gate = Arc::new(Self {
+    fn new(count: usize) -> Arc<Self> {
+        Arc::new(Self {
             state: Mutex::new(GateState {
                 outstanding: count,
                 start_ns: None,
@@ -58,7 +58,11 @@ impl StartGate {
                 measure_ns: None,
             }),
             released: Condvar::new(),
-        });
+        })
+    }
+
+    fn tickets(count: usize) -> Vec<StartTicket> {
+        let gate = Self::new(count);
         (0..count).map(|_| StartTicket { gate: Some(Arc::clone(&gate)) }).collect()
     }
 
@@ -608,14 +612,37 @@ impl ThreadingRuntime {
         F: Fn(usize, StartTicket) -> Result<T> + Send + Sync + Clone + 'static,
         T: Send + 'static,
     {
+        self.run_workers_with_preparation(false, move |id, start, _| worker_factory(id, start))
+    }
+
+    /// Optionally provide a second, abortable rendezvous after timed warmup.
+    /// The new measurement epoch follows the last worker's preparation.
+    pub fn run_workers_with_preparation<F, T>(
+        &self,
+        prepare: bool,
+        worker_factory: F,
+    ) -> Result<Vec<T>>
+    where
+        F: Fn(usize, StartTicket, Option<PreloadTicket>) -> Result<T>
+            + Send
+            + Sync
+            + Clone
+            + 'static,
+        T: Send + 'static,
+    {
+        let after_warmup = prepare.then(|| StartGate::new(self.thread_ids.len()));
         let tickets = StartGate::tickets(self.thread_ids.len());
         let preparation = self.preparation();
         let mut handles = Vec::new();
 
         for (&thread_id, ticket) in self.thread_ids.iter().zip(tickets) {
+            let prepared = after_warmup
+                .as_ref()
+                .map(|gate| PreloadTicket { gate: Arc::clone(gate), arrived: false });
             let worker_factory = worker_factory.clone();
             // Pinned and bound before the worker allocates anything
-            let handle = preparation.spawn(thread_id, move || worker_factory(thread_id, ticket));
+            let handle =
+                preparation.spawn(thread_id, move || worker_factory(thread_id, ticket, prepared));
             handles.push(handle);
         }
         preparation.spawned();

@@ -95,6 +95,21 @@ impl PreloadBarrier {
     }
 }
 
+fn prepared_start(mut ticket: PreloadTicket) -> Option<u64> {
+    ticket.arrive();
+    loop {
+        match ticket.poll() {
+            PreloadWait::Start(ns) => {
+                wait_until(ns);
+                return Some(ns);
+            }
+            // Leave pending warmup replies with the transport for the receive loop.
+            PreloadWait::Waiting => std::thread::sleep(Duration::from_micros(50)),
+            PreloadWait::Abandoned => return None,
+        }
+    }
+}
+
 /// Outcome of initiating a reconnect on a picked connection
 enum ReconnectStep {
     /// Connected immediately; send the request right away with this connect start timestamp
@@ -272,6 +287,10 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     setup_deadlines: VecDeque<(u64, usize)>,
     /// Optional time-based warm-up before the measurement window starts
     warmup: Duration,
+    /// Successful timed warmup replies less setup requests issued. Incomplete
+    /// or failed setup can only reduce this reservation hint.
+    warmup_responses: i64,
+    warmup_preparation: Option<PreloadTicket>,
     /// Whether the worker is currently inside the time-based warm-up loop
     in_warmup: bool,
     /// Optional quiescent hold after the last response is drained, before closing
@@ -405,6 +424,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             setup_timeout: DEFAULT_SETUP_TIMEOUT,
             setup_deadlines: VecDeque::new(),
             warmup: Duration::ZERO,
+            warmup_responses: 0,
+            warmup_preparation: None,
             in_warmup: false,
             idle_hold: Duration::ZERO,
             idle_hold_barrier: None,
@@ -508,6 +529,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// measurement window begins.
     pub fn set_warmup(&mut self, warmup: Duration) {
         self.warmup = warmup;
+    }
+
+    /// Prepare the recorder after warmup, then wait for all owners before
+    /// setting the shared measurement epoch and deadline.
+    pub fn set_warmup_preparation(&mut self, ticket: Option<PreloadTicket>) {
+        self.warmup_preparation = ticket;
     }
 
     /// Set quiescent hold duration after draining responses and before closing
@@ -648,6 +675,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let warmup_ns = self.warmup.as_nanos().min(u64::MAX as u128) as u64;
         let measure_start_ns = if warmup_ns > 0 {
             let warmup_end_ns = start_ns.saturating_add(warmup_ns);
+            self.warmup_responses = 0;
             self.in_warmup = true;
             let warmup_result = loop {
                 let now_ns = timing::time_ns();
@@ -683,7 +711,21 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             };
             self.in_warmup = false;
             warmup_result?;
-            warmup_end_ns
+            if let Some(ticket) = self.warmup_preparation.take() {
+                let elapsed = Duration::from_nanos(timing::time_ns().saturating_sub(start_ns));
+                self.stats.prepare_after_warmup(
+                    self.warmup_responses.max(0) as u64,
+                    elapsed,
+                    self.config.duration,
+                );
+                let Some(ns) = prepared_start(ticket) else {
+                    self.pool.close_all()?;
+                    return Ok(());
+                };
+                ns
+            } else {
+                warmup_end_ns
+            }
         } else {
             start_ns
         };
@@ -1202,6 +1244,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         }
 
         let outcome = if request.metadata.is_setup {
+            if self.in_warmup {
+                self.warmup_responses -= 1;
+            }
             // Connection setup (a handshake, AUTH, ...) may carry
             // credentials: it is never dumped, measured or scheduled.
             self.pool.queue_setup(connection_id, &request.data, request.request_id)?;
@@ -1531,6 +1576,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
             // A deferred response is recorded once its TX timestamp arrives
             if response.is_warmup || response.deferred {
+                self.warmup_responses +=
+                    i64::from(self.in_warmup && response.is_warmup && response.error.is_none());
                 continue;
             }
             match response.error {
@@ -2592,6 +2639,49 @@ mod tests {
         let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
         worker.send_requests().unwrap();
         assert_eq!(factory.0.lock().unwrap().flushes, [1]);
+    }
+
+    #[test]
+    fn prepared_workers_share_the_post_warmup_epoch_and_exclude_setup_replies() {
+        use crate::threading::{CpuPinning, ThreadingRuntime};
+        let duration = Duration::from_millis(40);
+        let runtime = ThreadingRuntime::with_thread_ids(vec![0, 3], CpuPinning::None);
+        let results = runtime
+            .run_workers_with_preparation(true, move |id, start, ticket| {
+                let factory = FakeFactory::default();
+                // One preload, one real timed warmup success, one error. The
+                // fourth warmup request remains outstanding through the boundary.
+                for n in 0..4u64 {
+                    factory.0.lock().unwrap().responses.push_back(Ok(n.to_le_bytes().to_vec()));
+                }
+                let mut worker =
+                    fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+                let protocol = worker.protocols.get_mut(&0).unwrap();
+                protocol.setup = 1;
+                protocol.report_setup = true;
+                protocol.preload = if id == 0 { 2 } else { 0 };
+                protocol.errors.insert(3, "warmup-error");
+                worker.config.duration = duration;
+                worker.set_warmup(Duration::from_millis(25));
+                worker.set_warmup_preparation(ticket);
+                worker.stats = TupleStatsCollector::new(SamplingPolicy::Unlimited, duration);
+                worker.stats.set_keep_records(false);
+                worker.stats.register_group_policy(0, SamplingPolicy::Unlimited);
+                assert!(worker.stats.use_ordered_samples(0, 4096));
+                worker.run_with_start(start)?;
+                Ok((
+                    worker.stats.experiment_start_ns(),
+                    worker.warmup_responses,
+                    worker.stats.request_counts_global(),
+                ))
+            })
+            .unwrap();
+        assert_eq!(results[0].0, results[1].0);
+        assert_eq!(results[0].1, 1);
+        assert_eq!(results[1].1, 2);
+        for (_, _, counts) in results {
+            assert_eq!(counts, Default::default());
+        }
     }
 
     #[test]
