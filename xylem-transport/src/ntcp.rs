@@ -58,7 +58,7 @@ use std::hash::Hash;
 use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "ntcp-af-xdp")]
 pub mod af_xdp;
@@ -502,6 +502,30 @@ fn random_secret() -> Result<[u8; 32]> {
     Ok(secret)
 }
 
+/// Deadlines on the group's monotonic nanosecond clock. A zero interval disables logging.
+struct CounterLog {
+    interval_ns: u64,
+    next_ns: Option<u64>,
+}
+
+impl CounterLog {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval_ns: ticks(interval),
+            next_ns: (!interval.is_zero()).then_some(0),
+        }
+    }
+
+    fn due(&mut self, now: u64) -> bool {
+        if self.next_ns.is_some_and(|next| now >= next) {
+            self.next_ns = now.checked_add(self.interval_ns);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// A group of connections on one ntcp network
 ///
 /// Generic over the packet backend: `poll` sleeps on the backend's file
@@ -532,6 +556,7 @@ pub struct NtcpConnectionGroup<P: NtcpBackend> {
     connect_timeout: Duration,
     send_timeout: Duration,
     close_linger: Duration,
+    counter_log: CounterLog,
     /// Total `service()` iterations in `poll()`
     polls: u64,
     /// `poll()` iterations with no packet, reclaim, event, or readiness work
@@ -587,6 +612,11 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             None => Network::new(config, io, secret, now),
         }
         .map_err(|e| network_error("ntcp network setup", e))?;
+        let counters_interval = if std::env::var("XYLEM_NTCP_COUNTERS").as_deref() == Ok("1") {
+            Duration::from_secs(1)
+        } else {
+            Duration::ZERO
+        };
         Ok(Self {
             network,
             slots: SlotTable::new(),
@@ -602,6 +632,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             send_timeout: DEFAULT_SEND_TIMEOUT,
             close_linger: DEFAULT_CLOSE_LINGER,
+            counter_log: CounterLog::new(counters_interval),
             polls: 0,
             empty_polls: 0,
             empty_poll_ns: 0,
@@ -671,6 +702,12 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     /// Set how long `close_all` drives the network after closing
     pub fn set_close_linger(&mut self, linger: Duration) {
         self.close_linger = linger;
+    }
+
+    /// Override the interval for logging cumulative network counters during polling.
+    /// Zero disables the log. A positive interval starts with a baseline on the next poll.
+    pub fn set_counters_interval(&mut self, interval: Duration) {
+        self.counter_log = CounterLog::new(interval);
     }
 
     /// The underlying ntcp network
@@ -956,6 +993,35 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             libc::POLLIN
         };
         wait_fd(fd, events, wait_ns)
+    }
+
+    #[cold]
+    fn poll_counter_line(&self) -> String {
+        let c = self.network.counters();
+        let epoch_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_millis() as i128,
+            Err(e) => -(e.duration().as_millis() as i128),
+        };
+        format!(
+            "ntcp_counters epoch_ms={epoch_ms} monotonic_ns={} thread={:?} local_ip={} \
+             received={} transmitted={} out_segments={} timeouts={} retransmitted_segments={} \
+             timeout_retransmitted_segments={} loss_probes={} loss_probe_recoveries={} \
+             sack_recoveries={} reno_recoveries={} dsack_received={}",
+            self.last_tick,
+            std::thread::current().id(),
+            self.network.config().local_address,
+            c.received,
+            c.transmitted,
+            c.out_segments,
+            c.timeouts,
+            c.retransmitted_segments,
+            c.timeout_retransmitted_segments,
+            c.loss_probes,
+            c.loss_probe_recoveries,
+            c.sack_recoveries,
+            c.reno_recoveries,
+            c.dsack_received,
+        )
     }
 
     /// Warn if the run met buffer memory limits: writes that waited for
@@ -1457,6 +1523,9 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         loop {
             let before = self.last_tick;
             let (report, more_events) = self.service()?;
+            if self.counter_log.due(self.last_tick) {
+                tracing::info!("{}", self.poll_counter_line());
+            }
             self.polls += 1;
             let empty = report.received == 0
                 && report.transmitted == 0
@@ -3010,6 +3079,45 @@ mod tests {
         }
         assert!(saw_partial, "expected at least one payload to split across Writable resume");
         group.close_all().unwrap();
+    }
+
+    #[test]
+    fn counter_log_starts_on_first_poll_and_skips_missed_intervals() {
+        let mut off = CounterLog::new(Duration::ZERO);
+        assert!(!off.due(0));
+        assert!(!off.due(u64::MAX));
+
+        let mut log = CounterLog::new(Duration::from_secs(1));
+        let start = 42;
+        assert!(log.due(start));
+        assert!(!log.due(start + UNITS_PER_SECOND - 1));
+        assert!(log.due(start + UNITS_PER_SECOND));
+        let late = start + 7 * UNITS_PER_SECOND;
+        assert!(log.due(late));
+        assert!(!log.due(late));
+        assert!(!log.due(late + UNITS_PER_SECOND - 1));
+
+        let mut huge = CounterLog::new(Duration::from_millis(u64::MAX));
+        assert!(huge.due(start));
+        assert!(!huge.due(u64::MAX));
+    }
+
+    #[test]
+    fn idle_network_counter_line_includes_zero_counts() {
+        let (a, _b) = link();
+        let group = client(a);
+        let line = group.poll_counter_line();
+        let (epoch_ms, fields) =
+            line.strip_prefix("ntcp_counters epoch_ms=").unwrap().split_once(' ').unwrap();
+        assert!(epoch_ms.parse::<i128>().is_ok());
+        let expected = format!(
+            "monotonic_ns={} thread={:?} local_ip={CLIENT} received=0 transmitted=0 out_segments=0 \
+             timeouts=0 retransmitted_segments=0 timeout_retransmitted_segments=0 loss_probes=0 \
+             loss_probe_recoveries=0 sack_recoveries=0 reno_recoveries=0 dsack_received=0",
+            group.last_tick,
+            std::thread::current().id(),
+        );
+        assert_eq!(fields, expected);
     }
 
     #[test]

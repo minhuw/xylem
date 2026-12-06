@@ -827,6 +827,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 // Validation guarantees the section and this thread's endpoint
                 // or DPDK address. The factory builds the stack on this thread.
                 let ntcp = config_for_worker.ntcp.as_ref().expect("validated [ntcp] section");
+                let counters_interval_ms = ntcp.counters_interval_ms;
                 match ntcp.backend {
                     NtcpBackend::Tun => {
                         let endpoint = ntcp
@@ -840,7 +841,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                         // Size the stack to this thread's connections
                         .with_max_connections(total_conn_count);
                         let worker = Worker::new_multi_group_with_targets(
-                            &factory,
+                            &NtcpWorkerFactory { backend: factory, counters_interval_ms },
                             protocols,
                             stats,
                             worker_config,
@@ -870,7 +871,10 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                         )
                         .expect("an ntcp thread");
                         let worker = Worker::new_multi_group_with_targets(
-                            &port.factory(member),
+                            &NtcpWorkerFactory {
+                                backend: port.factory(member),
+                                counters_interval_ms,
+                            },
                             protocols,
                             stats,
                             worker_config,
@@ -903,7 +907,10 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                         )
                         .expect("an ntcp thread");
                         let worker = Worker::new_multi_group_with_targets(
-                            &port.factory(member),
+                            &NtcpWorkerFactory {
+                                backend: port.factory(member),
+                                counters_interval_ms,
+                            },
                             protocols,
                             stats,
                             worker_config,
@@ -1111,6 +1118,30 @@ fn cgroup_available_bytes() -> Option<usize> {
             Some(read("memory.max")?.saturating_sub(read("memory.current")?))
         })
         .min()
+}
+
+/// Apply the profile's counter interval as the worker creates its ntcp network.
+#[cfg(all(target_os = "linux", feature = "ntcp"))]
+struct NtcpWorkerFactory<F> {
+    backend: F,
+    counters_interval_ms: Option<u64>,
+}
+
+#[cfg(all(target_os = "linux", feature = "ntcp"))]
+impl<F, P> xylem_transport::TransportFactory for NtcpWorkerFactory<F>
+where
+    P: xylem_transport::NtcpBackend,
+    F: xylem_transport::TransportFactory<Group = xylem_transport::NtcpConnectionGroup<P>>,
+{
+    type Group = F::Group;
+
+    fn create_group(&self) -> xylem_transport::Result<Self::Group> {
+        let mut group = self.backend.create_group()?;
+        if let Some(ms) = self.counters_interval_ms {
+            group.set_counters_interval(std::time::Duration::from_millis(ms));
+        }
+        Ok(group)
+    }
 }
 
 /// Total connections an ntcp DPDK or AF_XDP member opens on its thread,

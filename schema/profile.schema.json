@@ -339,6 +339,15 @@
           "$ref": "#/$defs/NtcpBackend",
           "default": "tun"
         },
+        "counters_interval_ms": {
+          "description": "Interval in milliseconds for logging cumulative network counters during polling.\nZero disables logging. When omitted, XYLEM_NTCP_COUNTERS=1 selects 1000 ms.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "dpdk": {
           "description": "Backend \"dpdk\": the port and the threads' addresses (ignored by the\nother backends)",
           "anyOf": [

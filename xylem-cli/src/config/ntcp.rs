@@ -37,6 +37,10 @@ pub struct NtcpConfig {
     /// IP MTU of every endpoint's link
     #[serde(default = "default_mtu")]
     pub mtu: u32,
+    /// Interval in milliseconds for logging cumulative network counters during polling.
+    /// Zero disables logging. When omitted, XYLEM_NTCP_COUNTERS=1 selects 1000 ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counters_interval_ms: Option<u64>,
     /// Backend "tun": one endpoint per worker thread that runs ntcp traffic
     /// groups, in ascending thread-id order (ignored by the other backends)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -416,6 +420,7 @@ endpoints = [
         let ntcp = config.ntcp.unwrap();
         assert_eq!(ntcp.backend, super::NtcpBackend::Tun);
         assert_eq!(ntcp.mtu, 1500);
+        assert_eq!(ntcp.counters_interval_ms, None);
         assert_eq!(ntcp.endpoints[1].ifname, "ntcp1");
         assert_eq!(ntcp.endpoints[1].local_ip.to_string(), "10.74.0.2");
         assert!(profile(&[("tcp", "[0]")], "").ntcp.is_none());
@@ -478,6 +483,14 @@ prefix_len = 24
         assert_eq!(dpdk.local_ips[1].to_string(), "10.80.0.13");
         assert_eq!((dpdk.prefix_len, dpdk.gateway), (24, None));
         assert_eq!(dpdk.mbufs_per_queue, None);
+
+        for ms in [0, 1000] {
+            let section = DPDK.replace("[ntcp]", &format!("[ntcp]\ncounters_interval_ms = {ms}"));
+            assert_eq!(
+                profile(&[("tcp", "[0]")], &section).ntcp.unwrap().counters_interval_ms,
+                Some(ms)
+            );
+        }
 
         let sized = DPDK.replace("prefix_len = 24", "prefix_len = 24\nmbufs_per_queue = 4095");
         let dpdk = profile(&[("tcp", "[0]")], &sized).ntcp.unwrap().dpdk.unwrap();

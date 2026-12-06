@@ -140,6 +140,7 @@ prefix_len = 24
 |-------|-------------|
 | `backend` | Packet backend: `"tun"` (default), an existing Linux TUN device without packet information headers per thread; or `"dpdk"`, one DPDK port shared by the threads. |
 | `mtu` | IP MTU that ntcp uses on every link, 68 to 65535. Match the device's MTU. |
+| `counters_interval_ms` | Minimum time in milliseconds between `ntcp_counters` log lines per worker. Use `1000` for one second or `0` to disable. When omitted, `XYLEM_NTCP_COUNTERS=1` selects one second. Logging is off by default. |
 | `endpoints` | TUN: one `{ ifname, local_ip }` per worker thread that runs ntcp traffic groups. They map to those threads in ascending thread-ID order: with `threads = [4, 2]`, the first endpoint goes to thread 2 and the second to thread 4. |
 | `endpoints[].ifname` | Name of that thread's TUN device. |
 | `endpoints[].local_ip` | ntcp's own address on that device: unicast, not one of the kernel's addresses. |
@@ -154,6 +155,26 @@ prefix_len = 24
 | `af_xdp.local_ips`, `af_xdp.prefix_len`, `af_xdp.gateway` | As for DPDK: one address per ntcp thread, the on-link prefix and an optional router. |
 
 Validation requires the `[ntcp]` section whenever a group uses ntcp, and checks the selected backend's settings: exactly one endpoint (TUN) or address (DPDK) per ntcp thread, each address used once, and for TUN a different device per endpoint. The other backend's settings are ignored, so a profile can keep both and switch with `--set ntcp.backend=dpdk`. Groups sharing a thread share its endpoint or address. Groups on a thread must all use the same transport, as with every transport.
+
+## TCP recovery counters
+
+```bash
+xylem -P profile.toml --set ntcp.counters_interval_ms=1000 >xylem.log 2>&1
+```
+
+At the default `info` log level, each worker's first serviced poll logs a baseline. Subsequent polls log cumulative `ntcp_counters` snapshots, including during a long poll when the stack runs again. A sleeping worker can leave a longer interval. Difference successive lines with the same `thread` and `local_ip` in one run. Use `monotonic_ns` for elapsed time and `epoch_ms` (Unix milliseconds) to align with server logs. For the measured window, use intervals wholly inside `experiment.actual_load_loop_start_unix_us` and `experiment.actual_load_loop_end_unix_us` in the JSON results (Unix microseconds). Track startup, warmup and post-load drain separately.
+
+| Counter | What it counts |
+|---------|----------------|
+| `received`, `transmitted` | Backend input and output frames, including control traffic. Output counts each segment of a transmit aggregate. |
+| `out_segments` | TCP segments accepted for transmit carrying no retransmitted sequence space, including pure ACKs. |
+| `timeouts` | Retransmission timer expirations, including handshakes and repeated backoffs. |
+| `retransmitted_segments`, `timeout_retransmitted_segments` | TCP segments accepted for transmit that carry retransmitted sequence space, and the subset sent during timeout recovery. |
+| `loss_probes`, `loss_probe_recoveries` | Tail loss probes sent, and ACKs showing that a retransmitting probe repaired a loss. |
+| `sack_recoveries`, `reno_recoveries` | Entries into SACK-based recovery (RFC 6675 or RACK) and NewReno fast recovery, respectively. |
+| `dsack_received` | ACKs carrying a D-SACK, including out-of-order D-SACKs. |
+
+For a per-frame retransmission ratio, sum each worker's interval increase in `retransmitted_segments` and divide by the sum of the corresponding increases in `transmitted`, when positive. For a per-request ratio, take the request denominator from the application results for the same window.
 
 ## Buffer memory
 
