@@ -661,6 +661,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         struct WorkerDiagnostics {
             send_lag: Option<output::WorkerSendLag>,
             ntcp_counters: Option<output::NtcpWindow>,
+            close_linger_timeouts: Option<u64>,
             cap_blocked_sends: u64,
             write_blocked_sends: u64,
             max_pending_depth: usize,
@@ -720,6 +721,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             let diag = WorkerDiagnostics {
                 send_lag: worker.send_lag_summary().map(output::WorkerSendLag::from),
                 ntcp_counters: worker.take_ntcp_window().map(output::NtcpWindow::from),
+                close_linger_timeouts: worker.close_linger_timeouts(),
                 cap_blocked_sends: worker.cap_blocked_sends(),
                 write_blocked_sends: worker.write_blocked_sends(),
                 max_pending_depth: worker.max_pending_depth(),
@@ -960,6 +962,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             }
             worker_thread.send_lag = diag.send_lag;
             worker_thread.ntcp_counters = diag.ntcp_counters;
+            worker_thread.close_linger_timeouts = diag.close_linger_timeouts;
             worker_thread.cap_blocked_sends = diag.cap_blocked_sends;
             worker_thread.write_blocked_sends = diag.write_blocked_sends;
             worker_thread.max_pending_depth = diag.max_pending_depth;

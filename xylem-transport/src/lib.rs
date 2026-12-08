@@ -478,6 +478,12 @@ pub trait ConnectionGroup {
 
     /// Close all connections
     fn close_all(&mut self) -> Result<()>;
+
+    /// Number of connections still closing when the linger deadline expired.
+    /// Read after [`Self::close_all`]. Groups without this counter return `None`.
+    fn close_linger_timeouts(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Factory for creating connection groups

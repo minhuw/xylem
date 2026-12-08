@@ -1829,6 +1829,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         self.group.ntcp_counters()
     }
 
+    /// See [`ConnectionGroup::close_linger_timeouts`].
+    pub(crate) fn close_linger_timeouts(&self) -> Option<u64> {
+        self.group.close_linger_timeouts()
+    }
+
     /// See [`ConnectionGroup::clock_calibration`]
     pub fn clock_calibration(&self) -> Option<xylem_transport::ClockCalibrationReport> {
         self.group.clock_calibration()

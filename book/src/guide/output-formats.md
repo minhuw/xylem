@@ -399,6 +399,9 @@ worker:
   queued waiting for the connection to become writable).
 - `max_pending_depth`: highest `pending_count` observed on any connection of
   this thread during the measurement window.
+- `close_linger_timeouts` counts connections still closing when the linger
+  deadline expired during worker teardown. Each ntcp worker reports this count,
+  including zero. Other transports omit the field.
 
 An ntcp worker also has an `ntcp_counters` object with measurement-window fast-path counts, the fraction of successful native writes admitted by the fast path, and network flags sampled at both boundaries. Other transports omit the object. Older worker records without it remain readable. See [RPC fast-path counters](transports/ntcp.md#rpc-fast-path-counters).
 

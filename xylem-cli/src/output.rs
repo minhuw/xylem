@@ -449,6 +449,9 @@ pub struct WorkerThread {
     /// Present for each measured ntcp worker, including when periodic logging is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ntcp_counters: Option<NtcpWindow>,
+    /// Connections whose close linger expired during this worker's teardown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_linger_timeouts: Option<u64>,
     /// Open-loop arrivals that found no connection with a free pipeline slot
     /// (`pending_count == max_pending_per_connection`) when due; 0 for closed-loop
     #[serde(default)]
@@ -472,6 +475,7 @@ impl WorkerThread {
             memory_nodes: policy.nodes,
             send_lag: None,
             ntcp_counters: None,
+            close_linger_timeouts: None,
             cap_blocked_sends: 0,
             write_blocked_sends: 0,
             max_pending_depth: 0,

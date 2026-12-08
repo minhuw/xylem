@@ -87,8 +87,7 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `send` keeps retrying while ntcp's send buffer is full
 pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long `close_all` keeps driving so that FINs and their
-/// retransmissions reach the peers
+/// How long `close_all` waits for peer FINs and drives the final ACKs
 pub const DEFAULT_CLOSE_LINGER: Duration = Duration::from_millis(200);
 
 /// Connection limit of a TUN factory's stacks unless set with
@@ -540,8 +539,10 @@ impl CounterLog {
 pub struct NtcpConnectionGroup<P: NtcpBackend> {
     network: Network<P>,
     slots: SlotTable<ConnId>,
-    /// Connections closed locally that may still have FINs to (re)transmit
+    /// Locally closed connections still waiting for the TCP close handshake
     closing: Vec<ConnId>,
+    /// Cumulative number of connections still waiting for that handshake at the linger deadline
+    close_linger_timeouts: u64,
     /// Reused buffer for `drain_events`
     events: Vec<Event>,
     /// Reused buffer for `drain_timestamps`, created with the first
@@ -630,6 +631,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             network,
             slots: SlotTable::new(),
             closing: Vec::new(),
+            close_linger_timeouts: 0,
             events: vec![Event::NetworkStopped; EVENT_BATCH],
             stamp_records: Vec::new(),
             tx_stamps: Vec::new(),
@@ -1271,13 +1273,11 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
 
     /// Whether every locally closed connection has finished its close
     ///
-    /// FIN-WAIT-2 counts as finished: our FIN was ACKed, and only the peer's
-    /// FIN is missing, which a server that never closes does not send (Linux
-    /// bounds that state with tcp_fin_timeout rather than wait for it).
+    /// In FIN-WAIT-2 the peer has ACKed our FIN and can still send its own FIN.
     fn closes_done(&mut self) -> bool {
         let network = &self.network;
         self.closing.retain(|&id| match network.connection_info(id) {
-            Ok(info) => !matches!(info.state, State::Closed | State::TimeWait | State::FinWait2),
+            Ok(info) => !matches!(info.state, State::Closed | State::TimeWait),
             Err(_) => false,
         });
         self.closing.is_empty()
@@ -1650,6 +1650,10 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         Some(self.snapshot_counters())
     }
 
+    fn close_linger_timeouts(&self) -> Option<u64> {
+        Some(self.close_linger_timeouts)
+    }
+
     fn local_addr(&self, conn_id: usize) -> Option<SocketAddr> {
         let conn = self.slots.handle(conn_id).ok()?;
         Some(self.network.connection_info(conn).ok()?.local)
@@ -1758,22 +1762,23 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
             // ntcp frees a closed connection's slot once its `Closed` event
             // and all its TX timestamp records were drained
             self.drain_stamps();
-            // Quiet once every close finished and the last drive had nothing
-            // left to transmit. Not `more_work`: at the pinned ntcp revision
-            // a closed connection in FIN-WAIT-2 makes every drive report it
+            // A final ACK can still be queued when its connection enters TIME-WAIT.
             let done = self.closes_done();
-            let quiet = done && !report.tx_blocked && report.transmitted == 0;
-            if quiet || self.now() >= deadline {
-                if !quiet {
-                    tracing::debug!(
-                        "ntcp: {} connection(s) still closing after the {:?} linger",
-                        self.closing.len(),
-                        self.close_linger
-                    );
-                }
+            if done && !report.tx_blocked && report.transmitted == 0 {
                 return Ok(());
             }
-            if !report.more_work && !more_events {
+            if self.now() >= deadline {
+                let pending = self.closing.len();
+                self.close_linger_timeouts += pending as u64;
+                self.closing.clear();
+                tracing::debug!(
+                    "ntcp: {pending} connection(s) still closing after the {:?} linger",
+                    self.close_linger
+                );
+                return Ok(());
+            }
+            // After sending the final ACK, drive once more to observe a quiet transmitter.
+            if !report.more_work && !more_events && (!done || report.tx_blocked) {
                 self.wait(deadline)?;
             }
         }
@@ -1840,7 +1845,7 @@ mod tests {
     use std::net::SocketAddrV6;
     use std::os::unix::net::UnixDatagram;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
     use std::time::Instant;
 
     // =========================================================================
@@ -2219,14 +2224,41 @@ mod tests {
     }
 
     /// When the echo server closes a connection
-    #[derive(Clone, Copy)]
     enum ServerClose {
         /// When the client's FIN arrives
         OnEof,
+        /// On a later drive after EOF, once the test releases the server's FIN
+        DelayedFin {
+            release: Arc<AtomicBool>,
+            closed: mpsc::Sender<Option<CloseReason>>,
+        },
         /// After echoing this many bytes
         After(usize),
         /// Never: the connection stays half-open after the client's FIN
         Never,
+    }
+
+    impl ServerClose {
+        fn drive_delayed_fins(
+            &self,
+            network: &mut Network<Wire>,
+            events: &[Event],
+            deferred_fins: &mut Vec<ConnId>,
+        ) {
+            let Self::DelayedFin { release, closed } = self else {
+                return;
+            };
+            for event in events {
+                if let Event::Closed { reason, .. } = event {
+                    closed.send(*reason).unwrap();
+                }
+            }
+            if release.load(Ordering::Relaxed) {
+                for id in deferred_fins.drain(..) {
+                    network.close(id).unwrap();
+                }
+            }
+        }
     }
 
     /// An ntcp echo server on its own thread
@@ -2268,11 +2300,13 @@ mod tests {
             Network::new(config, wire, random_secret().unwrap(), now_ticks()).unwrap();
         let listener: Option<ListenerId> = listen.then(|| network.listen(PORT, 16).unwrap());
         let mut conns: Vec<(ConnId, usize)> = Vec::new();
+        let mut deferred_fins = Vec::new();
         let mut events = [Event::NetworkStopped; 16];
         let mut buf = [0u8; 4096];
         while !stop.load(Ordering::Relaxed) {
             network.drive(now_ticks(), WORK_BUDGET).unwrap();
-            network.drain_events(&mut events);
+            let report = network.drain_events(&mut events);
+            close.drive_delayed_fins(&mut network, &events[..report.written], &mut deferred_fins);
             if let Some(listener) = listener {
                 while let Ok(id) = network.accept(listener) {
                     conns.push((id, 0));
@@ -2280,10 +2314,14 @@ mod tests {
             }
             conns.retain_mut(|(id, echoed)| {
                 let open = echo_once(&mut network, *id, &mut buf, echoed);
-                let close_now = match close {
+                let close_now = match &close {
                     ServerClose::OnEof => !open,
-                    ServerClose::After(n) => !open || *echoed >= n,
-                    ServerClose::Never => false,
+                    ServerClose::DelayedFin { .. } if !open => {
+                        deferred_fins.push(*id);
+                        false
+                    }
+                    ServerClose::After(n) => !open || *echoed >= *n,
+                    ServerClose::DelayedFin { .. } | ServerClose::Never => false,
                 };
                 if close_now {
                     let _ = network.close(*id);
@@ -2604,18 +2642,58 @@ mod tests {
     }
 
     #[test]
-    fn close_all_does_not_wait_for_a_peer_that_never_closes() {
+    fn close_all_acks_a_peer_fin_sent_after_eof() {
+        let (a, b) = link();
+        let release = Arc::new(AtomicBool::new(false));
+        let (closed, peer_closed) = mpsc::channel();
+        let _server = EchoServer::start(
+            b,
+            true,
+            ServerClose::DelayedFin { release: release.clone(), closed },
+        );
+        let mut group = client(a);
+        let id = group.add_connection(&server_addr()).unwrap();
+        let conn = group.slots.handle(id).unwrap();
+        group.close(id).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while group.network().connection_info(conn).unwrap().state != State::FinWait2 {
+            assert!(Instant::now() < deadline, "peer did not ACK the client's FIN");
+            group.service().unwrap();
+        }
+        assert!(!group.closes_done());
+        release.store(true, Ordering::Relaxed);
+        group.close_all().unwrap();
+        assert_eq!(group.close_linger_timeouts(), Some(0));
+        // The passive closer can leave LAST-ACK normally only after receiving our final ACK.
+        assert_eq!(
+            peer_closed.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Some(CloseReason::Normal)
+        );
+    }
+
+    #[test]
+    fn close_all_counts_each_unfinished_connection_once_at_the_linger_deadline() {
         let (a, b) = link();
         let _server = EchoServer::start(b, true, ServerClose::Never);
         let mut group = client(a);
         for _ in 0..3 {
             group.add_connection(&server_addr()).unwrap();
         }
-        group.set_close_linger(Duration::from_secs(5));
+        assert_eq!(group.close_linger_timeouts(), Some(0));
         let started = Instant::now();
+        let start_tick = group.now();
         group.close_all().unwrap();
-        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
-        assert!(group.closing.is_empty());
+        assert!(group.last_tick - start_tick >= ticks(DEFAULT_CLOSE_LINGER));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(group.close_linger_timeouts(), Some(3));
+
+        group.close_all().unwrap();
+        assert_eq!(group.close_linger_timeouts(), Some(3));
+        group.add_connection(&server_addr()).unwrap();
+        group.set_close_linger(Duration::ZERO);
+        group.close_all().unwrap();
+        assert_eq!(group.close_linger_timeouts(), Some(4));
     }
 
     #[test]

@@ -1,12 +1,13 @@
 #![cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
 
-use ntcp_io::PacketIo;
+use ntcp_io::{PacketIo, PacketLayer, TxOutcome};
 use ntcp_io_dpdk::{Eal, Port, PortConfig};
 use ntcp_native::{
     ConnId, EthernetNextHop, Event, Link, Network, NetworkConfig, ReadOutcome, WorkBudget,
     WriteOptions,
 };
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr};
@@ -135,7 +136,15 @@ fn push_capsule_resp(cid: u16, dw0: u32, dw1: u32, status: (u8, u8), out: &mut V
     out.extend_from_slice(&status_field.to_le_bytes());
 }
 
+#[derive(PartialEq, Eq)]
+enum CloseState {
+    Open,
+    PeerEof,
+    Closing,
+}
+
 struct ConnState {
+    close: CloseState,
     rx: Vec<u8>,
     tx: Vec<u8>,
     tx_offset: usize,
@@ -147,6 +156,7 @@ struct ConnState {
 impl ConnState {
     fn new() -> Self {
         Self {
+            close: CloseState::Open,
             rx: Vec::with_capacity(65536),
             tx: Vec::with_capacity(65536),
             tx_offset: 0,
@@ -409,13 +419,16 @@ fn drain_server_reads<P: PacketIo>(
     read_buf: &mut [u8],
     target: &mut FakeNvmeTarget,
 ) {
+    if target.conns.get(&conn).is_none_or(|state| state.close != CloseState::Open) {
+        return;
+    }
     loop {
         match net.try_read(conn, read_buf) {
             Ok(ReadOutcome::Data { len, .. }) => {
                 target.receive(conn, &read_buf[..len]);
             }
             Ok(ReadOutcome::Eof) => {
-                let _ = net.close(conn);
+                target.conns.get_mut(&conn).unwrap().close = CloseState::PeerEof;
                 break;
             }
             Ok(ReadOutcome::EmptyBuffer)
@@ -427,16 +440,12 @@ fn drain_server_reads<P: PacketIo>(
 }
 
 fn flush_server_writes<P: PacketIo>(net: &mut Network<P>, target: &mut FakeNvmeTarget) {
-    let conns: Vec<ConnId> = target.conns.keys().copied().collect();
-    for conn in conns {
-        let Some(state) = target.conns.get_mut(&conn) else {
-            continue;
-        };
+    for (&conn, state) in &mut target.conns {
         while !state.pending_tx().is_empty() {
             match net.try_write(conn, state.pending_tx(), WriteOptions::default()) {
                 Ok(receipt) if receipt.accepted > 0 => {
                     state.advance_tx(receipt.accepted);
-                    let _ = net.push(conn, time_ns());
+                    let _ = net.push(conn, net.now());
                 }
                 Ok(_)
                 | Err(ntcp_native::Error::WouldBlock(_))
@@ -444,7 +453,117 @@ fn flush_server_writes<P: PacketIo>(net: &mut Network<P>, target: &mut FakeNvmeT
                 Err(e) => panic!("server try_write failed: {e}"),
             }
         }
+        if state.close == CloseState::PeerEof && state.pending_tx().is_empty() {
+            net.close(conn).expect("close after sending all responses");
+            state.close = CloseState::Closing;
+        }
     }
+}
+
+struct MemoryLink<'a> {
+    rx: &'a RefCell<VecDeque<Vec<u8>>>,
+    tx: &'a RefCell<VecDeque<Vec<u8>>>,
+}
+
+impl PacketIo for MemoryLink<'_> {
+    fn layer(&self) -> PacketLayer {
+        PacketLayer::Ip
+    }
+
+    fn receive(&mut self, out: &mut [u8]) -> std::io::Result<Option<usize>> {
+        Ok(self.rx.borrow_mut().pop_front().map(|packet| {
+            out[..packet.len()].copy_from_slice(&packet);
+            packet.len()
+        }))
+    }
+
+    fn transmit(&mut self, packet: &[u8]) -> std::io::Result<TxOutcome> {
+        self.tx.borrow_mut().push_back(packet.to_vec());
+        Ok(TxOutcome::Submitted)
+    }
+}
+
+#[test]
+fn nvme_tcp_half_close_drains_pending_responses() {
+    let (to_server, to_client) = (RefCell::default(), RefCell::default());
+    let network = |ip: Ipv4Addr, rx, tx| {
+        let mut config = NetworkConfig::new(ip.into(), 1500);
+        config.tcp.max_connections = 1;
+        Network::new(config, MemoryLink { rx, tx }, [0x5A; 32], 0).unwrap()
+    };
+    let mut server = network(SERVER_IP, &to_server, &to_client);
+    let mut client = network(CLIENT_IP, &to_client, &to_server);
+    let listener = server.listen(SERVER_PORT, 1).unwrap();
+    // Only the first response and part of the second fit before the next ACK.
+    server.set_listener_send_buffer(listener, 32).unwrap();
+    let host = client.connect((SERVER_IP, SERVER_PORT).into()).unwrap();
+    for _ in 0..8 {
+        client.drive(0, WORK_BUDGET).unwrap();
+        server.drive(0, WORK_BUDGET).unwrap();
+        if server.acceptable(listener).unwrap() {
+            break;
+        }
+    }
+    let conn = server.accept(listener).expect("TCP handshake completed");
+    let mut target = FakeNvmeTarget::new();
+    target.add_conn(conn);
+
+    let mut commands = Vec::new();
+    let mut expected = Vec::new();
+    for cid in [11u16, 12] {
+        pdu_header(PDU_CAPSULE_CMD, 0, 72, 0, 72, &mut commands);
+        let mut sqe = [0; 64];
+        sqe[0] = OPC_KEEP_ALIVE;
+        sqe[2..4].copy_from_slice(&cid.to_le_bytes());
+        commands.extend_from_slice(&sqe);
+        push_capsule_resp(cid, 0, 0, (0, 0), &mut expected);
+    }
+    let written = client.try_write(host, &commands, WriteOptions::default()).unwrap();
+    assert_eq!(written.accepted, commands.len());
+    client.push(host, 0).unwrap();
+    server.drive(0, WORK_BUDGET).unwrap();
+    let mut buf = [0; 256];
+    drain_server_reads(&mut server, conn, &mut buf, &mut target);
+    assert_eq!(target.conns[&conn].pending_tx(), expected);
+
+    client.shutdown_write(host).unwrap();
+    client.push(host, 0).unwrap();
+    server.drive(0, WORK_BUDGET).unwrap();
+    drain_server_reads(&mut server, conn, &mut buf, &mut target);
+    assert!(target.conns[&conn].close == CloseState::PeerEof);
+    flush_server_writes(&mut server, &mut target);
+    assert_eq!(target.conns[&conn].pending_tx(), &expected[32..]);
+
+    let mut received = Vec::new();
+    let mut eof = false;
+    let mut events = [Event::NetworkStopped; 8];
+    for now in (1_000..=1_000_000).step_by(1_000) {
+        client.drive(now, WORK_BUDGET).unwrap();
+        loop {
+            match client.try_read(host, &mut buf) {
+                Ok(ReadOutcome::Data { len, .. }) => received.extend_from_slice(&buf[..len]),
+                Ok(ReadOutcome::Eof) => {
+                    eof = true;
+                    break;
+                }
+                Err(ntcp_native::Error::WouldBlock(_)) => break,
+                other => panic!("unexpected client read: {other:?}"),
+            }
+        }
+        server.drive(now, WORK_BUDGET).unwrap();
+        let report = server.drain_events(&mut events);
+        for &event in &events[..report.written] {
+            if let Event::Closed { connection, reason } = event {
+                assert_eq!(connection, conn);
+                assert_eq!(reason, Some(ntcp_native::CloseReason::Normal));
+                assert!(eof, "client must receive FIN before the server's normal close");
+                assert_eq!(received, expected);
+                return;
+            }
+        }
+        flush_server_writes(&mut server, &mut target);
+    }
+    panic!("server did not receive the final ACK");
 }
 
 #[test]

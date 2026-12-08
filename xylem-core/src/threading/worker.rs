@@ -2048,6 +2048,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.ntcp_window.take()
     }
 
+    /// Number of connections whose close linger expired, read after the run.
+    pub fn close_linger_timeouts(&self) -> Option<u64> {
+        self.pool.close_linger_timeouts()
+    }
+
     /// Payload verification reports for traffic groups on this worker that
     /// have opt-in verification enabled
     pub fn verification_reports(&self) -> Vec<(usize, xylem_common::VerificationReport)> {
