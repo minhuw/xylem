@@ -48,10 +48,11 @@ use crate::{
 use ntcp_io::{ClockDescriptor, PacketIo};
 use ntcp_io_dpdk::{bracketed_reading, ClockCalibration};
 use ntcp_native::{
-    BlockReason, CloseReason, ConnId, Counters, DriveReport, Event, IcmpOutputCounters, Network,
-    NetworkConfig, ReadOutcome, RpcRxFallbackReason, RpcTxFallbackReason, RxReadTimestamps,
-    SharedNeighbors, State, TimestampClock, TimestampEvent, TxTimestampEvent, TxTimestampOutcome,
-    TxTimestampRequest, TxTimestampSource, TxTimestampStage, WorkBudget, WriteOptions,
+    BlockReason, CloseReason, ConnId, Counters, DriveReport, Event, FastPathRxFallbackReason,
+    FastPathTxFallbackReason, IcmpOutputCounters, Network, NetworkConfig, ReadOutcome,
+    RxReadTimestamps, SharedNeighbors, State, TimestampClock, TimestampEvent, TxTimestampEvent,
+    TxTimestampOutcome, TxTimestampRequest, TxTimestampSource, TxTimestampStage, WorkBudget,
+    WriteOptions,
 };
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -1010,7 +1011,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
 
     #[cold]
     fn snapshot_counters(&self) -> NtcpCounters {
-        let stats = self.network.rpc_fast_stats();
+        let stats = self.network.fast_path_stats();
         let dpdk_port_tx = self.network.backend().nic_tx_packets().map(|(port, sample)| {
             let packets = sample.inspect_err(|e| {
                 if e.kind() != io::ErrorKind::Unsupported {
@@ -1020,16 +1021,16 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             (port, packets.ok())
         });
         NtcpCounters {
-            rpc_fast_enabled: self.network.rpc_fast_enabled(),
-            rpc_fast_active: self.network.rpc_fast_active(),
+            fast_path_supported: self.network.fast_path_supported(),
+            fast_path_active: self.network.fast_path_active(),
             tx_accepted_writes: self.tx_accepted_writes,
             tx_fast_writes: stats.tx_fast_writes,
             tx_fast_wire_packets: stats.tx_fast_wire_packets,
-            rx_fallbacks: RpcRxFallbackReason::ALL
+            rx_fallbacks: FastPathRxFallbackReason::ALL
                 .into_iter()
                 .map(|r| (r.name(), stats.rx_fallback_count(r)))
                 .collect(),
-            tx_fallbacks: RpcTxFallbackReason::ALL
+            tx_fallbacks: FastPathTxFallbackReason::ALL
                 .into_iter()
                 .map(|r| (r.name(), stats.tx_fallback_count(r)))
                 .collect(),
@@ -1077,10 +1078,10 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         let fast = self.snapshot_counters();
         write!(
             line,
-            " rpc_fast_enabled={} rpc_fast_active={} tx_accepted_writes={} \
+            " fast_path_supported={} fast_path_active={} tx_accepted_writes={} \
             tx_fast_writes={} tx_fast_wire_packets={}",
-            fast.rpc_fast_enabled,
-            fast.rpc_fast_active,
+            fast.fast_path_supported,
+            fast.fast_path_active,
             fast.tx_accepted_writes,
             fast.tx_fast_writes,
             fast.tx_fast_wire_packets
@@ -3284,7 +3285,8 @@ mod tests {
         let extra = fields.strip_prefix(&expected).unwrap();
         let counts: HashMap<_, _> =
             extra.split_whitespace().map(|s| s.split_once('=').unwrap()).collect();
-        for key in ["rpc_fast_enabled", "rpc_fast_active"] {
+        assert!(!counts.keys().any(|key| key.starts_with("rpc_")));
+        for key in ["fast_path_supported", "fast_path_active"] {
             assert_eq!(counts[key], "false");
         }
         for key in [
@@ -3301,10 +3303,10 @@ mod tests {
         ] {
             assert_eq!(counts[key], "0");
         }
-        for r in RpcRxFallbackReason::ALL {
+        for r in FastPathRxFallbackReason::ALL {
             assert_eq!(counts[format!("rx_fallback_{}", r.name()).as_str()], "0");
         }
-        for r in RpcTxFallbackReason::ALL {
+        for r in FastPathTxFallbackReason::ALL {
             assert_eq!(counts[format!("tx_fallback_{}", r.name()).as_str()], "0");
         }
         assert!(!counts.contains_key("dpdk_port_tx_packets"));

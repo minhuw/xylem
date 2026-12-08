@@ -227,8 +227,8 @@ pub struct ClockCalibrationReport {
 /// One cumulative snapshot of a worker's ntcp network and its optional port counter.
 #[derive(Debug, Default)]
 pub struct NtcpCounters {
-    pub rpc_fast_enabled: bool,
-    pub rpc_fast_active: bool,
+    pub fast_path_supported: bool,
+    pub fast_path_active: bool,
     /// Calls to `Network::try_write` that accepted at least one byte.
     pub tx_accepted_writes: u64,
     /// Of those calls, writes accepted by ntcp's buffered fast entry.

@@ -378,10 +378,15 @@ impl From<WorkerSendLagSummary> for WorkerSendLag {
 /// ntcp counter deltas over one worker's measured load loop.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NtcpWindow {
-    pub rpc_fast_enabled_start: bool,
-    pub rpc_fast_active_start: bool,
-    pub rpc_fast_enabled_end: bool,
-    pub rpc_fast_active_end: bool,
+    // Older reports also recorded `false` for a supported fast path disabled by configuration.
+    #[serde(alias = "rpc_fast_enabled_start")]
+    pub fast_path_supported_start: bool,
+    #[serde(alias = "rpc_fast_active_start")]
+    pub fast_path_active_start: bool,
+    #[serde(alias = "rpc_fast_enabled_end")]
+    pub fast_path_supported_end: bool,
+    #[serde(alias = "rpc_fast_active_end")]
+    pub fast_path_active_end: bool,
     pub tx_accepted_writes: u64,
     pub tx_fast_writes: u64,
     pub tx_fast_wire_packets: u64,
@@ -413,10 +418,10 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
             _ => None,
         };
         Self {
-            rpc_fast_enabled_start: start.rpc_fast_enabled,
-            rpc_fast_active_start: start.rpc_fast_active,
-            rpc_fast_enabled_end: end.rpc_fast_enabled,
-            rpc_fast_active_end: end.rpc_fast_active,
+            fast_path_supported_start: start.fast_path_supported,
+            fast_path_active_start: start.fast_path_active,
+            fast_path_supported_end: end.fast_path_supported,
+            fast_path_active_end: end.fast_path_active,
             tx_accepted_writes,
             tx_fast_writes,
             tx_fast_wire_packets: end.tx_fast_wire_packets - start.tx_fast_wire_packets,
@@ -1433,10 +1438,43 @@ mod ntcp_window_tests {
     use xylem_transport::NtcpCounters;
 
     #[test]
+    fn historical_ntcp_worker_flags_serialize_with_current_names() {
+        for enabled in [false, true] {
+            let worker: WorkerThread = serde_json::from_value(serde_json::json!({
+                "thread_id": 0,
+                "memory_policy": "none",
+                "memory_nodes": [],
+                "ntcp_counters": {
+                    "rpc_fast_enabled_start": enabled,
+                    "rpc_fast_active_start": false,
+                    "rpc_fast_enabled_end": enabled,
+                    "rpc_fast_active_end": enabled,
+                    "tx_accepted_writes": 0,
+                    "tx_fast_writes": 0,
+                    "tx_fast_wire_packets": 0,
+                    "tx_fast_write_fraction": null,
+                    "rx_fallbacks": {},
+                    "tx_fallbacks": {},
+                    "native_fallbacks": {}
+                }
+            }))
+            .unwrap();
+            let json = serde_json::to_value(&worker).unwrap();
+            let counters = &json["ntcp_counters"];
+            assert_eq!(counters["fast_path_supported_start"], enabled);
+            assert_eq!(counters["fast_path_active_start"], false);
+            assert_eq!(counters["fast_path_supported_end"], enabled);
+            assert_eq!(counters["fast_path_active_end"], enabled);
+            assert!(!counters.as_object().unwrap().keys().any(|key| key.starts_with("rpc_")));
+            assert_eq!(serde_json::from_value::<WorkerThread>(json).unwrap(), worker);
+        }
+    }
+
+    #[test]
     fn ntcp_window_uses_admissions_and_independent_port_samples() {
         let sample = |accepted, fast_writes, packets, fallback, active, port| NtcpCounters {
-            rpc_fast_enabled: true,
-            rpc_fast_active: active,
+            fast_path_supported: true,
+            fast_path_active: active,
             tx_accepted_writes: accepted,
             tx_fast_writes: fast_writes,
             tx_fast_wire_packets: packets,
@@ -1447,7 +1485,8 @@ mod ntcp_window_tests {
         };
         let start = || sample(30, 8, 5, 2, false, Some(400));
         let report = NtcpWindow::from((start(), sample(40, 12, 6, 5, true, Some(412))));
-        assert!(!report.rpc_fast_active_start && report.rpc_fast_active_end);
+        assert!(report.fast_path_supported_start && report.fast_path_supported_end);
+        assert!(!report.fast_path_active_start && report.fast_path_active_end);
         assert_eq!(
             (report.tx_fast_writes, report.tx_accepted_writes, report.tx_fast_wire_packets),
             (4, 10, 1)

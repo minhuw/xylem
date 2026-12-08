@@ -403,7 +403,9 @@ worker:
   deadline expired during worker teardown. Each ntcp worker reports this count,
   including zero. Other transports omit the field.
 
-An ntcp worker also has an `ntcp_counters` object with measurement-window fast-path counts, the fraction of successful native writes admitted by the fast path, and network flags sampled at both boundaries. Other transports omit the object. Older worker records without it remain readable. See [RPC fast-path counters](transports/ntcp.md#rpc-fast-path-counters).
+Each ntcp worker records TCP fast-path counts for the measurement window under `worker_threads[].ntcp_counters`. `tx_fast_write_fraction` is the fraction of successful native writes admitted by the fast path. `fast_path_supported_start` and `fast_path_active_start` give the network's support and burst-mode state at the start of the load loop. `fast_path_supported_end` and `fast_path_active_end` give the corresponding end samples. Other transports omit the object. See [TCP fast-path counters](transports/ntcp.md#tcp-fast-path-counters).
+
+Older worker records remain readable, including those without `ntcp_counters`. When reading historical flags, xylem accepts `rpc_fast_enabled_start` and `rpc_fast_enabled_end` as aliases for the support samples and `rpc_fast_active_start` and `rpc_fast_active_end` for the activity samples. A historical `enabled` value of `false` could mean that the fast path was unsupported or that it was disabled.
 
 Results written before `worker_threads` existed read as an empty list.
 

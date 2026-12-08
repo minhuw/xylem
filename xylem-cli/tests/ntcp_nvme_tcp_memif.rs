@@ -797,10 +797,10 @@ file = "{results}"
     let worker = &json["worker_threads"][0];
     let counters = &worker["ntcp_counters"];
     for flag in [
-        "rpc_fast_enabled_start",
-        "rpc_fast_active_start",
-        "rpc_fast_enabled_end",
-        "rpc_fast_active_end",
+        "fast_path_supported_start",
+        "fast_path_active_start",
+        "fast_path_supported_end",
+        "fast_path_active_end",
     ] {
         assert!(counters[flag].is_boolean(), "{counters}");
     }
@@ -810,10 +810,10 @@ file = "{results}"
     assert!(counters["tx_fast_wire_packets"].is_u64());
     let fraction = counters["tx_fast_write_fraction"].as_f64().unwrap();
     assert!((fraction - fast as f64 / accepted as f64).abs() <= f64::EPSILON);
-    for reason in ntcp_native::RpcRxFallbackReason::ALL {
+    for reason in ntcp_native::FastPathRxFallbackReason::ALL {
         assert!(counters["rx_fallbacks"][reason.name()].is_u64());
     }
-    for reason in ntcp_native::RpcTxFallbackReason::ALL {
+    for reason in ntcp_native::FastPathTxFallbackReason::ALL {
         assert!(counters["tx_fallbacks"][reason.name()].is_u64());
     }
     assert!(counters["native_fallbacks"]["rx_native_non_fast"].is_u64());
