@@ -20,6 +20,16 @@
 //! frame budget F (`mbufs_per_queue` less the rings and the lcore caches of
 //! every queue), which is known once the queue is attached: `create_group`
 //! logs it, and warns if it is too small to hold any frame.
+//!
+//! At a counter snapshot, queue zero reads the hardware Ethernet TX total
+//! for a supported mlx5 PCI vport. It uses the ethdev's netdev ifindex and
+//! verifies its PCI address. The total includes unicast, multicast and
+//! broadcast packets from all users and queues of that vport. Forwarding
+//! and drops between the vport and physical egress affect the wire count.
+//! Each sample opens a control socket, verifies the driver, reads ethtool
+//! statistics once and checks the field layout before and after that read.
+//! Errors and unsupported PMDs, representors or missing fields leave the
+//! count unavailable. Other members skip the read entirely.
 
 use super::{
     NtcpBackend, NtcpConnectionGroup, NIC_RX_TIMESTAMP_RANGES, NIC_TX_TIMESTAMP_SPARE,
@@ -40,12 +50,42 @@ const NEIGHBOR_ENTRIES: usize = 64;
 /// Minimum ARP replies the shared table queues for transmission
 const NEIGHBOR_REPLIES: usize = 16;
 
+unsafe extern "C" {
+    fn xylem_mlx5_tx_packets(port: u16, packets: *mut u64) -> libc::c_int;
+}
+
+/// Select the single publisher for a port. mlx5's generic ethdev `opackets`
+/// comes from optional software TX queue counters.
+fn vport_tx_sample(
+    queue: u16,
+    port: u16,
+    read: impl FnOnce(&mut u64) -> libc::c_int,
+) -> Option<(u16, io::Result<u64>)> {
+    (queue == 0).then(|| {
+        let mut packets = 0;
+        let sample = match read(&mut packets) {
+            0 => Ok(packets),
+            rc => Err(io::Error::from_raw_os_error(-rc)),
+        };
+        (port, sample)
+    })
+}
+
 impl NtcpBackend for HostedQueue {
     // rte_eth_stats' rx_nombuf and imissed count the whole port
     const RX_COUNTERS_PER_PORT: bool = true;
 
     fn wait_fd(&self) -> Option<RawFd> {
         None
+    }
+
+    fn nic_tx_packets(&self) -> Option<(u16, io::Result<u64>)> {
+        let port = self.port_id();
+        vport_tx_sample(self.queue(), port, |packets| {
+            // SAFETY: HostedQueue keeps this ethdev started and packets is
+            // writable for the call. Reads use the kernel's ethtool interface.
+            unsafe { xylem_mlx5_tx_packets(port, packets) }
+        })
     }
 
     fn device_clock(&self) -> Option<ClockDescriptor> {
@@ -379,6 +419,25 @@ mod tests {
             gateway: None,
             mbufs_per_queue: None,
             members: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_the_port_owner_reads_and_preserves_errors_and_real_zeros() {
+        assert!(vport_tx_sample(1, 7, |_| panic!("queue 1 queried the port")).is_none());
+        for value in [0, 1 << 48] {
+            let (port, sample) = vport_tx_sample(0, 7, |packets| {
+                *packets = value;
+                0
+            })
+            .unwrap();
+            assert_eq!(port, 7);
+            assert_eq!(sample.unwrap(), value);
+        }
+        for errno in [libc::EOPNOTSUPP, libc::ENODEV, libc::EIO] {
+            let (port, sample) = vport_tx_sample(0, 7, |_| -errno).unwrap();
+            assert_eq!(port, 7);
+            assert_eq!(sample.unwrap_err().raw_os_error(), Some(errno));
         }
     }
 

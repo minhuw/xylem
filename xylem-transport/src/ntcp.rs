@@ -42,18 +42,19 @@
 
 use crate::{
     ClockCalibrationReport, ConnectionGroup, ConnectionTransportInfo, Error, KernelClock,
-    KernelTimestamp, RecvOutcome, Result, SendProgress, SendReceipt, Timestamp, TransportFactory,
-    TxRange, TxTimestampInfo,
+    KernelTimestamp, NtcpCounters, RecvOutcome, Result, SendProgress, SendReceipt, Timestamp,
+    TransportFactory, TxRange, TxTimestampInfo,
 };
 use ntcp_io::{ClockDescriptor, PacketIo};
 use ntcp_io_dpdk::{bracketed_reading, ClockCalibration};
 use ntcp_native::{
     BlockReason, CloseReason, ConnId, Counters, DriveReport, Event, IcmpOutputCounters, Network,
-    NetworkConfig, ReadOutcome, RxReadTimestamps, SharedNeighbors, State, TimestampClock,
-    TimestampEvent, TxTimestampEvent, TxTimestampOutcome, TxTimestampRequest, TxTimestampSource,
-    TxTimestampStage, WorkBudget, WriteOptions,
+    NetworkConfig, ReadOutcome, RpcRxFallbackReason, RpcTxFallbackReason, RxReadTimestamps,
+    SharedNeighbors, State, TimestampClock, TimestampEvent, TxTimestampEvent, TxTimestampOutcome,
+    TxTimestampRequest, TxTimestampSource, TxTimestampStage, WorkBudget, WriteOptions,
 };
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::hash::Hash;
 use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr};
@@ -152,6 +153,12 @@ pub trait NtcpBackend: PacketIo {
     /// writable when a blocked transmit can proceed), for `poll` to sleep
     /// on; `None` makes `poll` busy-poll the backend instead
     fn wait_fd(&self) -> Option<RawFd>;
+
+    /// Cumulative device TX packets for the whole DPDK port, sampled by its
+    /// queue 0 worker only. A read error is distinct from a successful zero.
+    fn nic_tx_packets(&self) -> Option<(u16, io::Result<u64>)> {
+        None
+    }
 
     /// The clock of the backend's RX hardware timestamps, if it reports any
     fn device_clock(&self) -> Option<ClockDescriptor> {
@@ -557,6 +564,8 @@ pub struct NtcpConnectionGroup<P: NtcpBackend> {
     send_timeout: Duration,
     close_linger: Duration,
     counter_log: CounterLog,
+    /// Positive receipts from the native scalar try_write API, across all connections.
+    tx_accepted_writes: u64,
     /// Total `service()` iterations in `poll()`
     polls: u64,
     /// `poll()` iterations with no packet, reclaim, event, or readiness work
@@ -633,6 +642,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             send_timeout: DEFAULT_SEND_TIMEOUT,
             close_linger: DEFAULT_CLOSE_LINGER,
             counter_log: CounterLog::new(counters_interval),
+            tx_accepted_writes: 0,
             polls: 0,
             empty_polls: 0,
             empty_poll_ns: 0,
@@ -793,6 +803,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
                     let start = range.map_or(receipt.range.start, |(start, _)| start);
                     range = Some((start, receipt.range.end));
                     if receipt.accepted > 0 {
+                        self.tx_accepted_writes += 1;
                         continue;
                     }
                     false
@@ -996,13 +1007,52 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     }
 
     #[cold]
+    fn snapshot_counters(&self) -> NtcpCounters {
+        let stats = self.network.rpc_fast_stats();
+        let dpdk_port_tx = self.network.backend().nic_tx_packets().map(|(port, sample)| {
+            let packets = sample.inspect_err(|e| {
+                if e.kind() != io::ErrorKind::Unsupported {
+                    tracing::warn!("ntcp DPDK: reading TX packets for port {port}: {e}");
+                }
+            });
+            (port, packets.ok())
+        });
+        NtcpCounters {
+            rpc_fast_enabled: self.network.rpc_fast_enabled(),
+            rpc_fast_active: self.network.rpc_fast_active(),
+            tx_accepted_writes: self.tx_accepted_writes,
+            tx_fast_writes: stats.tx_fast_writes,
+            tx_fast_wire_packets: stats.tx_fast_wire_packets,
+            rx_fallbacks: RpcRxFallbackReason::ALL
+                .into_iter()
+                .map(|r| (r.name(), stats.rx_fallback_count(r)))
+                .collect(),
+            tx_fallbacks: RpcTxFallbackReason::ALL
+                .into_iter()
+                .map(|r| (r.name(), stats.tx_fallback_count(r)))
+                .collect(),
+            native_fallbacks: [
+                ("rx_native_non_fast", stats.rx_native_non_fast),
+                ("rx_slot_fallback", stats.rx_slot_fallback),
+                ("tx_payload_too_large", stats.tx_payload_too_large),
+                ("tx_egress_not_ready", stats.tx_egress_not_ready),
+                ("tx_slow_queue_busy", stats.tx_slow_queue_busy),
+                ("tx_ring_would_block", stats.tx_ring_would_block),
+                ("tx_retx_ring_full", stats.tx_retx_ring_full),
+            ]
+            .into(),
+            dpdk_port_tx,
+        }
+    }
+
+    #[cold]
     fn poll_counter_line(&self) -> String {
         let c = self.network.counters();
         let epoch_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(d) => d.as_millis() as i128,
             Err(e) => -(e.duration().as_millis() as i128),
         };
-        format!(
+        let mut line = format!(
             "ntcp_counters epoch_ms={epoch_ms} monotonic_ns={} thread={:?} local_ip={} \
              received={} transmitted={} out_segments={} timeouts={} retransmitted_segments={} \
              timeout_retransmitted_segments={} loss_probes={} loss_probe_recoveries={} \
@@ -1021,7 +1071,35 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             c.sack_recoveries,
             c.reno_recoveries,
             c.dsack_received,
+        );
+        let fast = self.snapshot_counters();
+        write!(
+            line,
+            " rpc_fast_enabled={} rpc_fast_active={} tx_accepted_writes={} \
+            tx_fast_writes={} tx_fast_wire_packets={}",
+            fast.rpc_fast_enabled,
+            fast.rpc_fast_active,
+            fast.tx_accepted_writes,
+            fast.tx_fast_writes,
+            fast.tx_fast_wire_packets
         )
+        .unwrap();
+        for (prefix, counts) in [
+            ("rx_fallback_", fast.rx_fallbacks),
+            ("tx_fallback_", fast.tx_fallbacks),
+            ("", fast.native_fallbacks),
+        ] {
+            for (name, count) in counts {
+                write!(line, " {prefix}{name}={count}").unwrap();
+            }
+        }
+        if let Some((port, packets)) = fast.dpdk_port_tx {
+            write!(line, " dpdk_port_id={port}").unwrap();
+            if let Some(packets) = packets {
+                write!(line, " dpdk_port_tx_packets={packets}").unwrap();
+            }
+        }
+        line
     }
 
     /// Warn if the run met buffer memory limits: writes that waited for
@@ -1568,6 +1646,10 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         self.nic.as_ref().map(NicClock::report)
     }
 
+    fn ntcp_counters(&self) -> Option<NtcpCounters> {
+        Some(self.snapshot_counters())
+    }
+
     fn local_addr(&self, conn_id: usize) -> Option<SocketAddr> {
         let conn = self.slots.handle(conn_id).ok()?;
         Some(self.network.connection_info(conn).ok()?.local)
@@ -1968,6 +2050,9 @@ mod tests {
     }
 
     impl NtcpBackend for NicWire {
+        fn nic_tx_packets(&self) -> Option<(u16, io::Result<u64>)> {
+            Some((7, Ok(1234)))
+        }
         fn wait_fd(&self) -> Option<RawFd> {
             None
         }
@@ -3078,6 +3163,7 @@ mod tests {
             saw_partial |= roundtrip_try_send_payload(&mut group, id, &data);
         }
         assert!(saw_partial, "expected at least one payload to split across Writable resume");
+        assert!(group.ntcp_counters().unwrap().tx_accepted_writes > 3);
         group.close_all().unwrap();
     }
 
@@ -3117,7 +3203,52 @@ mod tests {
             group.last_tick,
             std::thread::current().id(),
         );
-        assert_eq!(fields, expected);
+        let extra = fields.strip_prefix(&expected).unwrap();
+        let counts: HashMap<_, _> =
+            extra.split_whitespace().map(|s| s.split_once('=').unwrap()).collect();
+        for key in ["rpc_fast_enabled", "rpc_fast_active"] {
+            assert_eq!(counts[key], "false");
+        }
+        for key in [
+            "tx_fast_writes",
+            "tx_fast_wire_packets",
+            "tx_accepted_writes",
+            "rx_native_non_fast",
+            "rx_slot_fallback",
+            "tx_payload_too_large",
+            "tx_egress_not_ready",
+            "tx_slow_queue_busy",
+            "tx_ring_would_block",
+            "tx_retx_ring_full",
+        ] {
+            assert_eq!(counts[key], "0");
+        }
+        for r in RpcRxFallbackReason::ALL {
+            assert_eq!(counts[format!("rx_fallback_{}", r.name()).as_str()], "0");
+        }
+        for r in RpcTxFallbackReason::ALL {
+            assert_eq!(counts[format!("tx_fallback_{}", r.name()).as_str()], "0");
+        }
+        assert!(!counts.contains_key("dpdk_port_tx_packets"));
+    }
+
+    #[test]
+    fn native_write_admissions_and_device_packets_are_independent() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::OnEof);
+        let mut group = NtcpConnectionGroup::new(network_config(CLIENT), NicWire(a)).unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        group.send(id, b"").unwrap();
+        assert_eq!(group.ntcp_counters().unwrap().tx_accepted_writes, 0);
+        group.send(id, b"first").unwrap();
+        assert_eq!(group.try_send(id, b"second").unwrap().accepted, 6);
+        let counters = group.ntcp_counters().unwrap();
+        assert_eq!(counters.tx_accepted_writes, 2);
+        assert_eq!(counters.tx_fast_writes, 0);
+        assert_eq!(counters.dpdk_port_tx, Some((7, Some(1234))));
+        assert!(group.poll_counter_line().ends_with(" dpdk_port_id=7 dpdk_port_tx_packets=1234"));
+        assert_eq!(recv_exact(&mut group, id, 11), b"firstsecond");
+        group.close_all().unwrap();
     }
 
     #[test]

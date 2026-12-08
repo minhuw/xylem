@@ -400,7 +400,9 @@ worker:
 - `max_pending_depth`: highest `pending_count` observed on any connection of
   this thread during the measurement window.
 
-Results written before this field existed read as an empty list.
+An ntcp worker also has an `ntcp_counters` object with measurement-window fast-path counts, the fraction of successful native writes admitted by the fast path, and network flags sampled at both boundaries. Other transports omit the object. Older worker records without it remain readable. See [RPC fast-path counters](transports/ntcp.md#rpc-fast-path-counters).
+
+Results written before `worker_threads` existed read as an empty list.
 
 ## Latency fields
 

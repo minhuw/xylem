@@ -648,6 +648,7 @@ file = "{results}"
     let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
         .arg("-P")
         .arg(&profile_path)
+        .env_remove("XYLEM_NTCP_COUNTERS")
         .env("XDG_RUNTIME_DIR", tmp_dir.path())
         .output()
         .expect("run xylem binary");
@@ -671,6 +672,32 @@ file = "{results}"
             .expect("parse results.json");
 
     assert_eq!(json["verdict"], "pass", "{name}: unexpected verdict in {json}");
+    assert!(
+        !stderr.contains("ntcp_counters epoch_ms=") && !stdout.contains("ntcp_counters epoch_ms=")
+    );
+    let worker = &json["worker_threads"][0];
+    let counters = &worker["ntcp_counters"];
+    for flag in [
+        "rpc_fast_enabled_start",
+        "rpc_fast_active_start",
+        "rpc_fast_enabled_end",
+        "rpc_fast_active_end",
+    ] {
+        assert!(counters[flag].is_boolean(), "{counters}");
+    }
+    let accepted = counters["tx_accepted_writes"].as_u64().unwrap();
+    let fast = counters["tx_fast_writes"].as_u64().unwrap();
+    assert!(accepted > 0 && fast <= accepted, "{counters}");
+    assert!(counters["tx_fast_wire_packets"].is_u64());
+    let fraction = counters["tx_fast_write_fraction"].as_f64().unwrap();
+    assert!((fraction - fast as f64 / accepted as f64).abs() <= f64::EPSILON);
+    for reason in ntcp_native::RpcRxFallbackReason::ALL {
+        assert!(counters["rx_fallbacks"][reason.name()].is_u64());
+    }
+    for reason in ntcp_native::RpcTxFallbackReason::ALL {
+        assert!(counters["tx_fallbacks"][reason.name()].is_u64());
+    }
+    assert!(counters["native_fallbacks"]["rx_native_non_fast"].is_u64());
     let requests = &json["global"]["requests"];
     let completed = requests["completed"].as_u64().expect("completed count");
     let errors = requests["errors"].as_u64().expect("errors count");

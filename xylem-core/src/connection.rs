@@ -1824,6 +1824,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         self.datagram
     }
 
+    /// See [`ConnectionGroup::ntcp_counters`].
+    pub fn ntcp_counters(&self) -> Option<xylem_transport::NtcpCounters> {
+        self.group.ntcp_counters()
+    }
+
     /// See [`ConnectionGroup::clock_calibration`]
     pub fn clock_calibration(&self) -> Option<xylem_transport::ClockCalibrationReport> {
         self.group.clock_calibration()

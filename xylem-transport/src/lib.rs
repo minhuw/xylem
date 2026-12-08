@@ -224,6 +224,25 @@ pub struct ClockCalibrationReport {
     pub unconverted: u64,
 }
 
+/// One cumulative snapshot of a worker's ntcp network and its optional port counter.
+#[derive(Debug, Default)]
+pub struct NtcpCounters {
+    pub rpc_fast_enabled: bool,
+    pub rpc_fast_active: bool,
+    /// Calls to `Network::try_write` that accepted at least one byte.
+    pub tx_accepted_writes: u64,
+    /// Of those calls, writes accepted by ntcp's buffered fast entry.
+    pub tx_fast_writes: u64,
+    /// Fast DATA segments accepted by the backend for staging.
+    pub tx_fast_wire_packets: u64,
+    pub rx_fallbacks: std::collections::BTreeMap<&'static str, u64>,
+    pub tx_fallbacks: std::collections::BTreeMap<&'static str, u64>,
+    pub native_fallbacks: std::collections::BTreeMap<&'static str, u64>,
+    /// Whole-port device counter from its publishing worker. A failed read
+    /// retains the port ID and leaves the value unavailable.
+    pub dpdk_port_tx: Option<(u16, Option<u64>)>,
+}
+
 /// Point-in-time transport diagnostics for one open connection, queried
 /// only on cold diagnostic paths (such as drain-timeout logging).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,6 +440,11 @@ pub trait ConnectionGroup {
     ///
     /// The default implementation (no such timestamps) returns `None`.
     fn clock_calibration(&self) -> Option<ClockCalibrationReport> {
+        None
+    }
+
+    /// Cumulative counters at a measurement boundary, for an ntcp worker.
+    fn ntcp_counters(&self) -> Option<NtcpCounters> {
         None
     }
 

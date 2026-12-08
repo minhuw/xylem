@@ -18,16 +18,16 @@ libc = { workspace = true }
 nix = { workspace = true }
 # User-space TCP (the `ntcp` and `ntcp-dpdk` features), pinned to one ntcp
 # commit; flake.nix pins the same commit as the `ntcp` input
-ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "ba27f8ee73dab81ae2f074915c9d3205016aa135", optional = true }
-ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "ba27f8ee73dab81ae2f074915c9d3205016aa135", optional = true }
-ntcp-io-tun = { git = "https://github.com/minhuw/ntcp", rev = "ba27f8ee73dab81ae2f074915c9d3205016aa135", optional = true }
+ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "2390a924178b537b5cde7d0cafe66c4c8c3768cc", optional = true }
+ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "2390a924178b537b5cde7d0cafe66c4c8c3768cc", optional = true }
+ntcp-io-tun = { git = "https://github.com/minhuw/ntcp", rev = "2390a924178b537b5cde7d0cafe66c4c8c3768cc", optional = true }
 # NIC clock calibration (pure Rust) and, with its `static` feature, DPDK ports
 # linked statically against the DPDK SDK (pkg-config libdpdk, from the
 # flake's dev shell)
-ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "ba27f8ee73dab81ae2f074915c9d3205016aa135", optional = true }
+ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "2390a924178b537b5cde7d0cafe66c4c8c3768cc", optional = true }
 # AF_XDP sockets with an XDP steering program (the `host` feature: libbpf
 # and a BPF clang, from the flake's dev shell)
-ntcp-io-af-xdp = { git = "https://github.com/minhuw/ntcp", rev = "ba27f8ee73dab81ae2f074915c9d3205016aa135", optional = true }
+ntcp-io-af-xdp = { git = "https://github.com/minhuw/ntcp", rev = "2390a924178b537b5cde7d0cafe66c4c8c3768cc", optional = true }
 
 # Non-Linux: I/O multiplexing via mio (kqueue on macOS/BSD, IOCP on Windows)
 [target.'cfg(not(target_os = "linux"))'.dependencies]
@@ -37,13 +37,17 @@ mio = { workspace = true }
 # User-space TCP transport over ntcp (Linux only; a no-op elsewhere)
 ntcp = ["dep:ntcp-native", "dep:ntcp-io", "dep:ntcp-io-tun", "dep:ntcp-io-dpdk"]
 # The ntcp transport over DPDK ports (Linux only; needs the DPDK SDK)
-ntcp-dpdk = ["ntcp", "ntcp-io-dpdk/static"]
+ntcp-dpdk = ["ntcp", "ntcp-io-dpdk/static", "dep:cc", "dep:pkg-config"]
 # The ntcp transport over AF_XDP sockets (Linux only; needs libbpf and a BPF
 # clang)
 ntcp-af-xdp = ["ntcp", "dep:ntcp-io-af-xdp", "ntcp-io-af-xdp/host"]
 
 [dependencies.tracing]
 workspace = true
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

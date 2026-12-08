@@ -176,6 +176,23 @@ At the default `info` log level, each worker's first serviced poll logs a baseli
 
 For a per-frame retransmission ratio, sum each worker's interval increase in `retransmitted_segments` and divide by the sum of the corresponding increases in `transmitted`, when positive. For a per-request ratio, take the request denominator from the application results for the same window.
 
+### RPC fast-path counters
+
+Each `ntcp_counters` line also reports cumulative RPC fast-path counts. Final JSON always includes `worker_threads[].ntcp_counters` for an ntcp worker, even when periodic logging is off. Its counts are **end minus start** for that worker's measured load loop, after warmup and before response drain. The worker owns one network across all its connections and traffic groups.
+
+| Field | Meaning |
+|-------|---------|
+| `rpc_fast_enabled`, `rpc_fast_active` | ntcp's actual network flags at the sample. Enabled reports whether the network has the fast path available and enabled. Active reports whether burst mode is engaged. JSON samples both flags at the two boundaries, with `_start` and `_end` suffixes. A boundary sample gives no duration or count of hits. |
+| `tx_accepted_writes` | Native scalar `Network::try_write` calls that accepted one or more bytes. A short positive receipt counts once. A retry counts only if it accepts bytes. Requests can share a write, and a single request can require several writes. |
+| `tx_fast_writes` | Of those calls, writes accepted by ntcp's buffered fast entry. On xylem's scalar API each fast acceptance takes the whole slice and increments this count once. Later transmission can still fall back. |
+| `tx_fast_write_fraction` | JSON fraction of accepted calls admitted by the fast entry, `tx_fast_writes / tx_accepted_writes`, or `null` for zero accepted writes. To combine workers, sum each count across their windows before dividing. |
+| `tx_fast_wire_packets` | Fast DATA segments accepted for staging by the backend. This excludes pure ACKs and can precede a flush. For a coalescing diagnostic, divide `tx_fast_writes` by `tx_fast_wire_packets` when the latter is positive. Buffering across the window edges and later cold transmission can affect that ratio. |
+| `rx_fallbacks`, `tx_fallbacks` | Core events keyed by upstream reason name in JSON. Log fields use `rx_fallback_` or `tx_fallback_` followed by that name. TX reasons can include attempts to emit a pure ACK. |
+| `native_fallbacks` | The native counters `rx_native_non_fast`, `rx_slot_fallback`, `tx_payload_too_large`, `tx_egress_not_ready`, `tx_slow_queue_busy`, `tx_ring_would_block`, and `tx_retx_ring_full`. The log uses each name directly. `rx_native_non_fast` includes unclassified traffic sent to the slow path, such as ARP, failed packet validation and demux misses for cold connections or handshakes. The native `tx_retx_ring_full` and core `tx_fallbacks.retx_ring_full` count the same ring fallback event. Adding them counts it twice. Other writes can go directly to the ordinary path without recording a reason. |
+| `dpdk_port_id`, `dpdk_port_tx_packets` | On a supported mlx5 device, the queue 0 worker publishes the sum of the hardware vport's TX unicast, multicast and broadcast packet counters. This includes all queues and any other traffic on that vport, counted before physical wire egress. Logs report the cumulative reading. JSON reports its increase between **queue 0's** two boundary samples. Virtual memif ports and nonpublishing workers have no reading. The packet field is also omitted if a sample failed or the counter decreased. |
+
+The RX counters describe individual fallback branches. They include events on control packets and omit traffic handled outside the burst path. ntcp exposes no cumulative count of fast RX data admissions for this API, so an RX hit fraction cannot be derived from these fields. On the pinned ntcp version, enabling NIC timestamp ranges prevents RPC fast-path admission. A measured worker with accepted writes can therefore have a genuine zero TX hit fraction.
+
 ## Buffer memory
 
 ntcp sizes buffers as Linux does: each connection starts with a 64 KiB receive window and a 64 KiB send limit, the receive buffer grows with what the application reads per round trip (up to 32 MiB, window scale 10), and the send limit grows with the congestion window (up to 4 MiB). A connection is charged only what it has allocated: about 1.6 KB when it opens, a send ring at its first write (6 KB for a small request), which grows with the data it holds queued, and the data it receives while that is held unread or beyond a gap (each frame's length plus its queue slot; on DPDK and AF_XDP, where ntcp holds the device's frame itself, the frame's size in the device's pool), returned as it is read.

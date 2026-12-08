@@ -375,6 +375,62 @@ impl From<WorkerSendLagSummary> for WorkerSendLag {
     }
 }
 
+/// ntcp counter deltas over one worker's measured load loop.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NtcpWindow {
+    pub rpc_fast_enabled_start: bool,
+    pub rpc_fast_active_start: bool,
+    pub rpc_fast_enabled_end: bool,
+    pub rpc_fast_active_end: bool,
+    pub tx_accepted_writes: u64,
+    pub tx_fast_writes: u64,
+    pub tx_fast_wire_packets: u64,
+    /// Fraction of positive native try_write receipts admitted by the buffered fast entry.
+    pub tx_fast_write_fraction: Option<f64>,
+    pub rx_fallbacks: BTreeMap<String, u64>,
+    pub tx_fallbacks: BTreeMap<String, u64>,
+    pub native_fallbacks: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpdk_port_id: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpdk_port_tx_packets: Option<u64>,
+}
+
+impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for NtcpWindow {
+    fn from((start, end): (xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)) -> Self {
+        fn deltas(start: BTreeMap<&str, u64>, end: BTreeMap<&str, u64>) -> BTreeMap<String, u64> {
+            end.into_iter()
+                .map(|(name, count)| (name.to_owned(), count - start[name]))
+                .collect()
+        }
+        let tx_accepted_writes = end.tx_accepted_writes - start.tx_accepted_writes;
+        let tx_fast_writes = end.tx_fast_writes - start.tx_fast_writes;
+        let dpdk_port_id = end.dpdk_port_tx.map(|(port, _)| port);
+        let dpdk_port_tx_packets = match (start.dpdk_port_tx, end.dpdk_port_tx) {
+            (Some((a, Some(before))), Some((b, Some(after)))) if a == b => {
+                after.checked_sub(before)
+            }
+            _ => None,
+        };
+        Self {
+            rpc_fast_enabled_start: start.rpc_fast_enabled,
+            rpc_fast_active_start: start.rpc_fast_active,
+            rpc_fast_enabled_end: end.rpc_fast_enabled,
+            rpc_fast_active_end: end.rpc_fast_active,
+            tx_accepted_writes,
+            tx_fast_writes,
+            tx_fast_wire_packets: end.tx_fast_wire_packets - start.tx_fast_wire_packets,
+            tx_fast_write_fraction: (tx_accepted_writes != 0)
+                .then(|| tx_fast_writes as f64 / tx_accepted_writes as f64),
+            rx_fallbacks: deltas(start.rx_fallbacks, end.rx_fallbacks),
+            tx_fallbacks: deltas(start.tx_fallbacks, end.tx_fallbacks),
+            native_fallbacks: deltas(start.native_fallbacks, end.native_fallbacks),
+            dpdk_port_id,
+            dpdk_port_tx_packets,
+        }
+    }
+}
+
 /// One worker thread of the run
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerThread {
@@ -390,6 +446,9 @@ pub struct WorkerThread {
     /// sent no open-loop measurement requests
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_lag: Option<WorkerSendLag>,
+    /// Present for each measured ntcp worker, including when periodic logging is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ntcp_counters: Option<NtcpWindow>,
     /// Open-loop arrivals that found no connection with a free pipeline slot
     /// (`pending_count == max_pending_per_connection`) when due; 0 for closed-loop
     #[serde(default)]
@@ -412,6 +471,7 @@ impl WorkerThread {
             memory_policy: policy.mode.to_string(),
             memory_nodes: policy.nodes,
             send_lag: None,
+            ntcp_counters: None,
             cap_blocked_sends: 0,
             write_blocked_sends: 0,
             max_pending_depth: 0,
@@ -1361,6 +1421,46 @@ fn write_html_file(results: &DetailedExperimentResults, path: &Path) -> Result<(
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ntcp_window_tests {
+    use super::*;
+    use xylem_transport::NtcpCounters;
+
+    #[test]
+    fn ntcp_window_uses_admissions_and_independent_port_samples() {
+        let sample = |accepted, fast_writes, packets, fallback, active, port| NtcpCounters {
+            rpc_fast_enabled: true,
+            rpc_fast_active: active,
+            tx_accepted_writes: accepted,
+            tx_fast_writes: fast_writes,
+            tx_fast_wire_packets: packets,
+            rx_fallbacks: [("duplicate_ack", fallback)].into(),
+            tx_fallbacks: [("retx_ring_full", fallback)].into(),
+            native_fallbacks: [("tx_retx_ring_full", fallback)].into(),
+            dpdk_port_tx: Some((3, port)),
+        };
+        let start = || sample(30, 8, 5, 2, false, Some(400));
+        let report = NtcpWindow::from((start(), sample(40, 12, 6, 5, true, Some(412))));
+        assert!(!report.rpc_fast_active_start && report.rpc_fast_active_end);
+        assert_eq!(
+            (report.tx_fast_writes, report.tx_accepted_writes, report.tx_fast_wire_packets),
+            (4, 10, 1)
+        );
+        assert_eq!(report.tx_fast_write_fraction, Some(0.4));
+        assert_eq!(report.rx_fallbacks["duplicate_ack"], 3);
+        assert_eq!(report.tx_fallbacks["retx_ring_full"], 3);
+        assert_eq!(report.native_fallbacks["tx_retx_ring_full"], 3);
+        assert_eq!(report.dpdk_port_tx_packets, Some(12));
+        let idle = serde_json::to_value(NtcpWindow::from((start(), start()))).unwrap();
+        assert_eq!(idle["tx_fast_write_fraction"], JsonValue::Null);
+        assert_eq!(idle["dpdk_port_tx_packets"], 0);
+        for unavailable in [None, Some(1)] {
+            let end = sample(30, 8, 5, 2, true, unavailable);
+            assert_eq!(NtcpWindow::from((start(), end)).dpdk_port_tx_packets, None);
+        }
+    }
 }
 
 #[cfg(test)]

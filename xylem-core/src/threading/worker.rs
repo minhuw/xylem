@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xylem_common::{ConnectionRole, FastHashMap, Outbox, Parsed, Protocol};
-use xylem_transport::{ConnectionGroup, TransportFactory};
+use xylem_transport::{ConnectionGroup, NtcpCounters, TransportFactory};
 
 fn unix_time_us() -> Option<u64> {
     SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_micros().try_into().ok()
@@ -273,6 +273,8 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     /// before [`StatsRecorder::end_measurement`]: responses received from
     /// then on were drained
     window_closed_ns: Option<u64>,
+    /// Cumulative ntcp counters bracketing this worker's load loop.
+    ntcp_window: Option<(NtcpCounters, NtcpCounters)>,
     /// How long after the last I/O polls do not wait, in nanoseconds; `None`
     /// (the default) lets every poll wait (see [`Self::set_busy_poll`])
     busy_poll_ns: Option<u64>,
@@ -419,6 +421,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             sent: Vec::new(),
             deferred: Vec::new(),
             window_closed_ns: None,
+            ntcp_window: None,
             busy_poll_ns: None,
             last_io_ns: 0,
             setup_timeout: DEFAULT_SETUP_TIMEOUT,
@@ -740,6 +743,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             hook.notify_start()?;
         }
 
+        let ntcp_start = self.pool.ntcp_counters();
         self.stats.start_measurement(measure_start_ns);
         let t0 = timing::time_ns();
         let actual_start_us = wall_clock_us();
@@ -831,6 +835,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.send_lag.set_measure_window_end(actual_end_ns);
         self.window_closed_ns = Some(now_closed_ns);
         self.stats.end_measurement(actual_end_ns);
+        self.ntcp_window = ntcp_start.zip(self.pool.ntcp_counters());
         self.record_unsent(actual_end_ns);
 
         if let Some(ref hook) = self.measurement_hook {
@@ -2036,6 +2041,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// did (see [`ConnectionGroup::clock_calibration`])
     pub fn clock_calibration(&self) -> Option<xylem_transport::ClockCalibrationReport> {
         self.pool.clock_calibration()
+    }
+
+    /// Take the ntcp snapshots from the start and end of the load loop.
+    pub fn take_ntcp_window(&mut self) -> Option<(NtcpCounters, NtcpCounters)> {
+        self.ntcp_window.take()
     }
 
     /// Payload verification reports for traffic groups on this worker that
