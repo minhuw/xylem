@@ -112,9 +112,9 @@ requests; warmup requests are excluded:
 - `errors_by_kind`: `errors` by kind, such as `{"WRONGTYPE": 12, "OOM": 3}`.
 - `timed_out`: no response within the group's `request_timeout` (UDP groups,
   default 1 s; see [UDP](configuration/transport.md#udp-ipport)), or still pending
-  when the drain timeout passed. Their latency is unknown, so they are not in
-  the latency statistics (it is censored, not recorded as the timeout); the
-  console prints a warning when this is nonzero.
+  when the drain timeout passed. Latency statistics exclude these requests
+  because their latency is unknown. A positive count raises a console warning
+  and fails the default `requests.timed_out` threshold.
 - `late_responses`: responses that arrived after their request timed out.
   They are dropped, identified by request ID, and add no latency; their
   requests stay in `timed_out`. Only UDP groups time out requests, so this is
@@ -142,7 +142,10 @@ counts in `late_sends`, and `unsent` counts the thread's schedule, not each
 connection's. Each entry of `traffic_groups` reports its mode in `dispatch`:
 `"connection"` or `"group"`.
 
-After a run, `sent = completed + timed_out + failed`.
+After a run, `sent = completed + timed_out + failed`. On a valid run, a timeout
+threshold failure yields `thresholds_failed` and exit 2 after xylem writes the
+configured result files. If a validity check also fails, the verdict is
+`invalid_run` and the exit status is 3. See [default timeout limits](./thresholds.md#default-timeout-limits).
 
 ## Error replies
 
@@ -401,7 +404,8 @@ worker:
   this thread during the measurement window.
 - `close_linger_timeouts` counts connections still closing when the linger
   deadline expired during worker teardown. Each ntcp worker reports this count,
-  including zero. Other transports omit the field.
+  including zero. Other transports omit the field. The global threshold of
+  the same name compares the sum across workers and defaults to zero.
 
 Each ntcp worker records TCP fast-path counts for the measurement window under `worker_threads[].ntcp_counters`. `tx_fast_write_fraction` is the fraction of successful native writes admitted by the fast path. `fast_path_supported_start` and `fast_path_active_start` give the network's support and burst-mode state at the start of the load loop. `fast_path_supported_end` and `fast_path_active_end` give the corresponding end samples. Other transports omit the object. See [TCP fast-path counters](transports/ntcp.md#tcp-fast-path-counters).
 

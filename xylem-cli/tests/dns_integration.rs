@@ -4,23 +4,16 @@
 //! Stackbench's knot benchmark (example.test, other.invalid) and a large TXT
 //! RRset at bulk.example.test that does not fit an unextended UDP response.
 
-use std::path::Path;
-use std::process::Command;
+use std::net::SocketAddr;
 
 mod common;
 
-use std::net::SocketAddr;
-
-/// Run a one-second DNS profile and return its JSON results
-fn run_dns(
+fn dns_profile(
     target: SocketAddr,
     transport: &str,
     protocol_config: serde_json::Value,
 ) -> serde_json::Value {
-    let dir = tempfile::tempdir().unwrap();
-    let profile = dir.path().join("profile.toml");
-    let results = dir.path().join("results.json");
-    let config = serde_json::json!({
+    serde_json::json!({
         "experiment": { "name": "dns", "duration": "1s", "seed": 1 },
         "traffic_groups": [{
             "name": "knot", "threads": [0], "connections_per_thread": 2,
@@ -28,26 +21,16 @@ fn run_dns(
             "transport": transport, "protocol": "dns",
             "traffic_policy": { "type": "closed-loop" },
             "protocol_config": protocol_config
-        }],
-        "output": { "format": "json", "file": results }
-    });
-    std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
-        .arg("-P")
-        .arg(&profile)
-        .env("RUST_LOG", "warn")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "xylem failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    read_json(&results)
+        }]
+    })
 }
 
-fn read_json(path: &Path) -> serde_json::Value {
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+fn run_dns(
+    target: SocketAddr,
+    transport: &str,
+    protocol_config: serde_json::Value,
+) -> serde_json::Value {
+    common::run_profile(dns_profile(target, transport, protocol_config))
 }
 
 fn count(json: &serde_json::Value, key: &str) -> u64 {
@@ -115,7 +98,7 @@ fn dns_udp_counts_truncated_responses() {
     let knot = common::knot::KnotGuard::new().expect("Failed to start Knot");
     // Without EDNS a UDP response holds 512 bytes: bulk.example.test's TXT
     // RRset comes back truncated, text.example.test's does not
-    let json = run_dns(
+    let mut profile = dns_profile(
         knot.addr(),
         "udp",
         serde_json::json!({
@@ -123,6 +106,8 @@ fn dns_udp_counts_truncated_responses() {
             "qtypes": [{ "qtype": "TXT" }]
         }),
     );
+    profile["thresholds"] = serde_json::json!({ "requests.timed_out": ["rate <= 0.01"] });
+    let json = common::run_profile(profile);
     let requests = &json["global"]["requests"];
     assert_eq!(json["target"]["transport"], "udp");
     assert!(count(&json, "completed") > 100, "{requests}");

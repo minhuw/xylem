@@ -203,6 +203,43 @@ fn a_failed_threshold_exits_2_after_writing_the_results() {
 }
 
 #[test]
+fn a_request_timeout_fails_by_default_and_passes_with_a_bounded_tolerance() {
+    for (thresholds, exit_code, verdict) in [
+        (serde_json::json!({}), 2, "thresholds_failed"),
+        (serde_json::json!({ "requests.timed_out": ["<= 1"] }), 0, "pass"),
+    ] {
+        // TCP queues the connection and its data on this listener. With no reply
+        // and a pipeline depth of one, exactly one request is pending at drain expiry.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = write_profile(
+            dir.path(),
+            &listener.local_addr().unwrap().to_string(),
+            serde_json::json!({ "type": "closed-loop" }),
+            thresholds,
+        );
+        let output = run_profile(&profile);
+        assert_eq!(
+            output.status.code(),
+            Some(exit_code),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(dir.path().join("results.json")).unwrap())
+                .unwrap();
+        assert_eq!(json["global"]["requests"]["sent"], 1);
+        assert_eq!(json["global"]["requests"]["timed_out"], 1);
+        assert_eq!(json["verdict"], verdict);
+        let checks = json["thresholds"].as_array().unwrap();
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(checks[0]["metric"], "requests.timed_out");
+        assert_eq!(checks[0]["observed"].as_f64(), Some(1.0));
+        assert_eq!(checks[0]["ok"], exit_code == 0);
+    }
+}
+
+#[test]
 fn a_run_that_misses_its_rate_is_invalid_and_exits_3() {
     // One connection at depth 1 with a 5 ms server sustains 200 requests per
     // second, a tenth of the rate, so most intended sends never go out.
@@ -267,7 +304,7 @@ fn help_lists_the_exit_statuses() {
     for line in [
         "Exit status:",
         "  0  The run passed its validity checks and thresholds, or none applied",
-        "  2  Thresholds failed: a [thresholds] expression did not hold",
+        "  2  The run exceeded a default timeout limit or failed a [thresholds] check",
         "  3  Invalid run: a [validity] check failed, so the results do not describe",
     ] {
         assert!(help.lines().any(|actual| actual == line), "{line}: {help}");

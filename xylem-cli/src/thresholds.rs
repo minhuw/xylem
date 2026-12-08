@@ -6,8 +6,8 @@
 //! `"latency{group=api}" = ["p99 < 250us"]`. A metric is a path into a
 //! `stats` object of the results JSON, the global one or a traffic group's,
 //! so every numeric field there is a metric without this module naming it.
-//! Paths are checked at load against [`probe_stats`], stats with every field
-//! present, so a misspelled metric fails before the run.
+//! The global `close_linger_timeouts` metric sums worker teardown counts.
+//! Paths are checked at load so a misspelled metric fails before the run.
 
 use crate::config::{ProfileConfig, ProtocolConfig};
 use crate::output::{
@@ -58,6 +58,9 @@ impl Verdict {
 
 /// Ends the `field` of a rate threshold
 const RATE_DIVISOR: &str = " / requests.sent";
+
+const REQUEST_TIMEOUTS: &str = "requests.timed_out";
+const CLOSE_TIMEOUTS: &str = "close_linger_timeouts";
 
 /// `name`, followed by the filter of `group`: `latency{group=api}`
 fn scoped(name: &str, group: Option<&str>) -> String {
@@ -682,6 +685,11 @@ fn parse_expression(
     field: &Field,
 ) -> Result<(Vec<String>, bool, Op, f64)> {
     let (aggregation, op, limit) = split_expression(expression)?;
+    if metric == CLOSE_TIMEOUTS && !aggregation.is_empty() {
+        bail!(
+            "'{metric}' counts connections whose close timed out; compare it directly (\"<= 0\")"
+        );
+    }
     let (rate, duration, what) = match field {
         Field::Summary(fields) => {
             if aggregation.is_empty() {
@@ -721,12 +729,16 @@ pub fn parse_thresholds(
     thresholds: &BTreeMap<String, Vec<String>>,
     groups: &[TrafficGroupConfig],
 ) -> Result<Vec<Threshold>> {
-    let (global_probe, group_probe) = probe_stats();
+    let (mut global_probe, group_probe) = probe_stats();
+    global_probe[CLOSE_TIMEOUTS] = 0.into();
     let mut parsed = Vec::new();
     let mut errors = Vec::new();
     for (key, expressions) in thresholds {
         let resolved = parse_key(key).and_then(|(metric, group)| {
             if let Some(group) = &group {
+                if metric == CLOSE_TIMEOUTS {
+                    bail!("'{metric}' is a global worker count and cannot be filtered by group");
+                }
                 check_group(group, groups)?;
             }
             let probe = if group.is_some() {
@@ -771,7 +783,14 @@ pub fn parse_thresholds(
 /// Evaluate the profile's thresholds and validity checks against the final
 /// results, record them in `results`, and return the verdict
 pub fn evaluate(results: &mut DetailedExperimentResults, config: &ProfileConfig) -> Verdict {
-    let global = serde_json::to_value(&results.global).expect("stats serialize");
+    let close_timeouts: u128 = results
+        .worker_threads
+        .iter()
+        .filter_map(|worker| worker.close_linger_timeouts)
+        .map(u128::from)
+        .sum();
+    let mut global = serde_json::to_value(&results.global).expect("stats serialize");
+    global[CLOSE_TIMEOUTS] = (close_timeouts as f64).into();
     let groups: Vec<(&str, Value)> = results
         .traffic_groups
         .iter()
@@ -780,7 +799,7 @@ pub fn evaluate(results: &mut DetailedExperimentResults, config: &ProfileConfig)
             (group.name.as_str(), stats)
         })
         .collect();
-    let thresholds: Vec<ThresholdResult> = config
+    let mut thresholds: Vec<ThresholdResult> = config
         .threshold_checks
         .iter()
         .map(|threshold| {
@@ -799,6 +818,23 @@ pub fn evaluate(results: &mut DetailedExperimentResults, config: &ProfileConfig)
             }
         })
         .collect();
+    let request_timeouts = u128::from(results.global.requests.timed_out);
+    if request_timeouts > 0 {
+        // A group's policy covers only its own observed timeouts. Any excess
+        // in the global total (including timeouts from omitted groups) fails.
+        let covered = results
+            .traffic_groups
+            .iter()
+            .filter(|group| {
+                config.threshold_checks.iter().any(|check| {
+                    check.metric == REQUEST_TIMEOUTS && check.group.as_ref() == Some(&group.name)
+                })
+            })
+            .map(|group| u128::from(group.stats.requests.timed_out))
+            .sum();
+        record_timeout_default(&mut thresholds, REQUEST_TIMEOUTS, request_timeouts, covered);
+    }
+    record_timeout_default(&mut thresholds, CLOSE_TIMEOUTS, close_timeouts, 0);
     let validity =
         check_validity(results, &config.validity, &config.traffic_groups, &config.protocol_configs);
 
@@ -813,6 +849,25 @@ pub fn evaluate(results: &mut DetailedExperimentResults, config: &ProfileConfig)
     results.thresholds = thresholds;
     results.validity = validity;
     verdict
+}
+
+/// Record a failed default only when no explicit global policy governs this metric.
+fn record_timeout_default(
+    thresholds: &mut Vec<ThresholdResult>,
+    metric: &str,
+    observed: u128,
+    covered: u128,
+) {
+    if observed > covered && !thresholds.iter().any(|t| t.metric == metric && t.group.is_none()) {
+        thresholds.push(ThresholdResult {
+            metric: metric.into(),
+            group: None,
+            expression: format!("<= {covered}"),
+            field: metric.into(),
+            observed: Some(observed as f64),
+            ok: false,
+        });
+    }
 }
 
 /// Run the validity checks on every traffic group they apply to
@@ -2200,6 +2255,155 @@ enabled = false
         results.traffic_groups.remove(1);
         evaluate(&mut results, &config);
         assert!(!results.thresholds[0].ok);
+    }
+
+    fn workers_with_close_timeouts(counts: &[Option<u64>]) -> Vec<crate::output::WorkerThread> {
+        counts
+            .iter()
+            .enumerate()
+            .map(|(id, &count)| {
+                let mut worker = crate::output::WorkerThread::new(
+                    id,
+                    xylem_core::threading::MemoryPolicy::none(),
+                );
+                worker.close_linger_timeouts = count;
+                worker
+            })
+            .collect()
+    }
+
+    #[test]
+    fn request_timeouts_fail_the_captured_run_and_validity_takes_precedence() {
+        let config = profile("").unwrap();
+        let mut results = results(&config);
+        let requests = &mut results.global.requests;
+        (requests.sent, requests.completed, requests.timed_out) = (95, 81, 14);
+        let api = &mut results.traffic_groups[0].stats.requests;
+        (api.sent, api.completed, api.timed_out) = (85, 71, 14);
+        results.traffic_groups[1].stats.requests.completed = 10;
+        let verdict = evaluate(&mut results, &config);
+        assert_eq!((verdict, verdict.exit_code()), (Verdict::ThresholdsFailed, 2));
+        assert!(results.validity.iter().all(|check| check.ok));
+        let expected = serde_json::json!([{
+            "metric": "requests.timed_out", "field": "requests.timed_out", "group": null,
+            "expression": "<= 0", "observed": 14.0, "ok": false
+        }]);
+        assert_eq!(serde_json::to_value(&results.thresholds).unwrap(), expected);
+
+        results.traffic_groups[0].stats.requests.unsent = 50;
+        let verdict = evaluate(&mut results, &config);
+        assert_eq!((verdict, verdict.exit_code()), (Verdict::InvalidRun, 3));
+        assert_eq!(serde_json::to_value(&results.thresholds).unwrap(), expected);
+    }
+
+    #[test]
+    fn close_timeout_count_sums_reported_workers_and_defaults_to_zero() {
+        let default = profile("").unwrap();
+        let explicit = profile("[thresholds]\nclose_linger_timeouts = [\"== 0\"]").unwrap();
+        let mut results = results(&default);
+        for counts in [&[][..], &[None, None], &[None, Some(0)], &[Some(2), None, Some(0), Some(3)]]
+        {
+            results.worker_threads = workers_with_close_timeouts(counts);
+            let count = counts.iter().flatten().sum::<u64>();
+            let expected = if count == 0 {
+                Verdict::Pass
+            } else {
+                Verdict::ThresholdsFailed
+            };
+            for config in [&default, &explicit] {
+                assert_eq!(evaluate(&mut results, config), expected);
+                if count == 0 && config.threshold_checks.is_empty() {
+                    assert!(results.thresholds.is_empty());
+                } else {
+                    assert_eq!(results.thresholds.len(), 1);
+                    let row = &results.thresholds[0];
+                    assert_eq!(row.key(), "close_linger_timeouts");
+                    assert_eq!(row.field, "close_linger_timeouts");
+                    assert_eq!(row.observed, Some(count as f64));
+                    assert_eq!(row.ok, count == 0);
+                }
+            }
+        }
+        assert!(
+            parse_error("close_linger_timeouts{group=api}", "<= 1").contains("global worker count")
+        );
+        assert!(parse_error("close_linger_timeouts", "rate <= 1").contains("compare it directly"));
+    }
+
+    #[test]
+    fn explicit_timeout_policies_only_replace_the_matching_default() {
+        let mut results = results(&profile("").unwrap());
+        results.global.requests.timed_out = 11;
+        results.traffic_groups[0].stats.requests.timed_out = 11;
+        results.worker_threads = workers_with_close_timeouts(&[None, Some(2)]);
+        for (policies, failures) in [
+            (r#""requests.failed" = ["== 0"]"#, vec![REQUEST_TIMEOUTS, CLOSE_TIMEOUTS]),
+            (r#""requests.timed_out" = ["<= 11"]"#, vec![CLOSE_TIMEOUTS]),
+            (r#"close_linger_timeouts = ["<= 2"]"#, vec![REQUEST_TIMEOUTS]),
+            (
+                "\"requests.timed_out\" = [\"rate <= 0.1\"]\nclose_linger_timeouts = [\"<= 2\"]",
+                vec![],
+            ),
+            (
+                "\"requests.timed_out\" = [\"<= 10\"]\nclose_linger_timeouts = [\"<= 1\"]",
+                vec![CLOSE_TIMEOUTS, REQUEST_TIMEOUTS],
+            ),
+        ] {
+            let config = profile(&format!("[thresholds]\n{policies}")).unwrap();
+            let expected = if failures.is_empty() {
+                Verdict::Pass
+            } else {
+                Verdict::ThresholdsFailed
+            };
+            assert_eq!(evaluate(&mut results, &config), expected, "{policies}");
+            let failed_metrics: Vec<_> = results
+                .thresholds
+                .iter()
+                .filter(|row| !row.ok)
+                .map(|row| row.metric.as_str())
+                .collect();
+            assert_eq!(failed_metrics, failures, "{policies}");
+        }
+    }
+
+    #[test]
+    fn scoped_timeout_policies_cover_only_their_groups_reported_timeouts() {
+        let scoped = r#"
+[validity]
+enabled = false
+[thresholds]
+"requests.timed_out{group=api}" = ["<= 10", "rate <= 0.1"]
+"#;
+        let config = profile(scoped).unwrap();
+        let mut results = results(&config);
+        results.global.requests.timed_out = 7;
+        results.traffic_groups[0].stats.requests.timed_out = 7;
+        assert_eq!(evaluate(&mut results, &config), Verdict::Pass);
+        assert_eq!(results.thresholds.len(), 2);
+
+        results.global.requests.timed_out = 8;
+        results.traffic_groups[1].stats.requests.timed_out = 1;
+        assert_eq!(evaluate(&mut results, &config), Verdict::ThresholdsFailed);
+        assert_eq!(results.thresholds.len(), 3);
+        let default = &results.thresholds[2];
+        assert_eq!(default.key(), "requests.timed_out");
+        assert_eq!(default.expression, "<= 7");
+        assert_eq!(default.observed, Some(8.0));
+        assert!(!default.ok);
+
+        // The global count still includes the timeout if its group has no stats row.
+        results.traffic_groups.pop().unwrap();
+        assert_eq!(evaluate(&mut results, &config), Verdict::ThresholdsFailed);
+        let config = profile(&format!("{scoped}\n\"requests.timed_out\" = [\"<= 15\"]")).unwrap();
+        assert_eq!(evaluate(&mut results, &config), Verdict::Pass);
+        results.global.requests.timed_out = 12;
+        results.traffic_groups[0].stats.requests.timed_out = 11;
+        assert_eq!(evaluate(&mut results, &config), Verdict::ThresholdsFailed);
+        assert!(results
+            .thresholds
+            .iter()
+            .filter(|row| !row.ok)
+            .all(|row| row.group.as_deref() == Some("api")));
     }
 
     #[test]

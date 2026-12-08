@@ -349,7 +349,9 @@ fn memcached_operations_over_udp() {
             ] },
         });
         let target = memcached.addr().to_string();
-        let json = common::run_profile(memcached_profile(protocol, target, "udp", config));
+        let mut profile = memcached_profile(protocol, target, "udp", config);
+        profile["thresholds"] = serde_json::json!({ "requests.timed_out": ["rate <= 0.01"] });
+        let json = common::run_profile(profile);
         let requests = &json["global"]["requests"];
         let count = |key: &str| requests[key].as_u64().unwrap();
         assert!(count("completed") > 100, "{protocol}: {requests}");

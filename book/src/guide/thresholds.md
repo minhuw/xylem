@@ -5,7 +5,7 @@ two things against the final results:
 
 - **Validity**: did the run apply the load it was configured with? If not,
   the run is *invalid*: its statistics describe some other load.
-- **Thresholds**: did the metrics stay within the limits in `[thresholds]`?
+- **Thresholds** check the default timeout limits and the expressions in `[thresholds]`.
 
 The outcome is the run's *verdict*: in the results file, the console summary,
 the HTML report, and the exit status.
@@ -54,9 +54,9 @@ max_late_send_ratio = 0.01
 
 | Status | Verdict | Meaning |
 |---|---|---|
-| 0 | `pass` | Every validity check and threshold passed, or none applied (no `[thresholds]`, closed-loop groups only) |
+| 0 | `pass` | Every applicable validity check and threshold passed |
 | 1 | | Error: the profile is invalid (including any threshold), the run failed, or a result file could not be written |
-| 2 | `thresholds_failed` | The run is valid and a threshold failed |
+| 2 | `thresholds_failed` | The run is valid and exceeded a default timeout limit or failed a configured threshold |
 | 3 | `invalid_run` | A validity check failed. Takes precedence over 2: a threshold of an invalid run says nothing about the configured load |
 
 Every result file is written before xylem exits with 2 or 3, so a CI job
@@ -68,9 +68,32 @@ Each key of `[thresholds]` names a metric, optionally filtered to a traffic
 group; its value is a list of expressions, each a separate threshold. Every
 threshold is evaluated once, against the final results.
 
+### Default timeout limits
+
+By default, a single timed-out request or a single connection still closing at
+its worker's linger deadline fails the run's thresholds. The limits apply
+independently, including in profiles that omit `[thresholds]`. A default that
+fails adds an entry with the observed count to `thresholds` in JSON and to the
+console and HTML summaries. A default that passes adds no entry.
+
+For an overload experiment, set a bound on each timeout you expect. This
+profile accepts up to ten timed-out requests across all groups and up to two
+connections that reach their close deadline across all workers.
+
+```toml
+[thresholds]
+"requests.timed_out" = ["<= 10"]
+close_linger_timeouts = ["<= 2"]
+```
+
+A request timeout threshold can also use `rate`, the fraction of sent requests
+that timed out. A group-scoped threshold covers timeouts in that group only.
+`close_linger_timeouts` takes a global count. Setting either limit leaves the
+other at its default unless you configure both.
+
 ### Metrics
 
-A metric is the path of a field in a `stats` object of the
+Most metrics use the path of a field in a `stats` object of the
 [JSON results](./output-formats.md): `global` by default, or the `stats` of
 the traffic group named by `{group=name}`. The group's name must be unique
 among the traffic groups; quotes around it are optional
@@ -95,6 +118,10 @@ fields added in later versions:
   `latency_breakdown.kernel_split_count`, the `sample_count` of each
   breakdown part, and any `_us` field written in full, such as
   `latency.p99_us`.
+
+The global metric `close_linger_timeouts` sums the `close_linger_timeouts`
+counts reported in `worker_threads`. The sum is zero when no worker reports
+the field.
 
 An unknown metric is an error that lists the available ones.
 
@@ -244,7 +271,8 @@ timeouts, failures and latency are what thresholds are for.
 
 ## Results
 
-The JSON results record the verdict and every check, thresholds in key order:
+The JSON results record the verdict and every check. Configured thresholds
+appear in key order, followed by any failed default timeout checks.
 
 ```json
 {

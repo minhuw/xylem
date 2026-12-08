@@ -22,7 +22,7 @@ const EXIT_STATUS_HELP: &str = "\
 Exit status:
   0  The run passed its validity checks and thresholds, or none applied
   1  Error, including an invalid profile or unwritable result files
-  2  Thresholds failed: a [thresholds] expression did not hold
+  2  The run exceeded a default timeout limit or failed a [thresholds] check
   3  Invalid run: a [validity] check failed, so the results do not describe
      the configured load (takes precedence over 2)
 Result files are written before the exit with 2 or 3.";

@@ -37,7 +37,8 @@ fn run_udp(
                 "insert_phase": { "key_count": 100 }
             }
         }],
-        "output": { "format": "json", "file": results }
+        "output": { "format": "json", "file": results },
+        "thresholds": { "requests.timed_out": ["rate <= 0.01"] }
     });
     std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
