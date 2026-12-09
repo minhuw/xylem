@@ -99,7 +99,10 @@ fn prepared_start(mut ticket: PreloadTicket) -> Option<u64> {
     ticket.arrive();
     loop {
         match ticket.poll() {
-            PreloadWait::Start(ns) => return Some(ns),
+            PreloadWait::Start(ns) => {
+                wait_until(ns);
+                return Some(ns);
+            }
             // Leave pending warmup replies with the transport for the receive loop.
             PreloadWait::Waiting => std::thread::sleep(Duration::from_micros(50)),
             PreloadWait::Abandoned => return None,
@@ -618,8 +621,16 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// If a connection has preload work (see [`Protocol::preload_pending`]),
     /// the worker preloads from `start_ns` on, and the measured run, its
     /// schedules and its time buckets start once preload is done instead.
+    ///
+    /// Without preload, a worker that reads its NIC port's TX counter (see
+    /// [`ConnectionGroup::nic_tx_packets`]) reads it here, after the caller
+    /// chose `start_ns`: the read takes from the time left before it.
+    /// [`Self::run_with_start`] reads before the start is set.
     pub fn run_at(&mut self, start_ns: u64) -> Result<()> {
         let preload = self.has_preload().then_some(PreloadBarrier::Alone(None));
+        if preload.is_none() && !self.warmup_rendezvous() {
+            self.read_nic_tx_start();
+        }
         self.run_at_with_clock(start_ns, preload, unix_time_us)
     }
 
@@ -634,7 +645,13 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// first, this one returns without measuring, and the run's error is
     /// the other thread's.
     pub fn run_with_start(&mut self, start: StartTicket) -> Result<()> {
-        let mut wait = start.arrive_for_run(self.has_preload());
+        let preload = self.has_preload();
+        // If another thread preloads, this one reads again before the
+        // preload barrier
+        if !preload && !self.warmup_rendezvous() {
+            self.read_nic_tx_start();
+        }
+        let mut wait = start.arrive_for_run(preload);
         let (start_ns, preload) = loop {
             if let Some(ready) = wait.poll() {
                 break ready;
@@ -657,10 +674,6 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.pool.set_preloading(preload.is_some());
         self.anchor_schedules(start_ns);
         self.arm_setup_deadlines();
-        let warmup_ns = self.warmup.as_nanos().min(u64::MAX as u128) as u64;
-        if preload.is_none() && warmup_ns == 0 {
-            self.read_nic_tx_start();
-        }
         wait_until(start_ns);
         // Busy polling starts with the run
         self.last_io_ns = start_ns;
@@ -675,14 +688,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     return Ok(());
                 };
                 self.anchor_schedules(measure_ns);
-                if warmup_ns == 0 {
-                    self.read_nic_tx_start();
-                }
                 wait_until(measure_ns);
                 self.last_io_ns = measure_ns;
                 measure_ns
             }
         };
+        let warmup_ns = self.warmup.as_nanos().min(u64::MAX as u128) as u64;
         let measure_start_ns = if warmup_ns > 0 {
             let warmup_end_ns = start_ns.saturating_add(warmup_ns);
             self.warmup_responses = 0;
@@ -728,17 +739,13 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     elapsed,
                     self.config.duration,
                 );
+                self.read_nic_tx_start();
                 let Some(ns) = prepared_start(ticket) else {
                     self.pool.close_all()?;
                     return Ok(());
                 };
-                self.read_nic_tx_start();
-                wait_until(ns);
                 ns
             } else {
-                // The window opens as warmup ends, so this read delays its
-                // first sends
-                self.read_nic_tx_start();
                 warmup_end_ns
             }
         } else {
@@ -872,15 +879,27 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         Ok(())
     }
 
-    /// Read the NIC port's TX counter for the window's start, once every
-    /// thread is done with what precedes the window (connecting, preload or
-    /// warmup) and before this worker waits for the start they share
+    /// Read the NIC port's TX counter for the window's start, once this
+    /// worker is done with what precedes the window (connecting, preload or
+    /// warmup) and before it arrives where the window's start is set: the
+    /// start gate, the preload barrier or the rendezvous after warmup
+    ///
+    /// A warmup without that rendezvous (see [`Self::warmup_rendezvous`])
+    /// ends at a time set at the start gate or the preload barrier, so the
+    /// read comes before the warmup, and the interval includes it.
     ///
     /// The read can take milliseconds (see
-    /// [`ConnectionGroup::nic_tx_packets`]). A shared start is set shortly
-    /// in the future, so it runs while no request is due.
+    /// [`ConnectionGroup::nic_tx_packets`]). It delays only this worker's
+    /// arrival: the shared start is set once the last thread arrived, so no
+    /// request is due yet.
     fn read_nic_tx_start(&mut self) {
         self.nic_tx_start = self.pool.nic_tx_packets();
+    }
+
+    /// Whether the window's start is set at a rendezvous after warmup (see
+    /// [`Self::set_warmup_preparation`]) rather than where the warmup starts
+    fn warmup_rendezvous(&self) -> bool {
+        !self.warmup.is_zero() && self.warmup_preparation.is_some()
     }
 
     /// Read the NIC port's TX counter again once the window's responses
@@ -1021,6 +1040,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         loop {
             let now_ns = timing::time_ns();
             if !arrived && self.preload_done() {
+                if !self.warmup_rendezvous() {
+                    self.read_nic_tx_start();
+                }
                 barrier.arrive();
                 arrived = true;
             }
@@ -6094,15 +6116,16 @@ mod tests {
     fn nic_port_tx_is_read_before_the_window_opens_and_after_its_drain() {
         use std::sync::atomic::{AtomicU64, Ordering};
 
-        // (preload requests, warmup, sends before the window, sends in it):
-        // each way into the window
+        // (preload requests, warmup, sends before the first reading, sends
+        // between the readings): each way into the window
         let cases = [
             (0, Duration::ZERO, 0, 1),
             (1, Duration::ZERO, 1, 1),
-            // The warmup request stays pending through the window
-            (0, Duration::from_millis(10), 1, 0),
+            // Read before the warmup, whose request stays pending through
+            // the window
+            (0, Duration::from_millis(10), 0, 1),
         ];
-        for (preload, warmup, before, during) in cases {
+        for (preload, warmup, before, between) in cases {
             let case = format!("preload {preload}, warmup {warmup:?}");
             let factory = FakeFactory::default();
             {
@@ -6151,20 +6174,93 @@ mod tests {
                 panic!("{case}: reads {:?}", io.nic_tx_reads);
             };
             assert_eq!(first.sent, before, "{case}");
-            assert!(first.at_ns < start_hook_ns.load(Ordering::SeqCst), "{case}");
-            if warmup.is_zero() {
-                // Read while waiting for the window's start; after a warmup
-                // without a shared start the window opens as warmup ends
-                assert!(first.at_ns < worker.stats.experiment_start_ns(), "{case}");
-            }
-            assert!(last.at_ns > end_hook_ns.load(Ordering::SeqCst), "{case}");
+            assert!(first.ended_ns < start_hook_ns.load(Ordering::SeqCst), "{case}");
+            assert!(first.ended_ns < worker.stats.experiment_start_ns(), "{case}");
+            assert!(last.started_ns > end_hook_ns.load(Ordering::SeqCst), "{case}");
             assert_eq!(last.responses, 0, "{case}: the drain received the last reply");
             assert_eq!(last.tx_polls, io.tx_polls, "{case}: TX timestamps were polled first");
-            assert_eq!(last.sent - first.sent, during, "{case}");
+            assert_eq!(last.sent - first.sent, between, "{case}");
             assert_eq!(worker.stats.request_counts_global().timed_out, 0, "{case}");
             let (start, end) = worker.take_ntcp_window().unwrap();
             assert_eq!(start.dpdk_port_tx, Some((3, Some(first.sent as u64))), "{case}");
             assert_eq!(end.dpdk_port_tx, Some((3, Some(last.sent as u64))), "{case}");
+        }
+    }
+
+    /// Run worker `id` of [`a_slow_nic_read_delays_no_window_start`] from
+    /// `start`: worker 0 publishes a NIC port whose reads take `read_ns`.
+    /// Returns its window's start and its reads.
+    fn run_slow_read_worker(
+        id: usize,
+        start: StartTicket,
+        ticket: Option<PreloadTicket>,
+        (preload, warmup, read_ns): (u64, Duration, u64),
+    ) -> Result<(u64, Vec<crate::connection::test_support::NicTxRead>)> {
+        let factory = FakeFactory::default();
+        {
+            let mut io = factory.0.lock().unwrap();
+            io.ntcp = true;
+            if id == 0 {
+                io.nic_tx_port = Some(3);
+                io.nic_tx_delay = Duration::from_nanos(read_ns);
+            }
+            if preload > 0 {
+                io.responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
+            }
+        }
+        let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+        worker.protocols.get_mut(&0).unwrap().preload = preload;
+        worker.config.duration = Duration::from_millis(10);
+        worker.set_warmup(warmup);
+        worker.set_warmup_preparation(ticket);
+        worker.run_with_start(start)?;
+        let reads = factory.0.lock().unwrap().nic_tx_reads.clone();
+        Ok((worker.stats.experiment_start_ns(), reads))
+    }
+
+    /// A NIC read slower than the start delay delays no worker's window: its
+    /// worker reads before it arrives where the shared start is set, so every
+    /// worker's window starts at one time, the start delay after the read, and
+    /// without a rendezvous after warmup also the warmup after it
+    #[test]
+    fn a_slow_nic_read_delays_no_window_start() {
+        let read_ns = 3 * crate::threading::START_DELAY_NS;
+        let warmup = Duration::from_millis(10);
+        // (preload requests, warmup, rendezvous after warmup, sends before the
+        // read): the start set at the start gate, the preload barrier, the
+        // rendezvous, and the start gate before a warmup
+        let cases = [
+            (0, Duration::ZERO, false, 0),
+            (1, Duration::ZERO, false, 1),
+            (0, warmup, true, 1),
+            (0, warmup, false, 0),
+        ];
+        for (preload, warmup, rendezvous, sent) in cases {
+            let case = format!("preload {preload}, warmup {warmup:?}, rendezvous {rendezvous}");
+            let runtime = crate::threading::ThreadingRuntime::new(2);
+            let results = runtime
+                .run_workers_with_preparation(rendezvous, move |id, start, ticket| {
+                    run_slow_read_worker(id, start, ticket, (preload, warmup, read_ns))
+                })
+                .unwrap();
+            let [(start, reads), (other_start, other_reads)] = &results[..] else {
+                panic!("{case}: {results:?}");
+            };
+            assert_eq!(start, other_start, "{case}");
+            assert!(other_reads.is_empty(), "{case}: {other_reads:?}");
+            let [first, _] = reads[..] else {
+                panic!("{case}: reads {reads:?}");
+            };
+            assert!(first.ended_ns - first.started_ns >= read_ns, "{case}: {first:?}");
+            assert_eq!(first.sent, sent, "{case}");
+            // A warmup without a rendezvous follows the start set after the read
+            let after = crate::threading::START_DELAY_NS
+                + if rendezvous {
+                    0
+                } else {
+                    warmup.as_nanos() as u64
+                };
+            assert!(*start >= first.ended_ns + after, "{case}: {first:?}, start {start}");
         }
     }
 

@@ -4704,6 +4704,8 @@ pub(crate) mod test_support {
         pub ntcp: bool,
         /// Publish this NIC port's TX counter: the sends made so far
         pub nic_tx_port: Option<u16>,
+        /// How long each `nic_tx_packets` read takes
+        pub nic_tx_delay: Duration,
         /// Log of `nic_tx_packets` reads
         pub nic_tx_reads: Vec<NicTxRead>,
     }
@@ -4711,8 +4713,9 @@ pub(crate) mod test_support {
     /// What the fake looked like at a `nic_tx_packets` read
     #[derive(Debug, Clone, Copy)]
     pub struct NicTxRead {
-        /// When it was read (`timing::time_ns`)
-        pub at_ns: u64,
+        /// When the read started and ended (`timing::time_ns`)
+        pub started_ns: u64,
+        pub ended_ns: u64,
         pub sent: usize,
         /// Responses queued but not yet received
         pub responses: usize,
@@ -4758,6 +4761,7 @@ pub(crate) mod test_support {
                 transport_info_queries: Vec::new(),
                 ntcp: false,
                 nic_tx_port: None,
+                nic_tx_delay: Duration::ZERO,
                 nic_tx_reads: Vec::new(),
             }
         }
@@ -5023,8 +5027,11 @@ pub(crate) mod test_support {
         fn nic_tx_packets(&self) -> Option<(u16, Option<u64>)> {
             let mut io = self.io.lock().unwrap();
             let port = io.nic_tx_port?;
+            let started_ns = crate::timing::time_ns();
+            std::thread::sleep(io.nic_tx_delay);
             let read = NicTxRead {
-                at_ns: crate::timing::time_ns(),
+                started_ns,
+                ended_ns: crate::timing::time_ns(),
                 sent: io.sent.len(),
                 responses: io.responses.len(),
                 tx_polls: io.tx_polls,
