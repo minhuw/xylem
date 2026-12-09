@@ -16,7 +16,7 @@ fn run(target: &str, transport: &str, protocol_config: serde_json::Value) -> ser
     common::run_profile(serde_json::json!({
         "experiment": { "name": "grpc", "duration": "1s", "seed": 1 },
         "traffic_groups": [{
-            "name": "grpc", "threads": [0], "connections_per_thread": 2,
+            "name": "grpc", "threads": [common::cpu()], "connections_per_thread": 2,
             "max_pending_per_connection": 8, "target": target,
             "transport": transport, "protocol": "grpc",
             "traffic_policy": { "type": "closed-loop" },

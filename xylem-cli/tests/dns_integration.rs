@@ -16,7 +16,7 @@ fn dns_profile(
     serde_json::json!({
         "experiment": { "name": "dns", "duration": "1s", "seed": 1 },
         "traffic_groups": [{
-            "name": "knot", "threads": [0], "connections_per_thread": 2,
+            "name": "knot", "threads": [common::cpu()], "connections_per_thread": 2,
             "max_pending_per_connection": 16, "target": target.to_string(),
             "transport": transport, "protocol": "dns",
             "traffic_policy": { "type": "closed-loop" },

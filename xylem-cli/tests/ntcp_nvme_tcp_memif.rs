@@ -685,9 +685,10 @@ fn run_nvme_memif_case(
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
 
+    // The last CPUs: the workers of the other CLI tests run on the first
     let cpus = allowed_cpus();
-    let server_cpu = cpus[0];
-    let client_cpu = *cpus.get(1).unwrap_or(&cpus[0]);
+    let server_cpu = cpus[cpus.len() - 1];
+    let client_cpu = cpus[cpus.len().saturating_sub(2)];
 
     let tmp_dir = short_tempdir();
     let sock_path = tmp_dir.path().join("m.sock");

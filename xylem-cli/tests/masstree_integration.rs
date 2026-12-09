@@ -392,7 +392,7 @@ fn run_every_operation(target: String) -> serde_json::Value {
     let profile = serde_json::json!({
         "experiment": { "name": "masstree-mix", "duration": "2s", "seed": 5 },
         "traffic_groups": [{
-            "name": "mix", "threads": [0], "connections_per_thread": 2,
+            "name": "mix", "threads": [common::cpu()], "connections_per_thread": 2,
             "max_pending_per_connection": 4, "target": target, "protocol": "masstree",
             "traffic_policy": { "type": "closed-loop" },
             "protocol_config": {
@@ -484,7 +484,7 @@ fn stackbench_mtd_runs_every_operation_in_a_mix() {
     let profile = serde_json::json!({
         "experiment": { "name": "masstree-checkpoint", "duration": "1s", "seed": 5 },
         "traffic_groups": [{
-            "name": "checkpoint", "threads": [0], "connections_per_thread": 1,
+            "name": "checkpoint", "threads": [common::cpu()], "connections_per_thread": 1,
             "target": format!("127.0.0.1:{}", mtd.port), "protocol": "masstree",
             "traffic_policy": { "type": "closed-loop" },
             "protocol_config": { "operation": "checkpoint" },
@@ -605,7 +605,7 @@ fn masstree_measures_only_after_every_insert_reply() {
     let json = common::run_profile(serde_json::json!({
         "experiment": { "name": "masstree-insert-barrier", "duration": "1s", "seed": 7 },
         "traffic_groups": [{
-            "name": "put", "threads": [0, 1], "connections_per_thread": 4,
+            "name": "put", "threads": common::cpus(2), "connections_per_thread": 4,
             "max_pending_per_connection": 16, "target": proxy.to_string(),
             "protocol": "masstree", "traffic_policy": { "type": "closed-loop" },
             "protocol_config": {

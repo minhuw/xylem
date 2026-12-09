@@ -24,7 +24,7 @@ fn run_udp(
     let config = serde_json::json!({
         "experiment": { "name": "memcached-udp", "duration": "1s", "seed": 1 },
         "traffic_groups": [{
-            "name": "udp", "threads": [0], "connections_per_thread": 2,
+            "name": "udp", "threads": [common::cpu()], "connections_per_thread": 2,
             "max_pending_per_connection": 4, "target": target.to_string(),
             "transport": "udp", "protocol": protocol,
             "traffic_policy": { "type": "closed-loop" },

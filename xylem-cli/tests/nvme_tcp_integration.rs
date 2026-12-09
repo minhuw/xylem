@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+mod common;
+
 const SUBNQN: &str = "nqn.2016-06.io.spdk:xylem-test";
 /// LBAs of the Malloc bdev
 const NUM_BLOCKS: u64 = 32768;
@@ -166,7 +168,7 @@ fn run(
     let config = serde_json::json!({
         "experiment": { "name": "nvme-tcp", "duration": "1s", "seed": 1 },
         "traffic_groups": [{
-            "name": "spdk", "threads": [0], "connections_per_thread": connections,
+            "name": "spdk", "threads": [common::cpu()], "connections_per_thread": connections,
             "max_pending_per_connection": queue_depth,
             "target": format!("127.0.0.1:{}", target.port),
             "protocol": "nvme-tcp",
@@ -286,7 +288,7 @@ fn nvme_tcp_integration_rejects_a_range_beyond_the_namespace() {
     let config = serde_json::json!({
         "experiment": { "name": "nvme-tcp", "duration": "1s" },
         "traffic_groups": [{
-            "name": "spdk", "threads": [0], "connections_per_thread": 1,
+            "name": "spdk", "threads": [common::cpu()], "connections_per_thread": 1,
             "target": format!("127.0.0.1:{}", target.port), "protocol": "nvme-tcp",
             "traffic_policy": { "type": "closed-loop" },
             "protocol_config": { "subnqn": SUBNQN, "lba_start": NUM_BLOCKS }

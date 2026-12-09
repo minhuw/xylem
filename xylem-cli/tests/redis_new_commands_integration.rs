@@ -69,6 +69,7 @@ fn run_xylem_group(
 ) -> CliRun {
     let dir = tempfile::tempdir().unwrap();
     let results_path = dir.path().join("results.json");
+    let cpus = common::cpus(2);
     let profile = format!(
         r#"
 [experiment]
@@ -80,7 +81,7 @@ seed = 1
 name = "setup"
 protocol = "redis"
 target = "{target}"
-threads = [0, 1]
+threads = {cpus:?}
 connections_per_thread = 2
 max_pending_per_connection = 4
 {group}

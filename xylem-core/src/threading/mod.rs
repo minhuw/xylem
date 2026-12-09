@@ -442,21 +442,15 @@ impl ThreadPreparation {
     }
 
     /// Pin the calling thread, then wait for the other threads. Fails, on
-    /// every thread, if any thread failed to bind, so no thread starts the
-    /// run.
-    ///
-    /// A thread that cannot be pinned runs unpinned and unbound.
+    /// every thread, if any thread failed to pin or bind, so no thread
+    /// starts the run.
     fn prepare(&self, thread_id: usize, bound: bool) -> Result<()> {
         if let Err(e) = affinity::pin_thread(thread_id, &self.cpu_pinning) {
-            tracing::warn!("Failed to pin thread {} to CPU core {}: {}", thread_id, thread_id, e);
-            if bound {
-                match affinity::unbind_memory() {
-                    Ok(()) => {
-                        tracing::warn!("Thread {}'s memory is not bound to a NUMA node", thread_id)
-                    }
-                    Err(e) => self
-                        .fail(format!("Thread {thread_id}: cannot reset its memory policy: {e}")),
+            match affinity::target_core_id(thread_id, &self.cpu_pinning) {
+                Ok(Some(cpu)) => {
+                    self.fail(format!("Thread {thread_id}: cannot pin it to CPU {cpu}: {e}"))
                 }
+                _ => self.fail(format!("Thread {thread_id}: cannot pin it: {e}")),
             }
         } else if let Some(Ok((cpu, node))) = self.bindings.get(&thread_id).filter(|_| bound) {
             tracing::debug!(
@@ -527,7 +521,7 @@ impl ThreadingRuntime {
     }
 
     /// Look up each thread's NUMA node. A CPU that is not available gets no
-    /// binding: pinning to it fails, and the thread runs unpinned.
+    /// binding: pinning to it fails the run.
     fn preparation(&self) -> Arc<ThreadPreparation> {
         let mut bindings = HashMap::new();
         if self.numa_membind {
@@ -784,6 +778,43 @@ mod tests {
             );
         }
         assert_eq!(*worked.lock().unwrap(), 0);
+    }
+
+    /// A thread that cannot be pinned, here to a CPU outside the mask it
+    /// inherited, fails every thread before its work, naming itself, the CPU
+    /// and why
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_pin_fails_every_thread_before_its_work() {
+        let cpus = get_available_core_ids().unwrap();
+        // Another CPU, or on a one-CPU host one that no host has
+        let (inside, outside) = (cpus[0], cpus.get(1).copied().unwrap_or(1 << 20));
+        let (result, worked) = thread::spawn(move || {
+            // The threads the runtime spawns inherit this thread's mask
+            pin_thread(inside, &CpuPinning::Auto).unwrap();
+            let worked = Arc::new(Mutex::new(0));
+            let runtime =
+                ThreadingRuntime::with_thread_ids(vec![inside, outside], CpuPinning::Auto);
+            let result = runtime.run_workers_generic({
+                let worked = Arc::clone(&worked);
+                move |_| {
+                    *worked.lock().unwrap() += 1;
+                    Ok(())
+                }
+            });
+            let worked = *worked.lock().unwrap();
+            (result, worked)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(worked, 0);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "Configuration error: Thread {outside}: cannot pin it to CPU {outside}: Cannot \
+                 pin to CPU core {outside}: available CPU IDs are [{inside}]"
+            )
+        );
     }
 
     #[test]

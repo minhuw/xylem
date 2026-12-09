@@ -2,6 +2,8 @@
 use xylem_protocols::configs::*;
 use xylem_protocols::{HttpProtocol, Protocol, RedisProtocol};
 
+mod common;
+
 /// Capture complete requests from the real executable and reply without an
 /// external service. Both protocols are ordered, so one response releases the
 /// next request in the closed-loop profile.
@@ -79,7 +81,7 @@ fn cli_requests(protocol: &str, config: serde_json::Value) -> (String, Vec<Vec<u
     let mut profile_value = serde_json::json!({
         "experiment": { "name": "wire-parity", "duration": "1s", "seed": 42 },
         "traffic_groups": [{
-            "name": "test", "threads": [0], "connections_per_thread": 1,
+            "name": "test", "threads": [common::cpu()], "connections_per_thread": 1,
             "max_pending_per_connection": 1, "target": target, "protocol": protocol,
             "traffic_policy": { "type": "closed-loop" }, "protocol_config": config
         }],
@@ -129,8 +131,8 @@ fn real_cli_redis_requests_match_constructor_variable_sizes() {
     }))
     .unwrap();
     let (_, requests) = cli_requests("redis", serde_json::to_value(&config).unwrap());
-    // The CLI seeds group 0's protocol on thread 0 from the profile's seed
-    let seed = xylem_core::seed::protocol_seed(42, 0, 0);
+    // The CLI seeds group 0's protocol on its thread from the profile's seed
+    let seed = xylem_core::seed::protocol_seed(42, 0, common::cpu());
     let mut protocol = RedisProtocol::from_config(&config, Some(seed)).unwrap();
     let mut lengths = std::collections::HashSet::new();
     for request in requests {
@@ -204,6 +206,7 @@ fn real_cli_heterogeneous_worker_sampling_uses_experiment_wide_fallback() {
 
     // Swapping the policies checks both disabled and enabled global fallback,
     // while each group must retain its own policy on its separate worker.
+    let cpus = common::cpus(2);
     for policies in [["none", "unlimited"], ["unlimited", "none"]] {
         let mut servers = Vec::new();
         let mut groups = Vec::new();
@@ -213,7 +216,7 @@ fn real_cli_heterogeneous_worker_sampling_uses_experiment_wide_fallback() {
             listener.set_nonblocking(true).unwrap();
             servers.push(serve_http_requests(listener));
             groups.push(serde_json::json!({
-                "name": format!("group-{index}"), "threads": [index],
+                "name": format!("group-{index}"), "threads": [cpus[index]],
                 "connections_per_thread": 1, "max_pending_per_connection": 1,
                 "target": target, "protocol": "http",
                 "traffic_policy": { "type": "closed-loop" },
@@ -249,7 +252,7 @@ fn real_cli_heterogeneous_worker_sampling_uses_experiment_wide_fallback() {
         let mut total = 0;
         for (index, policy) in policies.iter().enumerate() {
             let group = groups.iter().find(|group| group["id"] == index).unwrap();
-            assert_eq!(group["threads"], serde_json::json!([index]));
+            assert_eq!(group["threads"], serde_json::json!([cpus[index]]));
             let stats = &group["stats"];
             let requests = stats["total_requests"].as_u64().unwrap();
             assert!(requests > 0);

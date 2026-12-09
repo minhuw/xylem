@@ -22,7 +22,7 @@ fn run(
     common::run_profile(serde_json::json!({
         "experiment": { "name": protocol, "duration": "1s", "seed": 1 },
         "traffic_groups": [{
-            "name": "h2", "threads": [0], "connections_per_thread": 2,
+            "name": "h2", "threads": [common::cpu()], "connections_per_thread": 2,
             "max_pending_per_connection": 16, "target": target,
             "transport": transport, "protocol": protocol,
             "traffic_policy": { "type": "closed-loop" },

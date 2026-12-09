@@ -355,7 +355,7 @@ fn redis_measures_only_after_every_insert_reply() {
     let json = common::run_profile(serde_json::json!({
         "experiment": { "name": "redis-insert-barrier", "duration": "1s", "seed": 7 },
         "traffic_groups": [{
-            "name": "strlen", "threads": [0, 1], "connections_per_thread": 4,
+            "name": "strlen", "threads": common::cpus(2), "connections_per_thread": 4,
             "max_pending_per_connection": 16, "target": redis.addr().to_string(),
             "protocol": "redis", "traffic_policy": { "type": "closed-loop" },
             "protocol_config": {

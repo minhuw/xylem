@@ -11,6 +11,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
+mod common;
+
 /// Echo every byte of `socket` back until the peer closes it
 fn echo_stream(mut socket: TcpStream) {
     let mut buf = [0; 4096];
@@ -57,7 +59,7 @@ fn run_cli(
 ) -> Output {
     let file = dir.join("results.json");
     let mut group = serde_json::json!({
-        "name": "echo", "threads": [0], "connections_per_thread": 2,
+        "name": "echo", "threads": [common::cpu()], "connections_per_thread": 2,
         "max_pending_per_connection": 1, "target": target.to_string(),
         "transport": transport, "protocol": "xylem-echo",
         "traffic_policy": { "type": "closed-loop" }

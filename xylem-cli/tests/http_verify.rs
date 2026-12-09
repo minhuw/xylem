@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+mod common;
+
 // Independent implementation of the documented FNV-1a 64 + splitmix64 formula
 // (mirrors book/src/guide/protocols/http.md).
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -238,7 +240,7 @@ fn run_http_cli(
 
     let mut group = serde_json::json!({
         "name": "web",
-        "threads": [0],
+        "threads": [common::cpu()],
         "connections_per_thread": connections,
         "max_pending_per_connection": 1,
         "target": server.addr,

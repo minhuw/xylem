@@ -201,7 +201,10 @@ type = "unlimited"
   `{ hardware = "<interface>" }` (`tcp` and `udp` on Linux only), or `"nic"`
   (`ntcp` with the DPDK backend only); the same for groups sharing a thread. See
   [timestamps](../guide/configuration/transport.md#timestamps).
-- `threads` (array of integers, required): Thread IDs to use for this group
+- `threads` (array of integers, required): Thread IDs to use for this group.
+  Each worker thread is pinned to the CPU of its ID; if a thread cannot be
+  pinned (its CPU is outside the CPUs xylem may run on, for instance), the run
+  fails before it starts, with exit status 1 and no results
 - `connections_per_thread` (integer, required): Number of connections per thread
 - `max_pending_per_connection` (integer, required): Maximum pending requests per connection
   - `1` = no pipelining (accurate latency measurement)

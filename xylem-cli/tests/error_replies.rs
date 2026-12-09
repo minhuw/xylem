@@ -5,6 +5,8 @@ use std::net::TcpListener;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+mod common;
+
 /// Answer the HTTP requests of one keep-alive connection, every third with a
 /// 503 and the others with a 200. Returns how many requests it answered.
 fn serve_http(listener: TcpListener) -> std::thread::JoinHandle<u64> {
@@ -60,7 +62,7 @@ fn run_cli(on_error: &str, dir: &std::path::Path) -> (Output, u64) {
     let config = serde_json::json!({
         "experiment": { "name": "error-replies", "duration": "1s", "seed": 7 },
         "traffic_groups": [{
-            "name": "web", "threads": [0], "connections_per_thread": 1,
+            "name": "web", "threads": [common::cpu()], "connections_per_thread": 1,
             "max_pending_per_connection": 4, "target": target, "protocol": "http",
             "on_error": on_error, "traffic_policy": { "type": "closed-loop" }
         }],

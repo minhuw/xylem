@@ -26,10 +26,12 @@ const DURATION_SECS: f64 = 4.0;
 /// sends late.
 const MAX_LATE: f64 = 0.01;
 
-/// The worker thread's CPU: the last one, since CPU 0 tends to be the busiest
-/// with interrupts and other work, which would make sends late regardless
+/// The worker thread's CPU: the last one it may run on, since CPU 0 tends to
+/// be the busiest with interrupts and other work, which would make sends late
+/// regardless
 fn worker_cpu() -> usize {
-    std::thread::available_parallelism().map_or(1, |cpus| cpus.get()) - 1
+    let cpus = xylem_core::threading::get_available_core_ids().unwrap();
+    *cpus.last().unwrap()
 }
 
 /// Run the `xylem` executable with one HTTP group of 32 connections, one

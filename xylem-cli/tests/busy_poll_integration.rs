@@ -15,9 +15,11 @@ const DURATION_SECS: f64 = 2.0;
 /// Longer than the run, so the worker never waits in a poll
 const BUSY_POLL_US: u64 = 10_000_000;
 
-/// The worker thread's CPU: the last one, since CPU 0 tends to be the busiest
+/// The worker thread's CPU: the last one it may run on, since CPU 0 tends to
+/// be the busiest
 fn worker_cpu() -> usize {
-    std::thread::available_parallelism().map_or(1, |cpus| cpus.get()) - 1
+    let cpus = xylem_core::threading::get_available_core_ids().unwrap();
+    *cpus.last().unwrap()
 }
 
 /// CPU seconds, user and system, of this process's waited-for children

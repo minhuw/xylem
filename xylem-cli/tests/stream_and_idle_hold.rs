@@ -10,6 +10,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use xylem_protocols::{check_stream_pattern, fill_stream_pattern};
 
+mod common;
+
 fn accept_one(listener: &TcpListener) -> std::net::TcpStream {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -131,6 +133,7 @@ fn stream_send_by_bytes_with_warmup_and_omitted_duration() {
     let target = listener.local_addr().unwrap().to_string();
     let server = spawn_verifying_sink_server(listener, seed);
 
+    let cpu = common::cpu();
     let profile = format!(
         r#"
 [experiment]
@@ -142,7 +145,7 @@ name = "sink"
 protocol = "stream"
 target = "{target}"
 transport = "tcp"
-threads = [0]
+threads = [{cpu}]
 connections_per_thread = 1
 max_pending_per_connection = 1
 
@@ -189,6 +192,7 @@ fn stream_send_by_duration_with_warmup() {
     let target = listener.local_addr().unwrap().to_string();
     let server = spawn_verifying_sink_server(listener, seed);
 
+    let cpu = common::cpu();
     let profile = format!(
         r#"
 [experiment]
@@ -201,7 +205,7 @@ name = "sink"
 protocol = "stream"
 target = "{target}"
 transport = "tcp"
-threads = [0]
+threads = [{cpu}]
 connections_per_thread = 1
 max_pending_per_connection = 1
 
@@ -252,6 +256,7 @@ fn stream_recv_verify_pass_and_fault() {
         // Stream slightly more than quota so client reaches byte_limit before EOF
         let server = spawn_streaming_source_server(listener, seed, quota + 256 * 1024, None);
 
+        let cpu = common::cpu();
         let profile = format!(
             r#"
 [experiment]
@@ -262,7 +267,7 @@ name = "reverse"
 protocol = "stream"
 target = "{target}"
 transport = "tcp"
-threads = [0]
+threads = [{cpu}]
 connections_per_thread = 1
 max_pending_per_connection = 1
 
@@ -307,6 +312,7 @@ file = "__RESULTS__"
         let server =
             spawn_streaming_source_server(listener, seed, quota + 256 * 1024, Some(bad_offset));
 
+        let cpu = common::cpu();
         let profile = format!(
             r#"
 [experiment]
@@ -317,7 +323,7 @@ name = "reverse"
 protocol = "stream"
 target = "{target}"
 transport = "tcp"
-threads = [0]
+threads = [{cpu}]
 connections_per_thread = 1
 max_pending_per_connection = 1
 
@@ -369,6 +375,7 @@ fn idle_hold_keeps_connection_open_after_last_response() {
     // Minimal xylem-echo server (16-byte echo) that records last response timestamp and client EOF timestamp
     let server = std::thread::spawn(move || serve_echo_and_measure_hold(listener));
 
+    let cpu = common::cpu();
     let profile = format!(
         r#"
 [experiment]
@@ -381,7 +388,7 @@ name = "echo"
 protocol = "xylem-echo"
 target = "{target}"
 transport = "tcp"
-threads = [0]
+threads = [{cpu}]
 connections_per_thread = 1
 max_pending_per_connection = 1
 

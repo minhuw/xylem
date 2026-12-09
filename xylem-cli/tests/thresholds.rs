@@ -6,6 +6,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+mod common;
+
 /// Answer every 16-byte xylem-echo request of one connection with itself,
 /// after `delay`
 fn serve_echo(listener: TcpListener, delay: Duration) -> std::thread::JoinHandle<()> {
@@ -45,7 +47,7 @@ fn write_profile(
     let config = serde_json::json!({
         "experiment": { "name": "thresholds", "duration": "1s", "seed": 7 },
         "traffic_groups": [{
-            "name": "echo", "threads": [0], "connections_per_thread": 1,
+            "name": "echo", "threads": [common::cpu()], "connections_per_thread": 1,
             "max_pending_per_connection": 1, "target": target, "protocol": "xylem-echo",
             "traffic_policy": traffic_policy
         }],

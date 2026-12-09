@@ -33,6 +33,21 @@ pub fn create_test_stats() -> TupleStatsCollector {
     stats
 }
 
+/// The first `count` CPUs this test process may run on, ascending: thread
+/// IDs for a profile's `threads`, since xylem pins each worker thread to the
+/// CPU its ID names and fails the run if it cannot
+pub fn cpus(count: usize) -> Vec<usize> {
+    let cpus =
+        xylem_core::threading::get_available_core_ids().expect("the CPUs this process may run on");
+    assert!(cpus.len() >= count, "needs {count} CPUs, may run on {cpus:?}");
+    cpus[..count].to_vec()
+}
+
+/// The first CPU this test process may run on; see [`cpus`]
+pub fn cpu() -> usize {
+    cpus(1)[0]
+}
+
 /// Run the xylem executable on the profile `config` (with its `output`
 /// replaced by JSON to a temporary file) and return the JSON results.
 /// Fails the test if the run fails.

@@ -6,6 +6,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod common;
+
 const DESCRIPTION: &str = "Output format characterization";
 
 /// Echo every byte of one connection back. The xylem-echo protocol accepts its
@@ -54,7 +56,7 @@ fn run_cli(format: &str, file: &Path) -> (Output, String) {
             "name": "output-formats", "description": DESCRIPTION, "duration": "1s", "seed": 7
         },
         "traffic_groups": [{
-            "name": "echo", "threads": [0], "connections_per_thread": 1,
+            "name": "echo", "threads": [common::cpu()], "connections_per_thread": 1,
             "max_pending_per_connection": 1, "target": target, "protocol": "xylem-echo",
             "traffic_policy": { "type": "closed-loop" }
         }],
@@ -298,7 +300,7 @@ TRAFFIC GROUP 0: echo
 {single}
 Target:          {target} (xylem-echo)
 Policy:          closed-loop
-Threads:         [0]
+Threads:         [{cpu}]
 Connections:     1
 
 Statistics:
@@ -357,6 +359,7 @@ Thresholds:      none configured
         double = "=".repeat(70),
         single = "-".repeat(70),
         note = BREAKDOWN_NOTE,
+        cpu = common::cpu(),
     )
 }
 
@@ -603,7 +606,7 @@ const MASKED_JSON: &str = r#"{
       "target": "TARGET",
       "protocol": "xylem-echo",
       "threads": [
-        0
+        CPU
       ],
       "connections": 1,
       "policy": "closed-loop",
@@ -683,7 +686,7 @@ const MASKED_JSON: &str = r#"{
       },
       "connection_addrs": [
         {
-          "thread_id": 0,
+          "thread_id": CPU,
           "connection_id": 0,
           "local_addr": "LOCAL_ADDR"
         }
@@ -692,7 +695,7 @@ const MASKED_JSON: &str = r#"{
   ],
   "worker_threads": [
     {
-      "thread_id": 0,
+      "thread_id": CPU,
       "memory_policy": MEMORY_POLICY,
       "memory_nodes": MEMORY_NODES,
       "cap_blocked_sends": 0,
@@ -731,8 +734,8 @@ fn assert_json_results(
     let local: std::net::SocketAddr = local_addr.parse().unwrap();
     let target_addr: std::net::SocketAddr = target.parse().unwrap();
     assert!(local.ip() == target_addr.ip() && local.port() != 0, "{local}");
-    // Thread 0 pinned to CPU 0 is bound to that CPU's node on a host with
-    // several; it is unbound on one node or where it cannot be pinned
+    // The thread, pinned to its CPU, is bound to that CPU's node on a host
+    // with several, and unbound on one node
     let threads = &json["worker_threads"];
     let policy = &threads[0]["memory_policy"];
     let nodes = threads[0]["memory_nodes"].as_array().unwrap();
@@ -740,10 +743,14 @@ fn assert_json_results(
         (policy == "none" && nodes.is_empty()) || (policy == "bind" && nodes.len() == 1),
         "{threads}"
     );
-    assert_eq!((threads.as_array().unwrap().len(), &threads[0]["thread_id"]), (1, &0.into()));
+    assert_eq!(
+        (threads.as_array().unwrap().len(), &threads[0]["thread_id"]),
+        (1, &common::cpu().into())
+    );
     let nodes = serde_json::to_string_pretty(nodes).unwrap().replace('\n', "\n      ");
     let mut expected = MASKED_JSON
         .replace("TARGET", target)
+        .replace("CPU", &common::cpu().to_string())
         .replace("LOCAL_ADDR", local_addr)
         .replace("MEMORY_POLICY", &policy.to_string())
         .replace("MEMORY_NODES", &nodes);
@@ -861,6 +868,7 @@ fn assert_html_report(path: &Path, target: &str) -> String {
     assert!(html.starts_with("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n"));
     assert!(html.ends_with("    </script>\n</body>\n</html>"));
     let target_line = format!("            <p><strong>Target:</strong> {target} (xylem-echo)</p>");
+    let threads_cell = format!("                    <td>[{}]</td>", common::cpu());
     for line in [
         "    <title>Xylem Report: output-formats</title>",
         "        <h1>Xylem Experiment Report: output-formats</h1>",
@@ -871,7 +879,7 @@ fn assert_html_report(path: &Path, target: &str) -> String {
         "                <h3 style=\"margin:0\">Traffic Group 0: echo</h3>",
         "                    <td>xylem-echo</td>",
         "                    <td>closed-loop</td>",
-        "                    <td>[0]</td>",
+        threads_cell.as_str(),
         "                <canvas id=\"groupLatencyChart0\"></canvas>",
         "                labels: [\"echo\"],",
         "<div class=\"verdict verdict-pass\">PASS</div>",
@@ -1092,6 +1100,7 @@ fn open_loop_json_exports_per_worker_send_lag() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("profile.toml");
     let output_file = dir.path().join("results");
+    let cpus = common::cpus(2);
     let config = serde_json::json!({
         "experiment": {
             "name": "open-loop-send-lag",
@@ -1100,7 +1109,7 @@ fn open_loop_json_exports_per_worker_send_lag() {
         },
         "traffic_groups": [{
             "name": "echo",
-            "threads": [0, 1],
+            "threads": cpus,
             "connections_per_thread": 1,
             "max_pending_per_connection": 1,
             "target": target,
@@ -1147,7 +1156,7 @@ fn open_loop_json_exports_per_worker_send_lag() {
     let mut max_worker_lag_us = 0.0_f64;
     let mut total_worker_late_sends = 0_u64;
     for (idx, thread) in threads.iter().enumerate() {
-        assert_eq!(thread["thread_id"].as_u64(), Some(idx as u64));
+        assert_eq!(thread["thread_id"].as_u64(), Some(cpus[idx] as u64));
         let send_lag = thread.get("send_lag").expect("worker_threads[].send_lag must be present");
         let max_us = send_lag["max_us"].as_f64().expect("send_lag.max_us");
         assert!(max_us >= 0.0, "negative max_us: {send_lag}");

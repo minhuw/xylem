@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod common;
+
 /// What the stub server does with each connection it accepts
 #[derive(Clone, Copy)]
 enum Stub {
@@ -92,7 +94,7 @@ fn run_cli(
     let mut config = serde_json::json!({
         "experiment": { "name": "setup-failure", "seed": 7 },
         "traffic_groups": [{
-            "name": "stub", "threads": [0], "connections_per_thread": 1,
+            "name": "stub", "threads": [common::cpu()], "connections_per_thread": 1,
             "max_pending_per_connection": 1, "target": target.to_string(),
             "transport": "tcp", "protocol": protocol, "traffic_policy": traffic_policy,
             "protocol_config": protocol_config

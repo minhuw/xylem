@@ -8,6 +8,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+mod common;
+
 // Independent implementation of the documented FNV-1a + splitmix64 pattern
 // formula (mirrors book/src/guide/protocols/masstree.md).
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -393,7 +395,7 @@ fn run_masstree_cli(
         "experiment": { "name": "masstree-verify", "duration": "1s", "seed": 123 },
         "traffic_groups": [{
             "name": "mt",
-            "threads": [0],
+            "threads": [common::cpu()],
             "connections_per_thread": 1,
             "max_pending_per_connection": 4,
             "target": target,
@@ -747,7 +749,7 @@ fn stalled_closed_loop_masstree_sending_zero_measurement_requests_never_passes()
             },
             "traffic_groups": [{
                 "name": "mt",
-                "threads": [0],
+                "threads": [common::cpu()],
                 "connections_per_thread": 1,
                 "max_pending_per_connection": 1,
                 "target": target,
@@ -804,7 +806,7 @@ fn stalled_closed_loop_masstree_sending_zero_measurement_requests_never_passes()
             },
             "traffic_groups": [{
                 "name": "mt",
-                "threads": [0],
+                "threads": [common::cpu()],
                 "connections_per_thread": 1,
                 "max_pending_per_connection": 1,
                 "target": target,

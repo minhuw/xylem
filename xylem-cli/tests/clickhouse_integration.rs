@@ -21,7 +21,7 @@ fn profile(
     serde_json::json!({
         "experiment": { "name": "clickhouse", "duration": duration, "seed": 1 },
         "traffic_groups": [{
-            "name": "clickhouse", "threads": [0], "connections_per_thread": connections,
+            "name": "clickhouse", "threads": [common::cpu()], "connections_per_thread": connections,
             "max_pending_per_connection": 1, "target": target.to_string(),
             "transport": "tcp", "protocol": "clickhouse",
             "traffic_policy": { "type": "closed-loop" },
