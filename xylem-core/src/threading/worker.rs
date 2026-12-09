@@ -99,10 +99,7 @@ fn prepared_start(mut ticket: PreloadTicket) -> Option<u64> {
     ticket.arrive();
     loop {
         match ticket.poll() {
-            PreloadWait::Start(ns) => {
-                wait_until(ns);
-                return Some(ns);
-            }
+            PreloadWait::Start(ns) => return Some(ns),
             // Leave pending warmup replies with the transport for the receive loop.
             PreloadWait::Waiting => std::thread::sleep(Duration::from_micros(50)),
             PreloadWait::Abandoned => return None,
@@ -275,6 +272,9 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     window_closed_ns: Option<u64>,
     /// Cumulative ntcp counters bracketing this worker's load loop.
     ntcp_window: Option<(NtcpCounters, NtcpCounters)>,
+    /// The NIC port's TX counter read before the window opened (see
+    /// [`Self::read_nic_tx_start`]), until the read after the drain pairs it
+    nic_tx_start: Option<(u16, Option<u64>)>,
     /// How long after the last I/O polls do not wait, in nanoseconds; `None`
     /// (the default) lets every poll wait (see [`Self::set_busy_poll`])
     busy_poll_ns: Option<u64>,
@@ -422,6 +422,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             deferred: Vec::new(),
             window_closed_ns: None,
             ntcp_window: None,
+            nic_tx_start: None,
             busy_poll_ns: None,
             last_io_ns: 0,
             setup_timeout: DEFAULT_SETUP_TIMEOUT,
@@ -656,6 +657,10 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.pool.set_preloading(preload.is_some());
         self.anchor_schedules(start_ns);
         self.arm_setup_deadlines();
+        let warmup_ns = self.warmup.as_nanos().min(u64::MAX as u128) as u64;
+        if preload.is_none() && warmup_ns == 0 {
+            self.read_nic_tx_start();
+        }
         wait_until(start_ns);
         // Busy polling starts with the run
         self.last_io_ns = start_ns;
@@ -670,12 +675,14 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     return Ok(());
                 };
                 self.anchor_schedules(measure_ns);
+                if warmup_ns == 0 {
+                    self.read_nic_tx_start();
+                }
                 wait_until(measure_ns);
                 self.last_io_ns = measure_ns;
                 measure_ns
             }
         };
-        let warmup_ns = self.warmup.as_nanos().min(u64::MAX as u128) as u64;
         let measure_start_ns = if warmup_ns > 0 {
             let warmup_end_ns = start_ns.saturating_add(warmup_ns);
             self.warmup_responses = 0;
@@ -725,8 +732,13 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     self.pool.close_all()?;
                     return Ok(());
                 };
+                self.read_nic_tx_start();
+                wait_until(ns);
                 ns
             } else {
+                // The window opens as warmup ends, so this read delays its
+                // first sends
+                self.read_nic_tx_start();
                 warmup_end_ns
             }
         } else {
@@ -846,6 +858,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         // TX timestamps of those that came first
         self.drain_responses()?;
         self.pool.poll_tx_timestamps()?;
+        self.read_nic_tx_end();
         self.pool.give_up_deferred();
         self.record_deferred();
         self.check_setup_done()?;
@@ -857,6 +870,30 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.pool.close_all()?;
 
         Ok(())
+    }
+
+    /// Read the NIC port's TX counter for the window's start, once every
+    /// thread is done with what precedes the window (connecting, preload or
+    /// warmup) and before this worker waits for the start they share
+    ///
+    /// The read can take milliseconds (see
+    /// [`ConnectionGroup::nic_tx_packets`]). A shared start is set shortly
+    /// in the future, so it runs while no request is due.
+    fn read_nic_tx_start(&mut self) {
+        self.nic_tx_start = self.pool.nic_tx_packets();
+    }
+
+    /// Read the NIC port's TX counter again once the window's responses
+    /// and TX timestamps are drained, and give both readings to the ntcp
+    /// window
+    fn read_nic_tx_end(&mut self) {
+        let (Some(start), Some((start_counters, end_counters))) =
+            (self.nic_tx_start.take(), &mut self.ntcp_window)
+        else {
+            return;
+        };
+        start_counters.dpdk_port_tx = Some(start);
+        end_counters.dpdk_port_tx = self.pool.nic_tx_packets();
     }
 
     fn bind_steady(&mut self) {
@@ -2044,6 +2081,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     }
 
     /// Take the ntcp snapshots from the start and end of the load loop.
+    ///
+    /// Their `dpdk_port_tx` readings, from the worker that publishes one, are
+    /// from before the window opened and after its responses drained.
     pub fn take_ntcp_window(&mut self) -> Option<(NtcpCounters, NtcpCounters)> {
         self.ntcp_window.take()
     }
@@ -6048,6 +6088,84 @@ mod tests {
             "on_end must fire before connections close"
         );
         assert!(io.lock().unwrap().closed, "connections must close after idle_hold completes");
+    }
+
+    #[test]
+    fn nic_port_tx_is_read_before_the_window_opens_and_after_its_drain() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // (preload requests, warmup, sends before the window, sends in it):
+        // each way into the window
+        let cases = [
+            (0, Duration::ZERO, 0, 1),
+            (1, Duration::ZERO, 1, 1),
+            // The warmup request stays pending through the window
+            (0, Duration::from_millis(10), 1, 0),
+        ];
+        for (preload, warmup, before, during) in cases {
+            let case = format!("preload {preload}, warmup {warmup:?}");
+            let factory = FakeFactory::default();
+            {
+                let mut io = factory.0.lock().unwrap();
+                io.ntcp = true;
+                io.nic_tx_port = Some(3);
+                if preload > 0 {
+                    io.responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
+                }
+            }
+            let mut worker =
+                fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+            worker.protocols.get_mut(&0).unwrap().preload = preload;
+            worker.config.duration = Duration::from_millis(10);
+            worker.config.drain_timeout = Duration::from_secs(5);
+            worker.set_warmup(warmup);
+            let start_hook_ns = Arc::new(AtomicU64::new(0));
+            let end_hook_ns = Arc::new(AtomicU64::new(0));
+            let hook = MeasurementHook::new(
+                1,
+                {
+                    let start_hook_ns = Arc::clone(&start_hook_ns);
+                    move || {
+                        start_hook_ns.store(timing::time_ns(), Ordering::SeqCst);
+                        Ok(())
+                    }
+                },
+                {
+                    let end_hook_ns = Arc::clone(&end_hook_ns);
+                    let io = Arc::clone(&factory.0);
+                    // The request still pending gets its reply in the drain
+                    move || {
+                        end_hook_ns.store(timing::time_ns(), Ordering::SeqCst);
+                        let mut io = io.lock().unwrap();
+                        let reply = io.sent.last().unwrap()[..8].to_vec();
+                        io.responses.push_back(Ok(reply));
+                    }
+                },
+            );
+            worker.set_measurement_hook(Some(Arc::new(hook)));
+            // A start shortly in the future, as the start gate sets it
+            worker.run_at(timing::time_ns() + 5_000_000).unwrap();
+
+            let io = factory.0.lock().unwrap();
+            let [first, last] = io.nic_tx_reads[..] else {
+                panic!("{case}: reads {:?}", io.nic_tx_reads);
+            };
+            assert_eq!(first.sent, before, "{case}");
+            assert!(first.at_ns < start_hook_ns.load(Ordering::SeqCst), "{case}");
+            if warmup.is_zero() {
+                // Read while waiting for the window's start; after a warmup
+                // without a shared start the window opens as warmup ends
+                assert!(first.at_ns < worker.stats.experiment_start_ns(), "{case}");
+            }
+            assert!(last.at_ns > end_hook_ns.load(Ordering::SeqCst), "{case}");
+            assert_eq!(last.responses, 0, "{case}: the drain received the last reply");
+            assert_eq!(last.tx_polls, io.tx_polls, "{case}: TX timestamps were polled first");
+            assert_eq!(last.sent - first.sent, during, "{case}");
+            assert_eq!(worker.stats.request_counts_global().timed_out, 0, "{case}");
+            let (start, end) = worker.take_ntcp_window().unwrap();
+            assert_eq!(start.dpdk_port_tx, Some((3, Some(first.sent as u64))), "{case}");
+            assert_eq!(end.dpdk_port_tx, Some((3, Some(last.sent as u64))), "{case}");
+        }
     }
 
     #[test]

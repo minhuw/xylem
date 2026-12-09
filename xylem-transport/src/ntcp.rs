@@ -1012,14 +1012,6 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     #[cold]
     fn snapshot_counters(&self) -> NtcpCounters {
         let stats = self.network.fast_path_stats();
-        let dpdk_port_tx = self.network.backend().nic_tx_packets().map(|(port, sample)| {
-            let packets = sample.inspect_err(|e| {
-                if e.kind() != io::ErrorKind::Unsupported {
-                    tracing::warn!("ntcp DPDK: reading TX packets for port {port}: {e}");
-                }
-            });
-            (port, packets.ok())
-        });
         NtcpCounters {
             fast_path_supported: self.network.fast_path_supported(),
             fast_path_active: self.network.fast_path_active_flows() != 0,
@@ -1055,7 +1047,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
                 ("tx_retx_ring_full", stats.tx_retx_ring_full),
             ]
             .into(),
-            dpdk_port_tx,
+            dpdk_port_tx: None,
         }
     }
 
@@ -1111,12 +1103,6 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         ] {
             for (name, count) in counts {
                 write!(line, " {prefix}{name}={count}").unwrap();
-            }
-        }
-        if let Some((port, packets)) = fast.dpdk_port_tx {
-            write!(line, " dpdk_port_id={port}").unwrap();
-            if let Some(packets) = packets {
-                write!(line, " dpdk_port_tx_packets={packets}").unwrap();
             }
         }
         line
@@ -1668,6 +1654,18 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         Some(self.snapshot_counters())
     }
 
+    #[cold]
+    fn nic_tx_packets(&self) -> Option<(u16, Option<u64>)> {
+        self.network.backend().nic_tx_packets().map(|(port, sample)| {
+            let packets = sample.inspect_err(|e| {
+                if e.kind() != io::ErrorKind::Unsupported {
+                    tracing::warn!("ntcp DPDK: reading TX packets for port {port}: {e}");
+                }
+            });
+            (port, packets.ok())
+        })
+    }
+
     fn close_linger_timeouts(&self) -> Option<u64> {
         Some(self.close_linger_timeouts)
     }
@@ -2026,8 +2024,9 @@ mod tests {
 
     /// A link end like a DPDK queue: no file descriptor to sleep on, and a
     /// simulated NIC that stamps every received packet with its own clock
-    /// (80 MHz, from an arbitrary origin)
-    struct NicWire(Wire);
+    /// (80 MHz, from an arbitrary origin), and whose port TX counter
+    /// counts its reads in the second field
+    struct NicWire(Wire, Arc<AtomicUsize>);
 
     const NIC_CLOCK: ClockDescriptor = ClockDescriptor {
         domain: ntcp_io::ClockDomain::Device(7),
@@ -2074,6 +2073,7 @@ mod tests {
 
     impl NtcpBackend for NicWire {
         fn nic_tx_packets(&self) -> Option<(u16, io::Result<u64>)> {
+            self.1.fetch_add(1, Ordering::Relaxed);
             Some((7, Ok(1234)))
         }
         fn wait_fd(&self) -> Option<RawFd> {
@@ -3130,7 +3130,7 @@ mod tests {
     fn nic_timestamps_split_the_round_trip() {
         let (a, b) = link();
         let _server = EchoServer::start(b, true, ServerClose::OnEof);
-        let mut group = NtcpConnectionGroup::new(nic_config(), NicWire(a)).unwrap();
+        let mut group = NtcpConnectionGroup::new(nic_config(), NicWire(a, Arc::default())).unwrap();
         group.enable_nic_timestamps().unwrap();
         let id = group.add_connection(&server_addr()).unwrap();
 
@@ -3170,7 +3170,8 @@ mod tests {
     #[test]
     fn nic_timestamps_need_records_and_a_device_clock() {
         let (a, _b) = link();
-        let mut group = NtcpConnectionGroup::new(network_config(CLIENT), NicWire(a)).unwrap();
+        let mut group =
+            NtcpConnectionGroup::new(network_config(CLIENT), NicWire(a, Arc::default())).unwrap();
         let err = group.enable_nic_timestamps().unwrap_err();
         assert!(matches!(&err, Error::Config(m) if m.contains("rx_timestamp_ranges")), "{err}");
 
@@ -3185,7 +3186,8 @@ mod tests {
     fn busy_polled_backend_waits_for_its_timeout() {
         let (a, b) = link();
         let _server = EchoServer::start(b, true, ServerClose::OnEof);
-        let mut group = NtcpConnectionGroup::new(network_config(CLIENT), NicWire(a)).unwrap();
+        let mut group =
+            NtcpConnectionGroup::new(network_config(CLIENT), NicWire(a, Arc::default())).unwrap();
         let id = group.add_connection(&server_addr()).unwrap();
         let mut ready = Vec::new();
         let started = Instant::now();
@@ -3335,6 +3337,7 @@ mod tests {
         for r in FastPathGraduateRejectReason::ALL {
             assert_eq!(counts[format!("graduate_reject_{}", r.name()).as_str()], "0");
         }
+        assert!(!counts.contains_key("dpdk_port_id"));
         assert!(!counts.contains_key("dpdk_port_tx_packets"));
     }
 
@@ -3342,7 +3345,10 @@ mod tests {
     fn native_write_admissions_and_device_packets_are_independent() {
         let (a, b) = link();
         let _server = EchoServer::start(b, true, ServerClose::OnEof);
-        let mut group = NtcpConnectionGroup::new(network_config(CLIENT), NicWire(a)).unwrap();
+        let nic_reads = Arc::new(AtomicUsize::new(0));
+        let mut group =
+            NtcpConnectionGroup::new(network_config(CLIENT), NicWire(a, Arc::clone(&nic_reads)))
+                .unwrap();
         let id = group.add_connection(&server_addr()).unwrap();
         group.send(id, b"").unwrap();
         assert_eq!(group.ntcp_counters().unwrap().tx_accepted_writes, 0);
@@ -3356,9 +3362,15 @@ mod tests {
         assert_eq!(counters.graduations, stats.graduations);
         assert_eq!(counters.tx_accepted_writes, 2);
         assert_eq!(counters.tx_fast_writes, 0);
-        assert_eq!(counters.dpdk_port_tx, Some((7, Some(1234))));
-        assert!(group.poll_counter_line().ends_with(" dpdk_port_id=7 dpdk_port_tx_packets=1234"));
         assert_eq!(recv_exact(&mut group, id, 11), b"firstsecond");
+        // Neither the window snapshot nor the periodic counter line reads
+        // the port counter; only its own call does
+        assert_eq!(counters.dpdk_port_tx, None);
+        let line = group.poll_counter_line();
+        assert!(!line.contains("dpdk_port"), "{line}");
+        assert_eq!(nic_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(group.nic_tx_packets(), Some((7, Some(1234))));
+        assert_eq!(nic_reads.load(Ordering::Relaxed), 1);
         group.close_all().unwrap();
     }
 

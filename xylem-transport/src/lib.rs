@@ -248,6 +248,10 @@ pub struct NtcpCounters {
     pub native_fallbacks: std::collections::BTreeMap<&'static str, u64>,
     /// Whole-port device counter from its publishing worker. A failed read
     /// retains the port ID and leaves the value unavailable.
+    ///
+    /// [`ConnectionGroup::ntcp_counters`] leaves it `None`: the worker reads
+    /// it with [`ConnectionGroup::nic_tx_packets`] outside the measured
+    /// window and fills it in.
     pub dpdk_port_tx: Option<(u16, Option<u64>)>,
 }
 
@@ -453,6 +457,16 @@ pub trait ConnectionGroup {
 
     /// Cumulative counters at a measurement boundary, for an ntcp worker.
     fn ntcp_counters(&self) -> Option<NtcpCounters> {
+        None
+    }
+
+    /// Cumulative TX packets of the whole NIC port, for the worker that
+    /// publishes them (see [`NtcpCounters::dpdk_port_tx`]); `None` for the
+    /// others. A failed read keeps the port and leaves the value `None`.
+    ///
+    /// The read can block the thread for milliseconds (mlx5 queries its NIC
+    /// firmware), so call it only while no request is due or in flight.
+    fn nic_tx_packets(&self) -> Option<(u16, Option<u64>)> {
         None
     }
 

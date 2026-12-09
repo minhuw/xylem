@@ -1829,6 +1829,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         self.group.ntcp_counters()
     }
 
+    /// See [`ConnectionGroup::nic_tx_packets`].
+    pub fn nic_tx_packets(&self) -> Option<(u16, Option<u64>)> {
+        self.group.nic_tx_packets()
+    }
+
     /// See [`ConnectionGroup::close_linger_timeouts`].
     pub(crate) fn close_linger_timeouts(&self) -> Option<u64> {
         self.group.close_linger_timeouts()
@@ -4695,6 +4700,23 @@ pub(crate) mod test_support {
         pub transport_info: HashMap<usize, xylem_transport::ConnectionTransportInfo>,
         /// Log of `transport_info` queries
         pub transport_info_queries: Vec<usize>,
+        /// Report ntcp counters (their defaults) at the window's edges
+        pub ntcp: bool,
+        /// Publish this NIC port's TX counter: the sends made so far
+        pub nic_tx_port: Option<u16>,
+        /// Log of `nic_tx_packets` reads
+        pub nic_tx_reads: Vec<NicTxRead>,
+    }
+
+    /// What the fake looked like at a `nic_tx_packets` read
+    #[derive(Debug, Clone, Copy)]
+    pub struct NicTxRead {
+        /// When it was read (`timing::time_ns`)
+        pub at_ns: u64,
+        pub sent: usize,
+        /// Responses queued but not yet received
+        pub responses: usize,
+        pub tx_polls: usize,
     }
 
     impl Default for FakeIo {
@@ -4734,6 +4756,9 @@ pub(crate) mod test_support {
                 tx_polls_for: Vec::new(),
                 transport_info: HashMap::new(),
                 transport_info_queries: Vec::new(),
+                ntcp: false,
+                nic_tx_port: None,
+                nic_tx_reads: Vec::new(),
             }
         }
     }
@@ -4989,6 +5014,23 @@ pub(crate) mod test_support {
             let mut io = self.io.lock().unwrap();
             io.transport_info_queries.push(conn_id);
             io.transport_info.get(&conn_id).copied()
+        }
+
+        fn ntcp_counters(&self) -> Option<xylem_transport::NtcpCounters> {
+            self.io.lock().unwrap().ntcp.then(Default::default)
+        }
+
+        fn nic_tx_packets(&self) -> Option<(u16, Option<u64>)> {
+            let mut io = self.io.lock().unwrap();
+            let port = io.nic_tx_port?;
+            let read = NicTxRead {
+                at_ns: crate::timing::time_ns(),
+                sent: io.sent.len(),
+                responses: io.responses.len(),
+                tx_polls: io.tx_polls,
+            };
+            io.nic_tx_reads.push(read);
+            Some((port, Some(io.sent.len() as u64)))
         }
 
         fn len(&self) -> usize {
