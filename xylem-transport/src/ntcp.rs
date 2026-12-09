@@ -1053,7 +1053,11 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
 
     #[cold]
     fn poll_counter_line(&self) -> String {
-        let c = self.network.counters();
+        // Every field printed is a stack counter: skip the device counters'
+        // port-wide read (rte_eth_stats, mlx5 imissed by system call), which
+        // every worker would otherwise make once a second; close_all reports
+        // the device counters
+        let c = self.network.stack_counters();
         let epoch_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(d) => d.as_millis() as i128,
             Err(e) => -(e.duration().as_millis() as i128),
