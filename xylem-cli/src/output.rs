@@ -375,7 +375,7 @@ impl From<WorkerSendLagSummary> for WorkerSendLag {
     }
 }
 
-/// ntcp counter deltas over one worker's measured load loop.
+/// ntcp boundary samples and counter deltas for one worker's measured load loop.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NtcpWindow {
     // Older reports also recorded `false` for a supported fast path disabled by configuration.
@@ -387,6 +387,21 @@ pub struct NtcpWindow {
     pub fast_path_supported_end: bool,
     #[serde(alias = "rpc_fast_active_end")]
     pub fast_path_active_end: bool,
+    // Reports predating flow telemetry have no boundary counts or graduation total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_flows_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_flows_end: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_pending_flows_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_pending_flows_end: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graduations: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exits: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub graduate_rejects: BTreeMap<String, u64>,
     pub tx_accepted_writes: u64,
     pub tx_fast_writes: u64,
     pub tx_fast_wire_packets: u64,
@@ -422,6 +437,13 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
             fast_path_active_start: start.fast_path_active,
             fast_path_supported_end: end.fast_path_supported,
             fast_path_active_end: end.fast_path_active,
+            active_flows_start: Some(start.active_flows),
+            active_flows_end: Some(end.active_flows),
+            sync_pending_flows_start: Some(start.sync_pending_flows),
+            sync_pending_flows_end: Some(end.sync_pending_flows),
+            graduations: Some(end.graduations - start.graduations),
+            exits: deltas(start.exits, end.exits),
+            graduate_rejects: deltas(start.graduate_rejects, end.graduate_rejects),
             tx_accepted_writes,
             tx_fast_writes,
             tx_fast_wire_packets: end.tx_fast_wire_packets - start.tx_fast_wire_packets,
@@ -1466,27 +1488,66 @@ mod ntcp_window_tests {
             assert_eq!(counters["fast_path_supported_end"], enabled);
             assert_eq!(counters["fast_path_active_end"], enabled);
             assert!(!counters.as_object().unwrap().keys().any(|key| key.starts_with("rpc_")));
+            for field in [
+                "active_flows_start",
+                "active_flows_end",
+                "sync_pending_flows_start",
+                "sync_pending_flows_end",
+                "graduations",
+                "exits",
+                "graduate_rejects",
+            ] {
+                assert!(counters.get(field).is_none(), "unexpected historical field {field}");
+            }
             assert_eq!(serde_json::from_value::<WorkerThread>(json).unwrap(), worker);
         }
     }
 
     #[test]
     fn ntcp_window_uses_admissions_and_independent_port_samples() {
-        let sample = |accepted, fast_writes, packets, fallback, active, port| NtcpCounters {
+        let start = || NtcpCounters {
             fast_path_supported: true,
-            fast_path_active: active,
-            tx_accepted_writes: accepted,
-            tx_fast_writes: fast_writes,
-            tx_fast_wire_packets: packets,
-            rx_fallbacks: [("duplicate_ack", fallback)].into(),
-            tx_fallbacks: [("retx_ring_full", fallback)].into(),
-            native_fallbacks: [("tx_retx_ring_full", fallback)].into(),
-            dpdk_port_tx: Some((3, port)),
+            fast_path_active: true,
+            active_flows: 3,
+            sync_pending_flows: 2,
+            graduations: 10,
+            exits: [("rx_fallback", 7)].into(),
+            graduate_rejects: [("write_waiting", 4)].into(),
+            tx_accepted_writes: 30,
+            tx_fast_writes: 8,
+            tx_fast_wire_packets: 5,
+            rx_fallbacks: [("duplicate_ack", 2)].into(),
+            tx_fallbacks: [("retx_ring_full", 2)].into(),
+            native_fallbacks: [("tx_retx_ring_full", 2)].into(),
+            dpdk_port_tx: Some((3, Some(400))),
         };
-        let start = || sample(30, 8, 5, 2, false, Some(400));
-        let report = NtcpWindow::from((start(), sample(40, 12, 6, 5, true, Some(412))));
+        let end = NtcpCounters {
+            fast_path_supported: true,
+            fast_path_active: false,
+            active_flows: 0,
+            sync_pending_flows: 0,
+            graduations: 12,
+            exits: [("rx_fallback", 12)].into(),
+            graduate_rejects: [("write_waiting", 5)].into(),
+            tx_accepted_writes: 40,
+            tx_fast_writes: 12,
+            tx_fast_wire_packets: 6,
+            rx_fallbacks: [("duplicate_ack", 5)].into(),
+            tx_fallbacks: [("retx_ring_full", 5)].into(),
+            native_fallbacks: [("tx_retx_ring_full", 5)].into(),
+            dpdk_port_tx: Some((3, Some(412))),
+        };
+        let report = NtcpWindow::from((start(), end));
         assert!(report.fast_path_supported_start && report.fast_path_supported_end);
-        assert!(!report.fast_path_active_start && report.fast_path_active_end);
+        assert!(report.fast_path_active_start && !report.fast_path_active_end);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["active_flows_start"], 3);
+        assert_eq!(json["active_flows_end"], 0);
+        assert_eq!(json["sync_pending_flows_start"], 2);
+        assert_eq!(json["sync_pending_flows_end"], 0);
+        assert_eq!(json["graduations"], 2);
+        assert_eq!(json["exits"]["rx_fallback"], 5);
+        assert_eq!(json["graduate_rejects"]["write_waiting"], 1);
         assert_eq!(
             (report.tx_fast_writes, report.tx_accepted_writes, report.tx_fast_wire_packets),
             (4, 10, 1)
@@ -1499,8 +1560,14 @@ mod ntcp_window_tests {
         let idle = serde_json::to_value(NtcpWindow::from((start(), start()))).unwrap();
         assert_eq!(idle["tx_fast_write_fraction"], JsonValue::Null);
         assert_eq!(idle["dpdk_port_tx_packets"], 0);
+        assert_eq!(idle["graduations"], 0);
+        assert_eq!(idle["exits"]["rx_fallback"], 0);
+        assert_eq!(idle["graduate_rejects"]["write_waiting"], 0);
         for unavailable in [None, Some(1)] {
-            let end = sample(30, 8, 5, 2, true, unavailable);
+            let end = NtcpCounters {
+                dpdk_port_tx: Some((3, unavailable)),
+                ..start()
+            };
             assert_eq!(NtcpWindow::from((start(), end)).dpdk_port_tx_packets, None);
         }
     }

@@ -48,11 +48,11 @@ use crate::{
 use ntcp_io::{ClockDescriptor, PacketIo};
 use ntcp_io_dpdk::{bracketed_reading, ClockCalibration};
 use ntcp_native::{
-    BlockReason, CloseReason, ConnId, Counters, DriveReport, Event, FastPathRxFallbackReason,
-    FastPathTxFallbackReason, IcmpOutputCounters, Network, NetworkConfig, ReadOutcome,
-    RxReadTimestamps, SharedNeighbors, State, TimestampClock, TimestampEvent, TxTimestampEvent,
-    TxTimestampOutcome, TxTimestampRequest, TxTimestampSource, TxTimestampStage, WorkBudget,
-    WriteOptions,
+    BlockReason, CloseReason, ConnId, Counters, DriveReport, Event, FastPathExitReason,
+    FastPathGraduateRejectReason, FastPathRxFallbackReason, FastPathTxFallbackReason,
+    IcmpOutputCounters, Network, NetworkConfig, ReadOutcome, RxReadTimestamps, SharedNeighbors,
+    State, TimestampClock, TimestampEvent, TxTimestampEvent, TxTimestampOutcome,
+    TxTimestampRequest, TxTimestampSource, TxTimestampStage, WorkBudget, WriteOptions,
 };
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -1022,7 +1022,18 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         });
         NtcpCounters {
             fast_path_supported: self.network.fast_path_supported(),
-            fast_path_active: self.network.fast_path_active(),
+            fast_path_active: self.network.fast_path_active_flows() != 0,
+            active_flows: stats.active_flows,
+            sync_pending_flows: stats.sync_pending_flows,
+            graduations: stats.graduations,
+            exits: FastPathExitReason::ALL
+                .into_iter()
+                .map(|r| (r.name(), stats.exit_count(r)))
+                .collect(),
+            graduate_rejects: FastPathGraduateRejectReason::ALL
+                .into_iter()
+                .map(|r| (r.name(), stats.graduate_reject_count(r)))
+                .collect(),
             tx_accepted_writes: self.tx_accepted_writes,
             tx_fast_writes: stats.tx_fast_writes,
             tx_fast_wire_packets: stats.tx_fast_wire_packets,
@@ -1079,18 +1090,24 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         write!(
             line,
             " fast_path_supported={} fast_path_active={} tx_accepted_writes={} \
-            tx_fast_writes={} tx_fast_wire_packets={}",
+            tx_fast_writes={} tx_fast_wire_packets={} active_flows={} sync_pending_flows={} \
+            graduations={}",
             fast.fast_path_supported,
             fast.fast_path_active,
             fast.tx_accepted_writes,
             fast.tx_fast_writes,
-            fast.tx_fast_wire_packets
+            fast.tx_fast_wire_packets,
+            fast.active_flows,
+            fast.sync_pending_flows,
+            fast.graduations,
         )
         .unwrap();
         for (prefix, counts) in [
             ("rx_fallback_", fast.rx_fallbacks),
             ("tx_fallback_", fast.tx_fallbacks),
             ("", fast.native_fallbacks),
+            ("exit_", fast.exits),
+            ("graduate_reject_", fast.graduate_rejects),
         ] {
             for (name, count) in counts {
                 write!(line, " {prefix}{name}={count}").unwrap();
@@ -3290,6 +3307,9 @@ mod tests {
             assert_eq!(counts[key], "false");
         }
         for key in [
+            "active_flows",
+            "sync_pending_flows",
+            "graduations",
             "tx_fast_writes",
             "tx_fast_wire_packets",
             "tx_accepted_writes",
@@ -3309,6 +3329,12 @@ mod tests {
         for r in FastPathTxFallbackReason::ALL {
             assert_eq!(counts[format!("tx_fallback_{}", r.name()).as_str()], "0");
         }
+        for r in FastPathExitReason::ALL {
+            assert_eq!(counts[format!("exit_{}", r.name()).as_str()], "0");
+        }
+        for r in FastPathGraduateRejectReason::ALL {
+            assert_eq!(counts[format!("graduate_reject_{}", r.name()).as_str()], "0");
+        }
         assert!(!counts.contains_key("dpdk_port_tx_packets"));
     }
 
@@ -3323,6 +3349,11 @@ mod tests {
         group.send(id, b"first").unwrap();
         assert_eq!(group.try_send(id, b"second").unwrap().accepted, 6);
         let counters = group.ntcp_counters().unwrap();
+        let stats = group.network.fast_path_stats();
+        assert_eq!(counters.fast_path_active, group.network.fast_path_active_flows() != 0);
+        assert_eq!(counters.active_flows, stats.active_flows);
+        assert_eq!(counters.sync_pending_flows, stats.sync_pending_flows);
+        assert_eq!(counters.graduations, stats.graduations);
         assert_eq!(counters.tx_accepted_writes, 2);
         assert_eq!(counters.tx_fast_writes, 0);
         assert_eq!(counters.dpdk_port_tx, Some((7, Some(1234))));

@@ -224,11 +224,19 @@ pub struct ClockCalibrationReport {
     pub unconverted: u64,
 }
 
-/// One cumulative snapshot of a worker's ntcp network and its optional port counter.
+/// A snapshot of a worker's ntcp network gauges, cumulative counters, and optional port counter.
 #[derive(Debug, Default)]
 pub struct NtcpCounters {
     pub fast_path_supported: bool,
     pub fast_path_active: bool,
+    /// Connections currently armed for the fast path.
+    pub active_flows: u32,
+    /// Connections currently waiting for memory to synchronize fast-path state.
+    pub sync_pending_flows: u32,
+    /// Cumulative entries into the fast path, including re-graduations.
+    pub graduations: u64,
+    pub exits: std::collections::BTreeMap<&'static str, u64>,
+    pub graduate_rejects: std::collections::BTreeMap<&'static str, u64>,
     /// Calls to `Network::try_write` that accepted at least one byte.
     pub tx_accepted_writes: u64,
     /// Of those calls, writes accepted by ntcp's buffered fast entry.

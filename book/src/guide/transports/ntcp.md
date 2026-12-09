@@ -162,7 +162,7 @@ Validation requires the `[ntcp]` section whenever a group uses ntcp, and checks 
 xylem -P profile.toml --set ntcp.counters_interval_ms=1000 >xylem.log 2>&1
 ```
 
-At the default `info` log level, each worker's first serviced poll logs a baseline. Subsequent polls log cumulative `ntcp_counters` snapshots, including during a long poll when the stack runs again. A sleeping worker can leave a longer interval. Difference successive lines with the same `thread` and `local_ip` in one run. Use `monotonic_ns` for elapsed time and `epoch_ms` (Unix milliseconds) to align with server logs. For the measured window, use intervals wholly inside `experiment.actual_load_loop_start_unix_us` and `experiment.actual_load_loop_end_unix_us` in the JSON results (Unix microseconds). Track startup, warmup and post-load drain separately.
+At the default `info` log level, each worker's first serviced poll logs a baseline. Subsequent polls log `ntcp_counters` snapshots, including during a long poll when the stack runs again. A sleeping worker can leave a longer interval. For interval counts, subtract each cumulative counter's previous value on the same `thread` and `local_ip` in one run. Use `monotonic_ns` for elapsed time and `epoch_ms` (Unix milliseconds) to align with server logs. For the measured window, use intervals wholly inside `experiment.actual_load_loop_start_unix_us` and `experiment.actual_load_loop_end_unix_us` in the JSON results (Unix microseconds). Track startup, warmup and post-load drain separately.
 
 | Counter | What it counts |
 |---------|----------------|
@@ -178,11 +178,13 @@ For a per-frame retransmission ratio, sum each worker's interval increase in `re
 
 ### TCP fast-path counters
 
-Each `ntcp_counters` line also reports cumulative TCP fast-path counts. Final JSON always includes `worker_threads[].ntcp_counters` for an ntcp worker, even when periodic logging is off. Its counts are **end minus start** for that worker's measured load loop, after warmup and before response drain. The worker owns one network across all its connections and traffic groups.
+Each `ntcp_counters` line also samples TCP fast-path state and cumulative events. Final JSON includes `worker_threads[].ntcp_counters` for every ntcp worker, even when periodic logging is off. The worker samples its network after warmup and before response drain. JSON preserves the flags and flow counts at both boundaries with `_start` and `_end` suffixes. For event counters and each entry in a reason map, JSON reports **end minus start** over the measured load loop. The worker owns one network across all its connections and traffic groups.
 
 | Field | Meaning |
 |-------|---------|
-| `fast_path_supported`, `fast_path_active` | `fast_path_supported` reports whether the network supports the TCP fast path. Support requires a burst-capable IPv4 Ethernet backend with RX timestamp ranges off. `fast_path_active` reports whether burst mode is engaged at the sample. JSON records both flags at the load-loop boundaries with `_start` and `_end` suffixes. Use the write counters below to count admissions during the interval. |
+| `fast_path_supported`, `fast_path_active` | `fast_path_supported` reports whether the network supports the TCP fast path. Support requires a burst-capable IPv4 Ethernet backend with RX timestamp ranges off. `fast_path_active` is true when at least one flow is eligible for the fast path at the sample. Older releases reported the network's burst mode in this flag. |
+| `active_flows`, `sync_pending_flows` | Read these gauges directly at each sample. They count flows eligible for the fast path and flows waiting for memory to synchronize state, respectively. Either can fall to zero. |
+| `graduations`, `exits`, `graduate_rejects` | Entries into the fast path, exits by reason, and rejected entry attempts by reason. A flow can enter more than once. In periodic logs, difference `graduations` and each `exit_{reason}` and `graduate_reject_{reason}` counter separately. The JSON reason maps include zeroes. |
 | `tx_accepted_writes` | Native scalar `Network::try_write` calls that accepted one or more bytes. A short positive receipt counts once. A retry counts only if it accepts bytes. Requests can share a write, and a single request can require several writes. |
 | `tx_fast_writes` | Of those calls, writes accepted by ntcp's buffered fast entry. On xylem's scalar API each fast acceptance takes the whole slice and increments this count once. Later transmission can still fall back. |
 | `tx_fast_write_fraction` | JSON fraction of accepted calls admitted by the fast entry, `tx_fast_writes / tx_accepted_writes`, or `null` for zero accepted writes. To combine workers, sum each count across their windows before dividing. |
