@@ -846,6 +846,8 @@ fn run_nvme_memif_case(
         assert!(counters["tx_fallbacks"][reason.name()].is_u64());
     }
     assert!(counters["native_fallbacks"]["rx_native_non_fast"].is_u64());
+    assert!(counters["tcp"]["out_segments"].as_u64().unwrap() > 0, "{counters}");
+    assert!(counters["tcp"]["retransmitted_segments"].is_u64(), "{counters}");
     let requests = &json["global"]["requests"];
     let completed = requests["completed"].as_u64().expect("completed count");
     let errors = requests["errors"].as_u64().expect("errors count");

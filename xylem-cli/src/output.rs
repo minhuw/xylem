@@ -416,6 +416,11 @@ pub struct NtcpWindow {
     /// reason; only the reasons that counted any
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub drops: BTreeMap<String, u64>,
+    /// The stack's TCP segments sent, retransmits, timeouts, loss probes and
+    /// recoveries during the window, by counter name, including zero.
+    /// Reports predating them have none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tcp: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dpdk_port_id: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -459,6 +464,7 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
             tx_fallbacks: deltas(start.tx_fallbacks, end.tx_fallbacks),
             native_fallbacks: deltas(start.native_fallbacks, end.native_fallbacks),
             drops: deltas(start.drops, end.drops).into_iter().filter(|&(_, n)| n > 0).collect(),
+            tcp: deltas(start.tcp, end.tcp),
             dpdk_port_id,
             dpdk_port_tx_packets,
         }
@@ -1518,6 +1524,7 @@ mod ntcp_window_tests {
                 "graduations",
                 "exits",
                 "graduate_rejects",
+                "tcp",
             ] {
                 assert!(counters.get(field).is_none(), "unexpected historical field {field}");
             }
@@ -1542,6 +1549,18 @@ mod ntcp_window_tests {
             tx_fallbacks: [("retx_ring_full", 2)].into(),
             native_fallbacks: [("tx_retx_ring_full", 2)].into(),
             drops: [("FAST_PATH_SYNC_PENDING", 1), ("TCP_OLD_DATA", 4)].into(),
+            tcp: [
+                ("out_segments", 900),
+                ("retransmitted_segments", 20),
+                ("timeout_retransmitted_segments", 6),
+                ("timeouts", 5),
+                ("loss_probes", 4),
+                ("loss_probe_recoveries", 3),
+                ("sack_recoveries", 2),
+                ("reno_recoveries", 1),
+                ("dsack_received", 7),
+            ]
+            .into(),
             dpdk_port_tx: Some((3, Some(400))),
         };
         let end = NtcpCounters {
@@ -1559,6 +1578,18 @@ mod ntcp_window_tests {
             tx_fallbacks: [("retx_ring_full", 5)].into(),
             native_fallbacks: [("tx_retx_ring_full", 5)].into(),
             drops: [("FAST_PATH_SYNC_PENDING", 3), ("TCP_OLD_DATA", 4)].into(),
+            tcp: [
+                ("out_segments", 1000),
+                ("retransmitted_segments", 29),
+                ("timeout_retransmitted_segments", 9),
+                ("timeouts", 7),
+                ("loss_probes", 8),
+                ("loss_probe_recoveries", 5),
+                ("sack_recoveries", 3),
+                ("reno_recoveries", 2),
+                ("dsack_received", 7),
+            ]
+            .into(),
             dpdk_port_tx: Some((3, Some(412))),
         };
         let report = NtcpWindow::from((start(), end));
@@ -1583,8 +1614,25 @@ mod ntcp_window_tests {
         assert_eq!(report.dpdk_port_tx_packets, Some(12));
         // Only the reasons that counted during the window
         assert_eq!(json["drops"], serde_json::json!({ "FAST_PATH_SYNC_PENDING": 2 }));
+        // Every stack count, including those that did not move
+        assert_eq!(
+            json["tcp"],
+            serde_json::json!({
+                "out_segments": 100,
+                "retransmitted_segments": 9,
+                "timeout_retransmitted_segments": 3,
+                "timeouts": 2,
+                "loss_probes": 4,
+                "loss_probe_recoveries": 2,
+                "sack_recoveries": 1,
+                "reno_recoveries": 1,
+                "dsack_received": 0
+            })
+        );
         let idle = serde_json::to_value(NtcpWindow::from((start(), start()))).unwrap();
         assert!(idle.get("drops").is_none(), "{idle}");
+        assert_eq!(idle["tcp"].as_object().unwrap().len(), 9, "{idle}");
+        assert!(idle["tcp"].as_object().unwrap().values().all(|n| n == 0), "{idle}");
         assert_eq!(idle["tx_fast_write_fraction"], JsonValue::Null);
         assert_eq!(idle["dpdk_port_tx_packets"], 0);
         assert_eq!(idle["graduations"], 0);

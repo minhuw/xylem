@@ -1063,6 +1063,8 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     #[cold]
     fn snapshot_counters(&self) -> NtcpCounters {
         let stats = self.network.fast_path_stats();
+        // The stack's counts alone: `counters` would query the device
+        let stack = self.network.stack_counters();
         NtcpCounters {
             fast_path_supported: self.network.fast_path_supported(),
             fast_path_active: self.network.fast_path_active_flows() != 0,
@@ -1098,14 +1100,19 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
                 ("tx_retx_ring_full", stats.tx_retx_ring_full),
             ]
             .into(),
-            // The stack's counts alone: `counters` would query the device
-            drops: self
-                .network
-                .stack_counters()
-                .drops
-                .iter()
-                .map(|(reason, count)| (reason.name(), count))
-                .collect(),
+            drops: stack.drops.iter().map(|(reason, count)| (reason.name(), count)).collect(),
+            tcp: [
+                ("out_segments", stack.out_segments),
+                ("retransmitted_segments", stack.retransmitted_segments),
+                ("timeout_retransmitted_segments", stack.timeout_retransmitted_segments),
+                ("timeouts", stack.timeouts),
+                ("loss_probes", stack.loss_probes),
+                ("loss_probe_recoveries", stack.loss_probe_recoveries),
+                ("sack_recoveries", stack.sack_recoveries),
+                ("reno_recoveries", stack.reno_recoveries),
+                ("dsack_received", stack.dsack_received),
+            ]
+            .into(),
             dpdk_port_tx: None,
         }
     }
@@ -3864,6 +3871,47 @@ mod tests {
         assert_eq!(group.nic_tx_packets(), Some((7, Some(1234))));
         assert_eq!(nic_reads.load(Ordering::Relaxed), 1);
         group.close_all().unwrap();
+    }
+
+    #[test]
+    fn the_window_snapshot_counts_a_lost_requests_retransmits() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::OnEof);
+        let muted = Arc::new(AtomicBool::new(false));
+        let wire = MutedWire { wire: a, muted: muted.clone() };
+        let mut group = NtcpConnectionGroup::new(network_config(CLIENT), wire).unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        let before = group.ntcp_counters().unwrap().tcp;
+        muted.store(true, Ordering::Relaxed);
+        group.send(id, b"lost").unwrap();
+        let mut ready = Vec::new();
+        let started = Instant::now();
+        while group.network().stack_counters().retransmitted_segments
+            == before["retransmitted_segments"]
+        {
+            assert!(started.elapsed() < Duration::from_secs(5), "no retransmit");
+            group.poll(Duration::from_millis(10), &mut ready).unwrap();
+        }
+        // The snapshot carries each stack count the counter line prints
+        let tcp = group.ntcp_counters().unwrap().tcp;
+        let stack = group.network().stack_counters();
+        assert_eq!(
+            tcp,
+            [
+                ("out_segments", stack.out_segments),
+                ("retransmitted_segments", stack.retransmitted_segments),
+                ("timeout_retransmitted_segments", stack.timeout_retransmitted_segments),
+                ("timeouts", stack.timeouts),
+                ("loss_probes", stack.loss_probes),
+                ("loss_probe_recoveries", stack.loss_probe_recoveries),
+                ("sack_recoveries", stack.sack_recoveries),
+                ("reno_recoveries", stack.reno_recoveries),
+                ("dsack_received", stack.dsack_received),
+            ]
+            .into()
+        );
+        assert!(tcp["out_segments"] > before["out_segments"], "{before:?} {tcp:?}");
+        assert!(tcp["retransmitted_segments"] > before["retransmitted_segments"]);
     }
 
     #[test]

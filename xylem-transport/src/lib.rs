@@ -294,6 +294,10 @@ pub struct NtcpCounters {
     /// (`FAST_PATH_RX_REWIND`, ...), zero or not: the stack's own counts,
     /// read without the device counters' port-wide query
     pub drops: std::collections::BTreeMap<&'static str, u64>,
+    /// Cumulative stack TCP counts the periodic `ntcp_counters` line prints
+    /// (`out_segments`, `retransmitted_segments`, `timeouts`, ...), read
+    /// with `drops`
+    pub tcp: std::collections::BTreeMap<&'static str, u64>,
     /// Whole-port device counter from its publishing worker. A failed read
     /// retains the port ID and leaves the value unavailable.
     ///
