@@ -1452,6 +1452,21 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     }
 }
 
+/// A network's configuration for local address `local_address` on links of
+/// IP MTU `mtu`: Linux's TCP defaults ([`NetworkConfig::new`]) with the MSS
+/// the MTU allows, MTU less the IP and TCP base headers
+///
+/// ntcp offers the peer the MTU's MSS in its SYN, but caps what it sends at
+/// `tcp.connection.mss`, which `NetworkConfig::new` leaves at 1460 whatever
+/// the MTU: at MTU 9000 it would send 1448-byte segments (1460 less the
+/// timestamp option) to a peer that offered 8960.
+pub fn network_config(local_address: IpAddr, mtu: u32) -> NetworkConfig {
+    let headers = if local_address.is_ipv4() { 40 } else { 60 };
+    let mut config = NetworkConfig::new(local_address, mtu);
+    config.tcp.connection.mss = u16::try_from(mtu.saturating_sub(headers)).unwrap_or(u16::MAX);
+    config
+}
+
 /// The memory this host has for ntcp's buffers: `MemTotal` less the memory
 /// reserved for huge pages, which buffers never use (`/proc/meminfo`)
 pub fn host_buffer_memory() -> Result<usize> {
@@ -1988,7 +2003,7 @@ impl TransportFactory for NtcpTunFactory {
         let tun = ntcp_io_tun::Tun::open(&self.ifname).map_err(|e| {
             Error::Io(io::Error::new(e.kind(), format!("open TUN '{}': {e}", self.ifname)))
         })?;
-        let mut config = NetworkConfig::new(self.local_ip, self.mtu);
+        let mut config = network_config(self.local_ip, self.mtu);
         config.tcp.max_connections = self.max_connections;
         NtcpConnectionGroup::new(config, tun)
     }
@@ -2629,6 +2644,162 @@ mod tests {
         assert!(matches!(group.recv(99, &mut buf), Err(Error::Connection(_))));
         group.close_all().unwrap();
         assert_eq!(group.len(), 0);
+    }
+
+    #[test]
+    fn network_config_sends_the_mss_of_the_mtu() {
+        let v4: IpAddr = CLIENT.parse().unwrap();
+        let v6: IpAddr = "fd00::2".parse().unwrap();
+        // ntcp's own 1460 at 1500, which `NetworkConfig::new` keeps at any MTU
+        assert_eq!(NetworkConfig::new(v4, 9000).tcp.connection.mss, 1460);
+        for (address, mtu, mss) in [
+            (v4, 1500, 1460),
+            (v4, 9000, 8960),
+            (v4, 576, 536),
+            (v4, 65535, 65495),
+            (v6, 9000, 8940),
+        ] {
+            let config = super::network_config(address, mtu);
+            assert_eq!(config.tcp.connection.mss, mss, "{address} MTU {mtu}");
+            assert_eq!(config.mtu, mtu);
+        }
+    }
+
+    /// A link end that records the IP packets it sends and receives
+    struct RecordingWire {
+        wire: Wire,
+        sent: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        received: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl PacketIo for RecordingWire {
+        fn layer(&self) -> PacketLayer {
+            PacketLayer::Ip
+        }
+        fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
+            let len = self.wire.receive(out)?;
+            if let Some(len) = len {
+                self.received.lock().unwrap().push(out[..len].to_vec());
+            }
+            Ok(len)
+        }
+        fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+            let outcome = self.wire.transmit(packet)?;
+            if matches!(outcome, TxOutcome::Submitted) {
+                self.sent.lock().unwrap().push(packet.to_vec());
+            }
+            Ok(outcome)
+        }
+    }
+
+    impl NtcpBackend for RecordingWire {
+        fn wait_fd(&self) -> Option<RawFd> {
+            self.wire.wait_fd()
+        }
+    }
+
+    /// The TCP payload length of each IPv4 packet that carries data
+    fn tcp_payloads(packets: &[Vec<u8>]) -> Vec<usize> {
+        packets
+            .iter()
+            .filter(|p| p[0] >> 4 == 4 && p[9] == 6)
+            .map(|p| {
+                let ip = usize::from(p[0] & 0xf) * 4;
+                let total = usize::from(u16::from_be_bytes([p[2], p[3]]));
+                total - ip - usize::from(p[ip + 12] >> 4) * 4
+            })
+            .filter(|&len| len > 0)
+            .collect()
+    }
+
+    /// Payload lengths and how many segments carried each, largest first
+    fn histogram(payloads: &[usize]) -> Vec<(usize, usize)> {
+        let mut counts = HashMap::new();
+        for &len in payloads {
+            *counts.entry(len).or_insert(0) += 1;
+        }
+        let mut counts: Vec<_> = counts.into_iter().collect();
+        counts.sort_unstable_by(|a, b| b.cmp(a));
+        counts
+    }
+
+    /// An ntcp echo server on links of IP MTU `mtu`, reading up to `read`
+    /// bytes at a time, until `stop`
+    fn run_echo_server_at(wire: Wire, mtu: u32, read: usize, stop: &AtomicBool) {
+        let mut config = super::network_config(SERVER.parse().unwrap(), mtu);
+        config.tcp.connection.timebase.units_per_second = UNITS_PER_SECOND;
+        config.tcp.max_connections = 4;
+        set_memory_cap(&mut config, &wire, host_buffer_memory().unwrap()).unwrap();
+        let mut network =
+            Network::new(config, wire, random_secret().unwrap(), now_ticks()).unwrap();
+        let listener = network.listen(PORT, 4).unwrap();
+        let mut conns = Vec::new();
+        let mut buf = vec![0u8; read];
+        while !stop.load(Ordering::Relaxed) {
+            network.drive(now_ticks(), WORK_BUDGET).unwrap();
+            while let Ok(id) = network.accept(listener) {
+                conns.push((id, 0));
+            }
+            conns.retain_mut(|(id, echoed)| echo_once(&mut network, *id, &mut buf, echoed));
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
+
+    #[test]
+    fn jumbo_mtu_carries_full_size_segments_both_ways() {
+        const MTU: u32 = 9000;
+        // MTU less IPv4 and TCP base headers and the timestamp option
+        const PAYLOAD: usize = 9000 - 40 - 12;
+        const WRITE: usize = 64 << 10;
+        const WRITES: usize = 8;
+        let (a, b) = link();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let wire = RecordingWire {
+            wire: a,
+            sent: sent.clone(),
+            received: received.clone(),
+        };
+
+        // An ntcp echo server on the same MTU
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let stop = stop.clone();
+            std::thread::spawn(move || run_echo_server_at(b, MTU, WRITE, &stop))
+        };
+
+        let mut config = super::network_config(CLIENT.parse().unwrap(), MTU);
+        config.tcp.max_connections = 4;
+        let mut group = NtcpConnectionGroup::new(config, wire).unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        let block: Vec<u8> = (0..WRITE).map(|i| (i % 253) as u8).collect();
+        for _ in 0..WRITES {
+            group.send(id, &block).unwrap();
+            assert_eq!(recv_exact(&mut group, id, WRITE), block);
+        }
+        group.close_all().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        // Each 64 KiB write leaves as 7 full segments and a short one, or
+        // fewer where writes share segments; 1448-byte segments (ntcp's
+        // 1460 MSS) would take 46 a write
+        for (direction, packets) in [("sent", &sent), ("received", &received)] {
+            let payloads = tcp_payloads(&packets.lock().unwrap());
+            let bytes: usize = payloads.iter().sum();
+            assert!(bytes >= WRITES * WRITE, "{direction} {bytes} bytes");
+            assert_eq!(
+                payloads.iter().max(),
+                Some(&PAYLOAD),
+                "client data segments {direction} at MTU {MTU}: (payload, count) {:?}",
+                histogram(&payloads)
+            );
+            assert!(
+                payloads.len() <= WRITES * WRITE.div_ceil(PAYLOAD),
+                "client data segments {direction} at MTU {MTU}: (payload, count) {:?}",
+                histogram(&payloads)
+            );
+        }
     }
 
     #[test]

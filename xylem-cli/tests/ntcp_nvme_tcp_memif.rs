@@ -670,6 +670,59 @@ fn nvme_tcp_memif_server_helper() {
     drop(port);
 }
 
+/// The xylem profile of an NVMe/TCP client on the memif port at `sock`
+#[allow(clippy::too_many_arguments)]
+fn client_profile(
+    name: &str,
+    mtu: u16,
+    sock: &std::path::Path,
+    client_cpu: usize,
+    cli_prefix: &str,
+    connections_per_thread: usize,
+    max_pending_per_connection: usize,
+    block_size: u32,
+    read_percent: u8,
+    results: &std::path::Path,
+) -> String {
+    format!(
+        r#"[experiment]
+name = "{name}"
+duration = "400ms"
+
+[ntcp]
+backend = "dpdk"
+mtu = {mtu}
+
+[ntcp.dpdk]
+device = "net_memif,role=client,socket={sock}"
+eal_args = ["--no-huge", "-m", "512", "--no-pci", "--lcores=0@{client_cpu}", "--file-prefix", "{cli_prefix}"]
+local_ips = ["{client_ip}"]
+prefix_len = 24
+
+[[traffic_groups]]
+name = "nvme"
+protocol = "nvme-tcp"
+transport = "ntcp"
+target = "{server_ip}:{server_port}"
+threads = [{client_cpu}]
+connections_per_thread = {connections_per_thread}
+max_pending_per_connection = {max_pending_per_connection}
+traffic_policy = {{ type = "closed-loop" }}
+protocol_config = {{ subnqn = "{subnqn}", block_size = {block_size}, read_percent = {read_percent} }}
+
+[output]
+format = "json"
+file = "{results}"
+"#,
+        sock = sock.display(),
+        client_ip = CLIENT_IP,
+        server_ip = SERVER_IP,
+        server_port = SERVER_PORT,
+        subnqn = SUBNQN,
+        results = results.display(),
+    )
+}
+
 fn run_nvme_memif_case(
     name: &str,
     connections_per_thread: usize,
@@ -726,42 +779,17 @@ fn run_nvme_memif_case(
 
     let results_path = tmp_dir.path().join("results.json");
     let profile_path = tmp_dir.path().join("profile.toml");
-    let profile_toml = format!(
-        r#"[experiment]
-name = "{name}"
-duration = "400ms"
-
-[ntcp]
-backend = "dpdk"
-mtu = 1500
-
-[ntcp.dpdk]
-device = "net_memif,role=client,socket={sock}"
-eal_args = ["--no-huge", "-m", "512", "--no-pci", "--lcores=0@{client_cpu}", "--file-prefix", "{cli_prefix}"]
-local_ips = ["{client_ip}"]
-prefix_len = 24
-
-[[traffic_groups]]
-name = "nvme"
-protocol = "nvme-tcp"
-transport = "ntcp"
-target = "{server_ip}:{server_port}"
-threads = [{client_cpu}]
-connections_per_thread = {connections_per_thread}
-max_pending_per_connection = {max_pending_per_connection}
-traffic_policy = {{ type = "closed-loop" }}
-protocol_config = {{ subnqn = "{subnqn}", block_size = {block_size}, read_percent = {read_percent} }}
-
-[output]
-format = "json"
-file = "{results}"
-"#,
-        sock = sock_path.display(),
-        client_ip = CLIENT_IP,
-        server_ip = SERVER_IP,
-        server_port = SERVER_PORT,
-        subnqn = SUBNQN,
-        results = results_path.display(),
+    let profile_toml = client_profile(
+        name,
+        1500,
+        &sock_path,
+        client_cpu,
+        &cli_prefix,
+        connections_per_thread,
+        max_pending_per_connection,
+        block_size,
+        read_percent,
+        &results_path,
     );
     std::fs::write(&profile_path, &profile_toml).expect("write profile.toml");
 
@@ -830,6 +858,56 @@ file = "{results}"
     eprintln!(
         "{name}: verdict=pass completed={completed} errors={errors} (conns={connections_per_thread}, in_flight={max_pending_per_connection}, block={block_size}, read={read_percent}%)"
     );
+}
+
+/// memif takes frames of at most 1518 bytes (DPDK 26.03's memif reports
+/// max_rx_pktlen RTE_ETHER_MAX_LEN), so it cannot carry MTU 9000: xylem
+/// refuses to start the port, naming both sizes, before it configures it or
+/// allocates a pool, where ethdev would refuse the MTU with EINVAL
+#[test]
+fn memif_refuses_mtu_9000_before_starting_the_port() {
+    if env::var(HELPER_ENV).is_ok() {
+        return;
+    }
+
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cpus = allowed_cpus();
+    let client_cpu = cpus[cpus.len().saturating_sub(2)];
+    let tmp_dir = short_tempdir();
+    let sock_path = tmp_dir.path().join("m.sock");
+    let results_path = tmp_dir.path().join("results.json");
+    let profile_path = tmp_dir.path().join("profile.toml");
+    let profile_toml = client_profile(
+        "nvme-mtu-9000",
+        9000,
+        &sock_path,
+        client_cpu,
+        &format!("xnm-c-{}-{seq}", std::process::id()),
+        1,
+        8,
+        65536,
+        0,
+        &results_path,
+    );
+    std::fs::write(&profile_path, &profile_toml).expect("write profile.toml");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
+        .arg("-P")
+        .arg(&profile_path)
+        .env("XDG_RUNTIME_DIR", tmp_dir.path())
+        .output()
+        .expect("run xylem binary");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr:\n{stderr}");
+    let refusal = format!(
+        "ntcp.mtu 9000 makes 9018-byte frames, but DPDK port net_memif,role=client,socket={} \
+         receives frames of at most 1518 bytes (max_rx_pktlen)",
+        sock_path.display()
+    );
+    assert!(stderr.contains(&refusal), "no {refusal:?} in stderr:\n{stderr}");
+    assert!(!stderr.contains("rte_eth_dev_configure"), "stderr:\n{stderr}");
+    assert!(!results_path.exists());
 }
 
 #[test]

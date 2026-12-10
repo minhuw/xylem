@@ -34,7 +34,13 @@ pub struct NtcpConfig {
     /// in `[ntcp.af_xdp]`)
     #[serde(default)]
     pub backend: NtcpBackend,
-    /// IP MTU of every endpoint's link
+    /// IP MTU of every endpoint's link. ntcp sends and offers TCP segments of
+    /// the MTU less 40 bytes (8960 at MTU 9000). With backend "dpdk" an
+    /// mbuf holds a whole frame, never with RX scatter: its data room is the
+    /// MTU and the port's L2 overhead in whole KiB (9216 bytes at MTU 9000),
+    /// and each queue then takes about 163 MB of hugepage memory at 16383
+    /// mbufs (45 MB at MTU 1500); xylem refuses to start a port whose memory
+    /// the hugepages free on its NUMA node cannot hold
     #[serde(default = "default_mtu")]
     pub mtu: u32,
     /// Interval in milliseconds for logging cumulative network counters during polling.
@@ -109,8 +115,9 @@ pub struct NtcpDpdk {
     /// Mbufs in each queue's pool (ntcp's default when unset: 16383), more
     /// than the queue's RX and TX descriptors together. Each pool is
     /// hugepage memory on the device's NUMA socket, allocated whole at
-    /// start: 2368 bytes an mbuf plus about 1.1 MB, so 40 MB a queue at
-    /// 16383 on 2 MiB pages (68.3 MB with --no-huge)
+    /// start: 2368 bytes an mbuf at MTU 1500 (9536 at MTU 9000) plus about
+    /// 1.2 MB, so 40 MB a queue at 16383 on 2 MiB pages (158 MB at MTU
+    /// 9000; 68.3 MB and 202.5 MB with --no-huge)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub mbufs_per_queue: Option<u32>,

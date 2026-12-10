@@ -367,7 +367,7 @@
           }
         },
         "mtu": {
-          "description": "IP MTU of every endpoint's link",
+          "description": "IP MTU of every endpoint's link. ntcp sends and offers TCP segments of\nthe MTU less 40 bytes (8960 at MTU 9000). With backend \"dpdk\" an\nmbuf holds a whole frame, never with RX scatter: its data room is the\nMTU and the port's L2 overhead in whole KiB (9216 bytes at MTU 9000),\nand each queue then takes about 163 MB of hugepage memory at 16383\nmbufs (45 MB at MTU 1500); xylem refuses to start a port whose memory\nthe hugepages free on its NUMA node cannot hold",
           "type": "integer",
           "format": "uint32",
           "default": 1500,
@@ -408,7 +408,7 @@
           }
         },
         "mbufs_per_queue": {
-          "description": "Mbufs in each queue's pool (ntcp's default when unset: 16383), more\nthan the queue's RX and TX descriptors together. Each pool is\nhugepage memory on the device's NUMA socket, allocated whole at\nstart: 2368 bytes an mbuf plus about 1.1 MB, so 40 MB a queue at\n16383 on 2 MiB pages (68.3 MB with --no-huge)",
+          "description": "Mbufs in each queue's pool (ntcp's default when unset: 16383), more\nthan the queue's RX and TX descriptors together. Each pool is\nhugepage memory on the device's NUMA socket, allocated whole at\nstart: 2368 bytes an mbuf at MTU 1500 (9536 at MTU 9000) plus about\n1.2 MB, so 40 MB a queue at 16383 on 2 MiB pages (158 MB at MTU\n9000; 68.3 MB and 202.5 MB with --no-huge)",
           "type": [
             "integer",
             "null"

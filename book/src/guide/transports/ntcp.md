@@ -47,13 +47,30 @@ The device must exist before xylem starts; xylem attaches to it and never create
 The DPDK backend drives one Ethernet port. Each worker thread that runs ntcp traffic gets one queue pair of the port and its own IPv4 address on the port's network; a flow rule steers that address to the thread's queue. The threads share one ARP table: ntcp resolves its next hops and answers ARP requests for its addresses itself.
 
 - **The device.** EAL probes only the device you name (`-a`). With NVIDIA/Mellanox mlx5 NICs the port stays bound to `mlx5_core` (bifurcated driver) and needs `ib_uverbs` and `mlx5_ib` loaded; other NICs must be bound to `vfio-pci`. Name PMD arguments in the device string: `0000:05:00.0,dv_flow_en=1`.
-- **Hugepages.** EAL needs hugepages, e.g. 1 GiB pages reserved at boot. `--in-memory` keeps EAL's files out of `/dev/hugepages` and `/var/run`. Besides EAL's own, each queue's mbuf pool takes hugepage memory on the device's NUMA socket, allocated when the port starts: 2368 bytes an mbuf plus about 1.1 MB, so 40.0 MB a queue with ntcp's default of 16383 mbufs (10.8 MB at 4095), 160 MB for four threads; with `--no-huge`, 68.3 MB a queue. `dpdk.mbufs_per_queue` changes the pool size.
-- **Received mbufs.** ntcp holds each received mbuf by reference until the data it carries is read, charging the connection the mbuf's 2368 bytes, up to a frame budget per queue: F = `mbufs_per_queue` − RX descriptors − 32 (prefetched RX burst) − 2 × TX descriptors − 1.5 × the pool's cache (256) × queues, 12,895 mbufs with the defaults and one thread (11,743 with four). Past ¾ F mbufs out, ntcp collapses held mbufs into copies and copies arrivals instead of holding them, so readers that stop cannot empty the pool the NIC receives into. xylem logs each queue's F when its thread attaches the queue, and warns there if it is too small to hold any mbuf (for example `mbufs_per_queue = 4095` with four threads), in which case every received frame is copied; the run still starts. When a run ends, xylem warns for each thread whose stack copied arrivals or collapsed held mbufs (`rx_frames_copied`, `rx_frames_collapsed`).
+- **Hugepages.** EAL needs hugepages, e.g. 1 GiB pages reserved at boot. `--in-memory` keeps EAL's files out of `/dev/hugepages` and `/var/run`. Besides EAL's own, each queue takes hugepage memory on the device's NUMA node, mostly for its mbuf pool, which grows about fourfold at MTU 9000: see [hugepage memory](#hugepage-memory). xylem refuses to start a port whose memory does not fit.
+- **Received mbufs.** ntcp holds each received mbuf by reference until the data it carries is read, charging the connection the mbuf's 2368 bytes (9536 at MTU 9000), up to a frame budget per queue: F = `mbufs_per_queue` − RX descriptors − 32 (prefetched RX burst) − 2 × TX descriptors − 1.5 × the pool's cache (256) × queues, 12,895 mbufs with the defaults and one thread (11,743 with four). Past ¾ F mbufs out, ntcp collapses held mbufs into copies and copies arrivals instead of holding them, so readers that stop cannot empty the pool the NIC receives into. xylem logs each queue's F when its thread attaches the queue, and warns there if it is too small to hold any mbuf (for example `mbufs_per_queue = 4095` with four threads), in which case every received frame is copied; the run still starts. When a run ends, xylem warns for each thread whose stack copied arrivals or collapsed held mbufs (`rx_frames_copied`, `rx_frames_collapsed`).
 - **Buffer shortage.** When a run ends, xylem logs a warning for each thread whose port ran short of mbufs: transmits that found the thread's pool empty and waited (`tx_nombuf`), and the port's receive buffer allocation failures (`rx_nombuf`) and packets the device dropped for want of a posted buffer (`rx_missed`). The two receive counts are the port's totals since it started, the same in every thread's warning; do not add them up.
 - **Privileges.** Run xylem as root (or with the capabilities DPDK needs for the device).
 - **Addresses.** ntcp's addresses must be unused on the network, and must not be the kernel's address on that device.
 - **The port takes the device's traffic.** The port is not isolated (on mlx5, an isolated port cannot read the NIC's clock, which NIC timestamps need), so while xylem runs, the kernel no longer receives the device's traffic. Keep management traffic on another interface.
 - **CPUs.** xylem pins worker thread N to CPU N, and attaches the thread's queue after pinning it. Unless `eal_args` name lcores, EAL's main lcore is the first CPU xylem may run on, and EAL starts no threads of its own. Busy-polling keeps each ntcp thread's CPU at 100%.
+
+### Hugepage memory
+
+Each mbuf holds a whole frame, so that ntcp never receives with RX scatter: its data room is the MTU and the port's L2 overhead (18 bytes, 22 on mlx5) rounded up to whole KiB, at least 2048 bytes. That is 2048 bytes at MTU 1500 and 9216 at MTU 9000. With DPDK's 128 bytes of headroom, 128-byte mbuf header and 64-byte pool object header, an mbuf takes 2368 bytes at MTU 1500 and 9536 at MTU 9000. Each queue (one per ntcp thread) takes:
+
+- its mbuf pool, allocated whole when the port starts: `dpdk.mbufs_per_queue` mbufs, packed into pages so that none crosses one, plus 1.19 MB for the pool's header, its 128 lcore caches and its ring;
+- 4.2 MB of TX chunks: ntcp copies written data into 64 KiB chunks until the peer acknowledges it, and keeps up to 64 of them. Writes beyond 4 MiB in flight take more chunks as they need them, and wait like writes to a full socket when none is left;
+- 1 MiB for the PMD's descriptor rings, an allowance (mlx5's take about 0.4 MB).
+
+With ntcp's default of 16383 mbufs on 2 MiB pages:
+
+| `mtu` | Data room | Mbuf | Pool, a queue | A queue in all | 16 threads |
+|-------|-----------|------|---------------|----------------|------------|
+| 1500 | 2048 | 2368 | 40.0 MB | 45.3 MB | 724.3 MB (724,279,280 bytes) |
+| 9000 | 9216 | 9536 | 158.1 MB | 163.3 MB | 2.61 GB (2,613,284,848 bytes) |
+
+Reserve that much on the device's NUMA node beyond EAL's own use, e.g. 1,247 pages of 2 MiB (or three 1 GiB pages) for 16 threads at MTU 9000. Once EAL has probed the port, before it configures it or allocates a pool, xylem compares the need with what DPDK can still take there: the hugepages free on that node (`/sys/devices/system/node/nodeN/hugepages/*/free_hugepages` times the page size, every node for a device without one) and the free space in DPDK's heap. It refuses to start, naming both numbers, if the need does not fit. It also refuses an MTU whose frame is longer than the device receives (`max_rx_pktlen`; memif takes 1518 bytes at most, so no MTU above 1500) or than the longest mbuf (65407 bytes). With `--no-huge`, which maps no hugepages, an mbuf may not cross a 4 KiB page, so it takes 4096 bytes at MTU 1500 and 12288 at MTU 9000 (68.3 MB and 202.5 MB a pool) of the memory `-m` gives EAL. `dpdk.mbufs_per_queue` changes the pool size; xylem never lowers it.
 
 ## AF_XDP setup
 
@@ -139,7 +156,7 @@ prefix_len = 24
 | Field | Description |
 |-------|-------------|
 | `backend` | Packet backend: `"tun"` (default), an existing Linux TUN device without packet information headers per thread; or `"dpdk"`, one DPDK port shared by the threads. |
-| `mtu` | IP MTU that ntcp uses on every link, 68 to 65535. Match the device's MTU. |
+| `mtu` | IP MTU that ntcp uses on every link, 68 to 65535. Match the device's MTU. ntcp offers and sends TCP segments of the MTU less 40 bytes (8960 at MTU 9000, 8948 bytes of data with the timestamp option). DPDK: each mbuf holds a whole frame, a data room of 9216 bytes at MTU 9000, and each queue takes about 163 MB of hugepage memory with the default pool (45 MB at MTU 1500), see [hugepage memory](#hugepage-memory). |
 | `counters_interval_ms` | Minimum time in milliseconds between `ntcp_counters` log lines per worker. Use `1000` for one second or `0` to disable. When omitted, `XYLEM_NTCP_COUNTERS=1` selects one second. Logging is off by default. |
 | `endpoints` | TUN: one `{ ifname, local_ip }` per worker thread that runs ntcp traffic groups. They map to those threads in ascending thread-ID order: with `threads = [4, 2]`, the first endpoint goes to thread 2 and the second to thread 4. |
 | `endpoints[].ifname` | Name of that thread's TUN device. |
@@ -149,7 +166,7 @@ prefix_len = 24
 | `dpdk.local_ips` | ntcp's IPv4 address for each worker thread that runs ntcp traffic groups, in ascending thread-ID order like `endpoints`. |
 | `dpdk.prefix_len` | Prefix length of the on-link network of `local_ips`, 1 to 32. |
 | `dpdk.gateway` | Router for targets outside that network (optional): another address on it. |
-| `dpdk.mbufs_per_queue` | Mbufs in each queue's pool (optional; ntcp's default, 16383, when left out). It must be more than the queue's RX and TX descriptors together (1024 each by default): xylem refuses 0, and the port refuses to start with fewer. A power of two less one (4095, 16383) fills the pool's ring exactly. Each mbuf takes 2368 bytes of hugepage memory (4096 with `--no-huge`), and the pool sets how many received mbufs ntcp may hold, see [DPDK setup](#dpdk-setup). |
+| `dpdk.mbufs_per_queue` | Mbufs in each queue's pool (optional; ntcp's default, 16383, when left out). It must be more than the queue's RX and TX descriptors together (1024 each by default): xylem refuses 0, and the port refuses to start with fewer. A power of two less one (4095, 16383) fills the pool's ring exactly. Each mbuf takes 2368 bytes of hugepage memory at MTU 1500 and 9536 at MTU 9000 (4096 and 12288 with `--no-huge`), see [hugepage memory](#hugepage-memory), and the pool sets how many received mbufs ntcp may hold, see [DPDK setup](#dpdk-setup). |
 | `af_xdp.ifname` | AF_XDP: the network interface. |
 | `af_xdp.mode` | `"native"` (default) or `"generic"` XDP. |
 | `af_xdp.local_ips`, `af_xdp.prefix_len`, `af_xdp.gateway` | As for DPDK: one address per ntcp thread, the on-link prefix and an optional router. |

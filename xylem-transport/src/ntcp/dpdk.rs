@@ -21,6 +21,14 @@
 //! every queue), which is known once the queue is attached: `create_group`
 //! logs it, and warns if it is too small to hold any frame.
 //!
+//! Mbufs hold a whole frame of the MTU: `start` sizes their data room from
+//! the MTU and the port's L2 overhead, as ntcp's own RX scatter test takes
+//! them once EAL has probed the port, and refuses an MTU whose frame no
+//! mbuf or the device can take, so that ntcp never turns RX scatter on. It
+//! also refuses to start a port whose pools and buffers would not fit the
+//! memory DPDK can still take on the port's NUMA socket (`PortMemory`):
+//! hugepages free there and free space in DPDK's heap.
+//!
 //! At a counter snapshot, queue zero reads the hardware Ethernet TX total
 //! for a supported mlx5 PCI vport. It uses the ethdev's netdev ifindex and
 //! verifies its PCI address. The total includes unicast, multicast and
@@ -32,16 +40,18 @@
 //! count unavailable. Other members skip the read entirely.
 
 use super::{
-    NtcpBackend, NtcpConnectionGroup, NIC_RX_TIMESTAMP_RANGES, NIC_TX_TIMESTAMP_SPARE,
-    UNITS_PER_SECOND,
+    network_config, NtcpBackend, NtcpConnectionGroup, NIC_RX_TIMESTAMP_RANGES,
+    NIC_TX_TIMESTAMP_SPARE, UNITS_PER_SECOND,
 };
 use crate::{Error, Result, TransportFactory};
 use ntcp_io::{ClockDescriptor, PacketIo};
 use ntcp_io_dpdk::{Eal, Flow, HostedQueue, Port, PortConfig, QueueHandle};
-use ntcp_native::{EthernetNextHop, Link, NetworkConfig, SharedNeighborLimits, SharedNeighbors};
+use ntcp_native::{EthernetNextHop, Link, SharedNeighborLimits, SharedNeighbors};
+use std::ffi::{c_char, CString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::RawFd;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Dynamic ARP entries of the port's shared table
@@ -50,8 +60,286 @@ const NEIGHBOR_ENTRIES: usize = 64;
 /// Minimum ARP replies the shared table queues for transmission
 const NEIGHBOR_REPLIES: usize = 16;
 
+/// The most packet bytes a DPDK mbuf holds: its 16-bit data room less
+/// RTE_PKTMBUF_HEADROOM (128), which ntcp adds to `mbuf_data_size`
+const MAX_MBUF_DATA_SIZE: u32 = u16::MAX as u32 - 128;
+
+/// Mbuf data rooms are whole multiples of this, as DPDK's default (2048)
+/// and the 9216 bytes jumbo-frame setups use for MTU 9000
+const MBUF_DATA_ALIGN: u32 = 1024;
+
+/// What sizes a port's mbufs and its pools' memory (`port_memory.c`)
+#[repr(C)]
+#[derive(Debug, Default)]
+struct PortFacts {
+    port: u16,
+    socket: i32,
+    l2_overhead: u32,
+    max_frame: u32,
+    hugepages: u8,
+    page_size: u64,
+    heap_free: u64,
+}
+
 unsafe extern "C" {
     fn xylem_mlx5_tx_packets(port: u16, packets: *mut u64) -> libc::c_int;
+    fn xylem_dpdk_port_facts(devargs: *const c_char, facts: *mut PortFacts) -> libc::c_int;
+    fn xylem_dpdk_rx_scatter(port: u16, queues: u16) -> libc::c_int;
+}
+
+/// The facts of the one probed port that `devargs` names
+fn port_facts(devargs: &str) -> Result<PortFacts> {
+    let devargs = CString::new(devargs)
+        .map_err(|_| Error::Config(format!("DPDK device {devargs:?} contains NUL")))?;
+    let mut facts = PortFacts::default();
+    // SAFETY: EAL is initialized; devargs is NUL-terminated and facts
+    // writable for the call
+    match unsafe { xylem_dpdk_port_facts(devargs.as_ptr(), &mut facts) } {
+        0 => Ok(facts),
+        rc => Err(io_error(
+            &format!("read DPDK port {devargs:?} after EAL probed it"),
+            io::Error::from_raw_os_error(-rc),
+        )),
+    }
+}
+
+/// The mbuf data room (`PortConfig::mbuf_data_size`) for frames of `mtu`
+/// on a port with `l2_overhead`: the frame rounded up to whole KiB, 9216
+/// at MTU 9000, and `default` (ntcp's 2048) at least
+///
+/// ntcp turns RX scatter on when `mtu + overhead > mbuf_data_size`, with
+/// the overhead ethdev's MTU check takes, max_rx_pktlen - max_mtu or 18
+/// (ntcp-io-dpdk `shim.c:1527-1529` at f51c6a52, `port_memory.c` reads the
+/// same term); this fails exactly when that would hold for every room an
+/// mbuf can have.
+fn mbuf_data_size(mtu: u16, l2_overhead: u32, default: u16) -> Result<u16> {
+    let frame = u32::from(mtu) + l2_overhead;
+    let size = frame
+        .next_multiple_of(MBUF_DATA_ALIGN)
+        .max(u32::from(default))
+        .min(MAX_MBUF_DATA_SIZE);
+    if frame > size {
+        return Err(Error::Config(format!(
+            "ntcp.mtu {mtu} and the port's {l2_overhead}-byte L2 overhead make {frame}-byte \
+             frames, longer than the {size}-byte data room of the longest DPDK mbuf, so ntcp \
+             would receive them with RX scatter; xylem receives every frame into one mbuf, \
+             lower ntcp.mtu"
+        )));
+    }
+    Ok(u16::try_from(size).expect("at most MAX_MBUF_DATA_SIZE"))
+}
+
+/// The memory a started port's queues take from DPDK, hugepages unless
+/// EAL runs with `--no-huge`, at DPDK 26.03's geometry
+///
+/// Each queue has an mbuf pool, allocated whole when the port starts, TX
+/// chunks that hold written data until the peer acknowledges it, and the
+/// PMD's descriptor rings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PortMemory {
+    queues: u64,
+    mbufs: u64,
+    /// One mbuf in its pool: mempool object header, rte_mbuf, headroom and
+    /// data, padded as rte_mempool_calc_obj_size pads it
+    mbuf: u64,
+    /// Each queue's pool: its mbufs packed into pages as
+    /// rte_mempool_op_calc_mem_size_helper packs them, the pool's header
+    /// with RTE_MAX_LCORE (128) lcore caches, and its ring
+    pool: u64,
+    /// Each queue's TX chunks: ntcp copies written data into 64 KiB
+    /// rte_malloc chunks, freed or recycled once acknowledged, and keeps up
+    /// to [`TX_CHUNKS`] of them
+    chunks: u64,
+    /// Each queue pair's descriptor rings, an allowance
+    rings: u64,
+}
+
+/// TX chunks ntcp's DPDK queue recycles (ntcp-io-dpdk's CHUNK_RECYCLER_CAP):
+/// 4 MiB of written data in flight per queue. Writes beyond it take more
+/// chunks as they need them; a chunk refused shortens the write, which then
+/// waits like a write to a full socket
+const TX_CHUNKS: u64 = 64;
+
+/// One TX chunk: 64 KiB of data, the chunk's header line and rte_malloc's
+/// element header
+const TX_CHUNK_BYTES: u64 = (64 << 10) + 64 + 128;
+
+/// The PMD's RX and TX descriptor rings of a queue pair, an allowance:
+/// mlx5's take about 0.4 MB with ntcp's 1024 descriptors each
+const RING_BYTES: u64 = 1 << 20;
+
+/// struct rte_mempool (192 bytes), RTE_MAX_LCORE (128) rte_mempool_cache
+/// (8256 bytes each) and the pktmbuf pool's private area, a cache line
+const MEMPOOL_HEADER_BYTES: u64 = 192 + 128 * 8256 + 64;
+
+/// struct rte_ring, before its 8-byte slots
+const RING_HEADER_BYTES: u64 = 384;
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+impl PortMemory {
+    fn new(queues: u16, mbufs: u32, data_size: u16, page_size: u64) -> Self {
+        let (queues, mbufs) = (u64::from(queues), u64::from(mbufs));
+        // rte_mbuf (128) and RTE_PKTMBUF_HEADROOM (128) before the data,
+        // 8-byte aligned, after the cache-aligned object header (64); then
+        // whole cache lines, spread over the 4 memory channels DPDK assumes
+        // without -n: a line count prime to 4
+        let element = (256 + u64::from(data_size)).next_multiple_of(8);
+        let mut lines = (64 + element).div_ceil(64);
+        while gcd(lines, 4) != 1 {
+            lines += 1;
+        }
+        let mbuf = lines * 64;
+        // Objects never cross a page; the last page's share is all that is
+        // added for it, and an object's length less one for an unaligned zone
+        let objects = match page_size / mbuf {
+            0 => mbuf.next_multiple_of(page_size) * mbufs,
+            per_page => {
+                let last = (mbufs.max(1) - 1) % per_page + 1;
+                last * mbuf + (mbufs.max(1) - last) / per_page * page_size + mbuf - 1
+            }
+        };
+        let ring = RING_HEADER_BYTES + (mbufs + 1).next_power_of_two() * 8;
+        Self {
+            queues,
+            mbufs,
+            mbuf,
+            pool: objects + MEMPOOL_HEADER_BYTES + ring,
+            chunks: TX_CHUNKS * TX_CHUNK_BYTES,
+            rings: RING_BYTES,
+        }
+    }
+
+    fn per_queue(&self) -> u64 {
+        self.pool + self.chunks + self.rings
+    }
+
+    fn total(&self) -> u64 {
+        self.queues * self.per_queue()
+    }
+}
+
+/// Free hugepage bytes on NUMA node `node`, or on every node, from sysfs
+/// under `root` (`/sys`): each page size's `free_hugepages` times the size
+fn free_hugepage_bytes(root: &Path, node: Option<u32>) -> io::Result<u64> {
+    let read_dir = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .map_err(|e| io::Error::new(e.kind(), format!("read {}: {e}", dir.display())))
+    };
+    let nodes_dir = root.join("devices/system/node");
+    let nodes: Vec<PathBuf> = match node {
+        Some(node) => vec![nodes_dir.join(format!("node{node}"))],
+        None => {
+            let mut nodes = Vec::new();
+            for entry in read_dir(&nodes_dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.strip_prefix("node").is_some_and(|n| n.parse::<u32>().is_ok()) {
+                    nodes.push(entry.path());
+                }
+            }
+            nodes
+        }
+    };
+    let mut total = 0u64;
+    for node in nodes {
+        for entry in read_dir(&node.join("hugepages"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(kib) = name.to_str().and_then(|n| {
+                n.strip_prefix("hugepages-")?.strip_suffix("kB")?.parse::<u64>().ok()
+            }) else {
+                continue;
+            };
+            let path = entry.path().join("free_hugepages");
+            let free = std::fs::read_to_string(&path)
+                .map_err(|e| io::Error::new(e.kind(), format!("read {}: {e}", path.display())))?;
+            let free: u64 = free.trim().parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: not a page count: {free:?}", path.display()),
+                )
+            })?;
+            total += free * kib * 1024;
+        }
+    }
+    Ok(total)
+}
+
+/// Where the port's memory comes from, and how much of it is left
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MemoryAvailable {
+    /// The NUMA node of the port's pools, None for any
+    node: Option<u32>,
+    /// Free hugepages DPDK may still map there, None when it maps none
+    /// (`--no-huge`, `--legacy-mem`)
+    hugepages: Option<u64>,
+    /// Free bytes in DPDK's heaps there
+    heap: u64,
+}
+
+impl MemoryAvailable {
+    fn total(&self) -> u64 {
+        self.hugepages.unwrap_or(0) + self.heap
+    }
+}
+
+/// Refuse a port whose `need` the `available` memory cannot hold
+fn check_memory(device: &str, need: &PortMemory, available: &MemoryAvailable) -> Result<()> {
+    if need.total() <= available.total() {
+        return Ok(());
+    }
+    let node = available.node.map_or("any NUMA node".to_string(), |n| format!("NUMA node {n}"));
+    let (source, remedy) = match available.hugepages {
+        Some(free) => (
+            format!("{free} bytes of free hugepages on {node} and {} free in DPDK's heap", available.heap),
+            format!(
+                "reserve more hugepages on {node} (/sys/devices/system/node/nodeN/hugepages/*/nr_hugepages)"
+            ),
+        ),
+        None => (
+            format!("{} bytes free in DPDK's heap, which maps no more hugepages", available.heap),
+            "give EAL more memory (-m or --socket-mem)".to_string(),
+        ),
+    };
+    Err(Error::Config(format!(
+        "DPDK port {device} needs {} bytes of memory on {node} but has only {} available ({source}): \
+         {} queues of {} bytes each, a pool of {} mbufs of {} bytes ({} bytes with its \
+         header and ring), {} bytes of TX chunks and {} bytes of descriptor rings; {remedy}, or \
+         lower ntcp.dpdk.mbufs_per_queue",
+        need.total(),
+        available.total(),
+        need.queues,
+        need.per_queue(),
+        need.mbufs,
+        need.mbuf,
+        need.pool,
+        need.chunks,
+        need.rings,
+    )))
+}
+
+/// Refuse a started port that receives into mbuf chains
+fn check_rx_scatter(port: &Port, device: &str) -> Result<()> {
+    // SAFETY: the port is started and stays so for the call
+    match unsafe { xylem_dpdk_rx_scatter(port.port_id(), port.queues()) } {
+        0 => Ok(()),
+        1 => Err(Error::Config(format!(
+            "DPDK port {device} receives with RX scatter, though its mbufs were sized for \
+             whole frames of the MTU"
+        ))),
+        rc => Err(io_error(
+            &format!("read the RX offloads of DPDK port {device}"),
+            io::Error::from_raw_os_error(-rc),
+        )),
+    }
 }
 
 /// Select the single publisher for a port. mlx5's generic ethdev `opackets`
@@ -265,17 +553,66 @@ impl NtcpDpdkPort {
             port_config.mbufs_per_queue = mbufs;
         }
         let mbufs = port_config.mbufs_per_queue;
+        let facts = port_facts(&config.device)?;
+        port_config.mbuf_data_size =
+            mbuf_data_size(config.mtu, facts.l2_overhead, port_config.mbuf_data_size)?;
+        let frame = u32::from(config.mtu) + facts.l2_overhead;
+        if frame > facts.max_frame {
+            return Err(Error::Config(format!(
+                "ntcp.mtu {} makes {frame}-byte frames, but DPDK port {} receives frames of at \
+                 most {} bytes (max_rx_pktlen); lower ntcp.mtu",
+                config.mtu, config.device, facts.max_frame
+            )));
+        }
+        let need =
+            PortMemory::new(port_config.queues, mbufs, port_config.mbuf_data_size, facts.page_size);
+        let node = u32::try_from(facts.socket).ok();
+        // Without hugepages, or with all of them mapped at init, DPDK has
+        // only what is free in its heap
+        let maps_hugepages =
+            facts.hugepages != 0 && !config.eal_args.iter().any(|arg| arg == "--legacy-mem");
+        let available = MemoryAvailable {
+            node,
+            hugepages: maps_hugepages
+                .then(|| free_hugepage_bytes(Path::new("/sys"), node))
+                .transpose()
+                .map_err(|e| io_error("read the free hugepages", e))?,
+            heap: facts.heap_free,
+        };
+        tracing::info!(
+            "ntcp DPDK: port {} needs {} bytes of memory ({} queues of {}: {} mbufs of {} bytes \
+             for {}-byte frames, {} bytes of TX chunks, {} bytes of rings) on {}; {} available \
+             ({} bytes of free hugepages, {} free in DPDK's heap, {}-byte pages)",
+            config.device,
+            need.total(),
+            need.queues,
+            need.per_queue(),
+            mbufs,
+            need.mbuf,
+            frame,
+            need.chunks,
+            need.rings,
+            node.map_or("any NUMA node".to_string(), |n| format!("NUMA node {n}")),
+            available.total(),
+            available.hugepages.unwrap_or(0),
+            available.heap,
+            facts.page_size,
+        );
+        check_memory(&config.device, &need, &available)?;
+        let mbuf_data_size = port_config.mbuf_data_size;
         let port = Port::start(eal, port_config)
             .map_err(|e| io_error(&format!("start DPDK port {}", config.device), e))?;
+        check_rx_scatter(&port, &config.device)?;
         let mac = port.mac_address().map_err(|e| io_error("read the port's MAC address", e))?;
         tracing::info!(
-            "ntcp DPDK: port {} ({}) mac={} queues={} mbufs_per_queue={} rx_timestamps={} \
-             rx_checksum={} tx_checksum={}",
+            "ntcp DPDK: port {} ({}) mac={} queues={} mbufs_per_queue={} mbuf_data_size={} \
+             rx_timestamps={} rx_checksum={} tx_checksum={}",
             port.port_id(),
             config.device,
             mac.map(|o| format!("{o:02x}")).join(":"),
             port.queues(),
             mbufs,
+            mbuf_data_size,
             port.clock().is_some(),
             port.rx_checksum(),
             port.tx_checksum()
@@ -388,7 +725,7 @@ impl TransportFactory for NtcpDpdkFactory {
             );
         }
 
-        let mut config = NetworkConfig::new(IpAddr::V4(member.local_ip), u32::from(port.mtu));
+        let mut config = network_config(IpAddr::V4(member.local_ip), u32::from(port.mtu));
         config.tcp.max_connections = member.max_connections.max(1);
         config.link = Link::Ethernet {
             local_mac: self.port.neighbors.local_mac(),
@@ -443,6 +780,166 @@ mod tests {
             assert_eq!(port, 7);
             assert_eq!(sample.unwrap_err().raw_os_error(), Some(errno));
         }
+    }
+
+    /// ntcp's RX scatter test (`shim.c:1529` at f51c6a52)
+    fn ntcp_scatters(mtu: u16, overhead: u32, data_size: u16) -> bool {
+        u32::from(mtu) + overhead > u32::from(data_size)
+    }
+
+    #[test]
+    fn mbufs_hold_a_whole_frame_of_the_mtu_or_the_port_refuses() {
+        // ntcp's 2048 up to a 2048-byte frame, the frame in whole KiB above:
+        // 9216 at MTU 9000 whether the overhead is ethdev's default (18,
+        // memif), mlx5's VLAN tag (22) or virtio's header too (30)
+        assert_eq!(mbuf_data_size(1500, 18, 2048).unwrap(), 2048);
+        assert_eq!(mbuf_data_size(1500, 22, 2048).unwrap(), 2048);
+        assert_eq!(mbuf_data_size(2026, 22, 2048).unwrap(), 2048);
+        assert_eq!(mbuf_data_size(2027, 22, 2048).unwrap(), 3072);
+        for overhead in [18, 22, 30] {
+            assert_eq!(mbuf_data_size(9000, overhead, 2048).unwrap(), 9216, "{overhead}");
+        }
+        assert_eq!(mbuf_data_size(9195, 22, 2048).unwrap(), 10240);
+        // The longest mbuf: a 16-bit data room less 128 bytes of headroom
+        assert_eq!(mbuf_data_size(65000, 22, 2048).unwrap(), 65407);
+        assert_eq!(mbuf_data_size(65385, 22, 2048).unwrap(), 65407);
+        // Refused exactly where ntcp would scatter into every room an mbuf
+        // can have, never for a room that holds the frame
+        for mtu in (1000..=u16::MAX).step_by(7).chain([65384, 65385, 65386, 65389, 65390]) {
+            for overhead in [14, 18, 22, 26, 30] {
+                match mbuf_data_size(mtu, overhead, 2048) {
+                    Ok(size) => assert!(!ntcp_scatters(mtu, overhead, size), "{mtu} {overhead}"),
+                    Err(_) => assert!(
+                        ntcp_scatters(mtu, overhead, MAX_MBUF_DATA_SIZE as u16),
+                        "{mtu} {overhead}"
+                    ),
+                }
+            }
+        }
+        for (mtu, overhead) in [(65386, 22), (65390, 18), (u16::MAX, 18)] {
+            let error = mbuf_data_size(mtu, overhead, 2048).unwrap_err().to_string();
+            let frame = u32::from(mtu) + overhead;
+            assert!(error.contains(&format!("ntcp.mtu {mtu} and the port's {overhead}-byte")));
+            assert!(error.contains(&format!("make {frame}-byte frames, longer than the 65407")));
+            assert!(error.contains("RX scatter"), "{error}");
+        }
+    }
+
+    #[test]
+    fn port_memory_follows_dpdk_pool_geometry() {
+        const MIB_2: u64 = 2 << 20;
+        // ntcp's documented geometry: 2368-byte mbufs, 40.01 MB a queue of
+        // 16383 on 2 MiB pages and 10.80 MB at 4095
+        let mtu_1500 = PortMemory::new(16, 16383, 2048, MIB_2);
+        assert_eq!(mtu_1500.mbuf, 2368);
+        assert_eq!(mtu_1500.pool, 40_012_287);
+        assert_eq!(PortMemory::new(1, 4095, 2048, MIB_2).pool, 10_795_391);
+        assert_eq!(mtu_1500.chunks, 64 * 65_728);
+        assert_eq!(mtu_1500.total(), 16 * (40_012_287 + 64 * 65_728 + (1 << 20)));
+        assert_eq!(mtu_1500.total(), 724_279_280);
+        // Padding to a line count prime to the 4 channels: 146 lines take
+        // 147 (9018 to 9088 bytes of data), 148 take 149
+        for data_size in [9018, 9022, 9088] {
+            assert_eq!(PortMemory::new(16, 16383, data_size, MIB_2).mbuf, 9408, "{data_size}");
+        }
+        assert_eq!(PortMemory::new(1, 16383, 9089, MIB_2).mbuf, 9536);
+        // MTU 9000's 9216-byte data room: 128 + 128 + 9216 after a 64-byte
+        // header, 149 lines, 219 a 2 MiB page
+        let mtu_9000 = PortMemory::new(16, 16383, 9216, MIB_2);
+        assert_eq!(mtu_9000.mbuf, 9536);
+        assert_eq!(mtu_9000.pool, 156_886_655 + 1_057_024 + 131_456);
+        assert_eq!(mtu_9000.total(), 16 * (158_075_135 + 64 * 65_728 + (1 << 20)));
+        assert_eq!(mtu_9000.total(), 2_613_284_848);
+        // 4 KiB pages (--no-huge): no object crosses a page, so each
+        // takes whole pages
+        let no_huge = PortMemory::new(1, 16383, 9216, 4096);
+        assert_eq!(no_huge.pool, 12_288 * 16383 + 1_057_024 + 131_456);
+        // 1 GiB pages hold the objects in one
+        let gib = PortMemory::new(1, 16383, 9216, 1 << 30);
+        assert_eq!(gib.pool, 9536 * 16383 + 9535 + 1_057_024 + 131_456);
+    }
+
+    /// A sysfs tree with `free_hugepages` per node and page size in KiB
+    fn sysfs(nodes: &[&[(u64, u64)]]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for (node, sizes) in nodes.iter().enumerate() {
+            let dir = root.path().join(format!("devices/system/node/node{node}/hugepages"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for (kib, free) in sizes.iter() {
+                let size = dir.join(format!("hugepages-{kib}kB"));
+                std::fs::create_dir(&size).unwrap();
+                std::fs::write(size.join("free_hugepages"), format!("{free}\n")).unwrap();
+                std::fs::write(size.join("nr_hugepages"), "9999\n").unwrap();
+            }
+        }
+        // Not a node
+        std::fs::create_dir_all(root.path().join("devices/system/node/power")).unwrap();
+        root
+    }
+
+    #[test]
+    fn free_hugepages_are_summed_over_page_sizes_of_the_node() {
+        let root = sysfs(&[&[(2048, 100), (1_048_576, 1)], &[(2048, 4096), (1_048_576, 0)]]);
+        let root = root.path();
+        assert_eq!(free_hugepage_bytes(root, Some(0)).unwrap(), 100 * (2 << 20) + (1 << 30));
+        assert_eq!(free_hugepage_bytes(root, Some(1)).unwrap(), 4096 * (2 << 20));
+        assert_eq!(
+            free_hugepage_bytes(root, None).unwrap(),
+            4196 * (2 << 20) + (1 << 30),
+            "a port without a NUMA node takes from any"
+        );
+        let error = free_hugepage_bytes(root, Some(2)).unwrap_err().to_string();
+        assert!(error.contains("node2/hugepages"), "{error}");
+        std::fs::write(
+            root.join("devices/system/node/node1/hugepages/hugepages-2048kB/free_hugepages"),
+            "x",
+        )
+        .unwrap();
+        let error = free_hugepage_bytes(root, Some(1)).unwrap_err().to_string();
+        assert!(error.contains("not a page count"), "{error}");
+    }
+
+    #[test]
+    fn a_port_whose_memory_does_not_fit_is_refused_naming_both_sizes() {
+        let root = sysfs(&[&[(2048, 4096)], &[(2048, 1000), (1_048_576, 2)]]);
+        let need = PortMemory::new(16, 16383, 9216, 2 << 20);
+        let on = |node| MemoryAvailable {
+            node: Some(node),
+            hugepages: Some(free_hugepage_bytes(root.path(), Some(node)).unwrap()),
+            heap: 3 << 20,
+        };
+        // 8 GiB free on node 0 hold 2.61 GB
+        check_memory("0000:05:00.0", &need, &on(0)).unwrap();
+        // 2000 MiB and 2 GiB on node 1 hold it; the 1500-byte MTU's pools
+        // fit 2000 MiB alone, the jumbo ones do not
+        check_memory("0000:05:00.0", &need, &on(1)).unwrap();
+        let small = MemoryAvailable {
+            hugepages: Some(1000 * (2 << 20)),
+            ..on(1)
+        };
+        check_memory("0000:05:00.0", &PortMemory::new(16, 16383, 2048, 2 << 20), &small).unwrap();
+        let error = check_memory("0000:05:00.0", &need, &small).unwrap_err().to_string();
+        for part in [
+            "needs 2613284848 bytes of memory on NUMA node 1",
+            &format!("only {} available", 1000 * (2 << 20) + (3 << 20)),
+            "16 queues of 163330303 bytes each, a pool of 16383 mbufs of 9536 bytes",
+            "reserve more hugepages on NUMA node 1",
+        ] {
+            assert!(error.contains(part), "{part:?} not in {error}");
+        }
+        // --no-huge: the heap EAL was given (-m) is all there is
+        let heap = MemoryAvailable {
+            node: None,
+            hugepages: None,
+            heap: 512 << 20,
+        };
+        check_memory("net_memif", &PortMemory::new(1, 16383, 9216, 4096), &heap).unwrap();
+        let error = check_memory("net_memif", &PortMemory::new(4, 16383, 9216, 4096), &heap)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("on any NUMA node"), "{error}");
+        assert!(error.contains("maps no more hugepages"), "{error}");
+        assert!(error.contains("(-m or --socket-mem)"), "{error}");
     }
 
     #[test]
