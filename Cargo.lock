@@ -1845,6 +1845,7 @@ dependencies = [
  "tdigest",
  "tempfile",
  "tracing",
+ "tracing-subscriber",
  "xylem-common",
  "xylem-protocols",
  "xylem-transport",

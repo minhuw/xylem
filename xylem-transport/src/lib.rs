@@ -479,6 +479,22 @@ pub trait ConnectionGroup {
         None
     }
 
+    /// The peer's socket address of `conn_id`, while it is open
+    ///
+    /// The default implementation (groups without IP sockets) returns `None`.
+    fn peer_addr(&self, _conn_id: usize) -> Option<SocketAddr> {
+        None
+    }
+
+    /// Where the group meets the network, for diagnostics: the NIC queue a
+    /// user-space stack runs on, for instance (`"DPDK port 0 queue 3"`)
+    ///
+    /// Queried only on cold diagnostic paths. The default implementation
+    /// (groups on the kernel's sockets) returns `None`.
+    fn endpoint(&self) -> Option<String> {
+        None
+    }
+
     /// Point-in-time transport diagnostics for `conn_id`, while it is open.
     ///
     /// Queried only on cold diagnostic paths (such as drain timeout).

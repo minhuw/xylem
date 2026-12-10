@@ -8,12 +8,13 @@
 //! - Multiple connections with pipelining: High-throughput load testing
 
 use crate::connection::{
-    ConnectionPool, DeferredSample, ReadBatch, SentRequest, TrafficGroupConfig,
+    ConnectionPool, DeferredSample, ParseFailure, ReadBatch, SentRequest, TrafficGroupConfig,
 };
 use crate::request_dump::RequestDumper;
 use crate::stats::{ReceivedAt, StatsRecorder, TupleStatsCollector, UNSENT_WALK_CAP};
 use crate::threading::{
-    IdleHoldBarrier, IdleHoldGuard, MeasurementHook, PreloadTicket, PreloadWait, StartTicket,
+    IdleHoldBarrier, IdleHoldGuard, MeasurementHook, PreloadTicket, PreloadWait, RunAbort,
+    StartTicket,
 };
 use crate::timing;
 use crate::traffic_group::OnError;
@@ -66,6 +67,13 @@ const START_BARRIER_POLL: Duration = Duration::from_millis(1);
 /// How long after a worker that runs alone finished preloading its
 /// measured run starts, so its schedules are anchored before their start
 const ALONE_START_DELAY_NS: u64 = 1_000_000;
+
+/// Longest wait in a poll of a worker whose run can be aborted (see
+/// [`RunAbort`]): it stops this soon after another thread failed
+pub const ABORT_POLL: Duration = Duration::from_millis(100);
+
+/// Requests a parse failure's log names among those sent longest ago
+const LOGGED_OLDEST: usize = 8;
 
 /// Where a worker that preloads (see [`Protocol::preload_pending`]) waits
 /// until it may measure
@@ -319,6 +327,9 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     /// Highest `pending_count()` observed on any connection of this thread
     /// during the measurement window
     max_pending_depth: usize,
+    /// The run's stop signal, set once another thread failed; see
+    /// [`Self::run_with_start`]
+    run_abort: Option<RunAbort>,
 }
 
 impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
@@ -442,6 +453,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             cap_blocked_sends: 0,
             write_blocked_sends: 0,
             max_pending_depth: 0,
+            run_abort: None,
         }
     }
 
@@ -644,7 +656,22 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// `experiment.duration` count from there. If another thread fails
     /// first, this one returns without measuring, and the run's error is
     /// the other thread's.
+    ///
+    /// Once another thread failed (see [`StartTicket::run_abort`]), this one
+    /// stops within a pass of its loops, wherever it is in the run, closes
+    /// its connections and returns `Ok`. If this one fails, it stops the
+    /// others before it returns its error.
     pub fn run_with_start(&mut self, start: StartTicket) -> Result<()> {
+        let abort = start.run_abort();
+        self.run_abort = Some(abort.clone());
+        let result = self.run_from_gate(start);
+        if result.is_err() {
+            abort.set();
+        }
+        result
+    }
+
+    fn run_from_gate(&mut self, start: StartTicket) -> Result<()> {
         let preload = self.has_preload();
         // If another thread preloads, this one reads again before the
         // preload barrier
@@ -655,6 +682,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let (start_ns, preload) = loop {
             if let Some(ready) = wait.poll() {
                 break ready;
+            }
+            if self.aborted() {
+                return self.stop_for_abort();
             }
             self.pool.poll(START_BARRIER_POLL, &mut self.ready_ids)?;
         };
@@ -700,7 +730,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             self.in_warmup = true;
             let warmup_result = loop {
                 let now_ns = timing::time_ns();
-                if now_ns >= warmup_end_ns {
+                if now_ns >= warmup_end_ns || self.aborted() {
                     break Ok(());
                 }
                 if self.unbounded_duration && self.all_connections_closed() {
@@ -732,6 +762,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             };
             self.in_warmup = false;
             warmup_result?;
+            if self.aborted() {
+                return self.stop_for_abort();
+            }
             if let Some(ticket) = self.warmup_preparation.take() {
                 let elapsed = Duration::from_nanos(timing::time_ns().saturating_sub(start_ns));
                 self.stats.prepare_after_warmup(
@@ -789,6 +822,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
 
             // Check if duration exceeded or all protocols completed their work quota
             if !self.unbounded_duration && now_ns >= end_ns {
+                break Ok(());
+            }
+            if self.aborted() {
                 break Ok(());
             }
             if self.all_protocols_done() {
@@ -849,6 +885,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.stats.record_actual_load_loop_samples(actual_start_us, actual_end_us);
         self.send_lag.set_wall_anchor(wall_anchor_raw, actual_end_us);
         loop_result?;
+        if self.aborted() {
+            return self.stop_for_abort();
+        }
         let now_closed_ns = timing::time_ns();
         let actual_end_ns = if stopped_early { now_closed_ns } else { end_ns };
         self.send_lag.set_measure_window_end(actual_end_ns);
@@ -864,6 +903,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         // Stop sending and wait for the responses still pending, and for the
         // TX timestamps of those that came first
         self.drain_responses()?;
+        if self.aborted() {
+            return self.stop_for_abort();
+        }
         self.pool.poll_tx_timestamps()?;
         self.read_nic_tx_end();
         self.pool.give_up_deferred();
@@ -876,6 +918,28 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         // Close all connections
         self.pool.close_all()?;
 
+        Ok(())
+    }
+
+    /// Whether another thread of the run failed; one relaxed load
+    #[inline]
+    fn aborted(&self) -> bool {
+        self.run_abort.as_ref().is_some_and(RunAbort::is_set)
+    }
+
+    /// Stop because another thread of the run failed: close the
+    /// connections, and leave the run's error to that thread
+    ///
+    /// A failure to close is logged, not returned: the run failed already,
+    /// and its error is the other thread's.
+    #[cold]
+    fn stop_for_abort(&mut self) -> Result<()> {
+        if let Err(error) = self.pool.close_all() {
+            tracing::warn!(
+                thread_id = self.thread_id,
+                "Closing connections after another thread failed: {error}"
+            );
+        }
         Ok(())
     }
 
@@ -974,7 +1038,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let mut ready_ids = std::mem::take(&mut self.ready_ids);
         let result = loop {
             let now_ns = timing::time_ns();
-            if now_ns >= hold_end_ns {
+            if now_ns >= hold_end_ns || self.aborted() {
                 break Ok(());
             }
             let remaining_ns = hold_end_ns.saturating_sub(now_ns);
@@ -1038,6 +1102,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let mut last_data_ns = timing::time_ns();
         let mut arrived = false;
         loop {
+            if self.aborted() {
+                return Ok(None);
+            }
             let now_ns = timing::time_ns();
             if !arrived && self.preload_done() {
                 if !self.warmup_rendezvous() {
@@ -1439,7 +1506,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 .peek_next_ready_time()
                 .map_or(remaining_ns, |next| next.saturating_sub(now_ns).saturating_sub(1_000_000))
         };
-        Duration::from_nanos(wait_ns.min(remaining_ns))
+        let wait = Duration::from_nanos(wait_ns.min(remaining_ns));
+        // Notice in time that another thread failed
+        match self.run_abort {
+            Some(_) => wait.min(ABORT_POLL),
+            None => wait,
+        }
     }
 
     /// Process responses from all connections
@@ -1546,7 +1618,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     self.close_failed(connection_id, group_id, e)?;
                     continue;
                 }
-                Err(e) => return Err(self.setup_failure(connection_id, group_id, &e).unwrap_or(e)),
+                Err(e) => {
+                    if let Some(failure) = self.pool.take_parse_failure(connection_id) {
+                        self.log_parse_failure(connection_id, group_id, &failure, &e);
+                    }
+                    return Err(self.setup_failure(connection_id, group_id, &e).unwrap_or(e));
+                }
             }
 
             self.record_responses(connection_id, group_id);
@@ -1619,6 +1696,54 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.expire_connects(timing::time_ns())?;
 
         Ok(())
+    }
+
+    /// Log where `connection_id`'s response stream failed with `error`, in
+    /// one line: the thread and the transport's endpoint, the connection's
+    /// addresses, the cursor's stream offset, the bytes around the cursor in
+    /// hex (`|` marks it) and the requests the connection matched and awaits
+    #[cold]
+    fn log_parse_failure(
+        &self,
+        connection_id: usize,
+        group_id: usize,
+        failure: &ParseFailure,
+        error: &crate::Error,
+    ) {
+        let (local, peer) = self.pool.connection_ends(connection_id);
+        let addr =
+            |addr: Option<SocketAddr>| addr.map_or_else(|| "?".to_string(), |a| a.to_string());
+        let protocol = self.protocols.get(&group_id).map_or("?", |protocol| protocol.name());
+        let mut oldest = failure
+            .oldest_outstanding
+            .iter()
+            .take(LOGGED_OLDEST)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if failure.oldest_outstanding.len() > LOGGED_OLDEST {
+            oldest += &format!(", +{} more", failure.oldest_outstanding.len() - LOGGED_OLDEST);
+        }
+        tracing::error!(
+            thread_id = self.thread_id,
+            endpoint = ?self.pool.endpoint().unwrap_or_else(|| "-".to_string()),
+            group_id,
+            connection_id,
+            protocol,
+            local = %addr(local),
+            peer = %addr(peer),
+            stream_offset = failure.consumed,
+            unparsed = failure.unparsed,
+            before_bytes = failure.before.len(),
+            after_bytes = failure.after.len(),
+            window = %format_args!("{}|{}", hex::encode(&failure.before), hex::encode(&failure.after)),
+            last_matched = failure.last_matched.as_deref().unwrap_or("none"),
+            oldest_outstanding = %format_args!("[{oldest}]"),
+            outstanding = failure.outstanding,
+            queued = failure.queued,
+            "Response stream failed at stream offset {}: {error}",
+            failure.consumed
+        );
     }
 
     fn record_responses(&mut self, connection_id: usize, group_id: usize) {
@@ -2006,7 +2131,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let mut pending = self.has_pending();
         while pending || self.pool.has_deferred() {
             let now_ns = timing::time_ns();
-            if now_ns >= deadline_ns {
+            if now_ns >= deadline_ns || self.aborted() {
                 break;
             }
             // Short waits keep TX timestamp polling and the deadline responsive.
@@ -2252,6 +2377,16 @@ mod tests {
         errors: HashMap<u64, &'static str>,
         /// Bytes each request carries after its 8-byte ID
         padding: usize,
+        /// Responses are [`tagged`]: the parser fails on any other tag
+        tagged: bool,
+        /// Requests with this ID and higher cannot be sent
+        limit: Option<u64>,
+    }
+
+    /// A masstree-like response the fake protocol parses when `tagged`: a
+    /// tag byte, the request ID and 64 'x's
+    fn tagged(id: u64) -> Vec<u8> {
+        [&[0x95][..], &id.to_le_bytes(), &[b'x'; 64]].concat()
     }
 
     impl Protocol for FakeProtocol {
@@ -2280,6 +2415,17 @@ mod tests {
             if self.fail {
                 anyhow::bail!("invalid test response");
             }
+            if self.tagged {
+                return match data {
+                    [] => Ok(Parsed::Incomplete),
+                    [0x95, ..] if data.len() < 73 => Ok(Parsed::Incomplete),
+                    [0x95, ..] => {
+                        let id = u64::from_le_bytes(data[1..9].try_into().unwrap());
+                        Ok(Parsed::Complete { consumed: 73, id, error: None })
+                    }
+                    [tag, ..] => anyhow::bail!("bad tag {tag:#04x}"),
+                };
+            }
             if data.len() < 8 {
                 return Ok(Parsed::Incomplete);
             }
@@ -2296,7 +2442,7 @@ mod tests {
         }
 
         fn can_send(&self, _: usize) -> bool {
-            !self.setup_pending
+            !self.setup_pending && self.limit.is_none_or(|limit| self.next_id < limit)
         }
 
         fn setup_pending(&self, _: usize) -> bool {
@@ -6810,5 +6956,151 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// A `tracing` writer that keeps what it is given
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    /// A response that lost 10 bytes of its value makes the parser take the
+    /// start of the next one with it and fail in that one's value, as a
+    /// stream that lost bytes would: the worker logs one error line with
+    /// the thread, the transport's endpoint, both ends of the connection,
+    /// the cursor's stream offset, the bytes of its read around it in hex,
+    /// and the requests the connection matched last and awaits
+    #[test]
+    fn a_response_parse_error_logs_the_connection_and_its_stream_position() {
+        let factory = FakeFactory::default();
+        {
+            let mut io = factory.0.lock().unwrap();
+            io.live_timestamps = true;
+            io.local_addr = Some("10.10.1.13:41234".parse().unwrap());
+            io.peer_addr = Some("10.10.1.1:2117".parse().unwrap());
+            io.endpoint = Some("DPDK port 0 queue 3".to_string());
+        }
+        let mut worker = fake_worker(&factory, 16, Box::new(UniformPolicyScheduler::closed_loop()));
+        worker.set_thread_id(7);
+        worker.protocols.get_mut(&0).unwrap().tagged = true;
+        // Sixteen requests, each in its own write, so one is the oldest
+        for limit in 1..=16 {
+            worker.protocols.get_mut(&0).unwrap().limit = Some(limit);
+            worker.reschedule_all_connections();
+            assert_eq!(worker.send_requests().unwrap(), 1);
+        }
+        let first: Vec<u8> = (0..7).flat_map(tagged).collect();
+        let mut short = tagged(8);
+        short.truncate(63);
+        let second = [tagged(7), short, tagged(9), tagged(10)].concat();
+        factory
+            .0
+            .lock()
+            .unwrap()
+            .responses
+            .extend([Ok(first.clone()), Ok(second.clone())]);
+
+        let log = CapturedLog::default();
+        let subscriber =
+            tracing_subscriber::fmt().with_writer(log.clone()).with_ansi(false).finish();
+        let result = tracing::subscriber::with_default(subscriber, || {
+            worker.process_responses(Duration::ZERO).unwrap();
+            worker.process_responses(Duration::ZERO)
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.to_string(), "Error: bad tag 0x78");
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = log.lines().filter(|line| line.contains("ERROR")).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        let line = lines[0];
+        println!("{line}");
+        // The cursor is 146 bytes into the second read, in 9's value
+        let cursor = 2 * 73;
+        let window =
+            format!("{}|{}", hex::encode(&second[..cursor]), hex::encode(&second[cursor..]));
+        for field in [
+            "Response stream failed at stream offset 657: Error: bad tag 0x78",
+            "thread_id=7",
+            "endpoint=\"DPDK port 0 queue 3\"",
+            "group_id=0 connection_id=0 protocol=\"Fake\"",
+            "local=10.10.1.13:41234 peer=10.10.1.1:2117",
+            "stream_offset=657 unparsed=136",
+            "before_bytes=146 after_bytes=136",
+            &format!("window={window} "),
+            "last_matched=\"8\" oldest_outstanding=[9] outstanding=7 queued=0",
+        ] {
+            assert!(line.contains(field), "{field} not in {line}");
+        }
+        // Each byte is two hex digits; the cursor mark sits after 146 of them
+        assert_eq!(window.len(), (146 + 136) * 2 + 1);
+        assert_eq!(&window[292..295], "|78");
+    }
+
+    /// Queue garbage on `io` `delay` from now
+    fn inject_after(io: Arc<std::sync::Mutex<FakeIo>>, delay: Duration) {
+        thread::spawn(move || {
+            thread::sleep(delay);
+            io.lock().unwrap().responses.push_back(Ok(vec![b'x'; 100]));
+        });
+    }
+
+    /// One thread's parse error stops the others within a poll of their
+    /// loops, long before the end of their window, and fails the run with
+    /// that error; the stopped threads return without an error of their own
+    #[test]
+    fn a_threads_parse_error_stops_the_other_threads_at_once() {
+        use crate::threading::{CpuPinning, ThreadingRuntime};
+        const FAILING: usize = 2;
+        let runtime = ThreadingRuntime::with_thread_ids(vec![0, 1, 2], CpuPinning::None);
+        let stopped = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let started = std::time::Instant::now();
+        let result = runtime.run_workers_with_start({
+            let stopped = Arc::clone(&stopped);
+            move |thread_id, start| {
+                let factory = FakeFactory::default();
+                let mut worker =
+                    fake_worker(&factory, 4, Box::new(UniformPolicyScheduler::closed_loop()));
+                worker.config.duration = Duration::from_secs(10);
+                worker.protocols.get_mut(&0).unwrap().tagged = true;
+                worker.set_thread_id(thread_id);
+                if thread_id == FAILING {
+                    inject_after(Arc::clone(&factory.0), Duration::from_millis(200));
+                }
+                worker.run_with_start(start)?;
+                stopped.lock().unwrap().push((thread_id, started.elapsed()));
+                Ok(())
+            }
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&result, Err(crate::Error::Other(message)) if message == "bad tag 0x78"),
+            "{result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "the run took {elapsed:?}");
+        let mut stopped = stopped.lock().unwrap().clone();
+        stopped.sort();
+        assert_eq!(stopped.iter().map(|&(id, _)| id).collect::<Vec<_>>(), [0, 1]);
+        for (thread_id, at) in stopped {
+            assert!(at >= Duration::from_millis(200), "thread {thread_id} stopped at {at:?}");
+            assert!(at < Duration::from_secs(2), "thread {thread_id} stopped at {at:?}");
+        }
     }
 }

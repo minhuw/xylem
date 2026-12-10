@@ -160,6 +160,12 @@ pub trait NtcpBackend: PacketIo {
         None
     }
 
+    /// Where the backend meets the network, for diagnostics (see
+    /// [`ConnectionGroup::endpoint`]); `None` by default
+    fn endpoint(&self) -> Option<String> {
+        None
+    }
+
     /// The clock of the backend's RX hardware timestamps, if it reports any
     fn device_clock(&self) -> Option<ClockDescriptor> {
         None
@@ -1679,6 +1685,15 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         Some(self.network.connection_info(conn).ok()?.local)
     }
 
+    fn peer_addr(&self, conn_id: usize) -> Option<SocketAddr> {
+        let conn = self.slots.handle(conn_id).ok()?;
+        Some(self.network.connection_info(conn).ok()?.peer)
+    }
+
+    fn endpoint(&self) -> Option<String> {
+        self.network.backend().endpoint()
+    }
+
     fn transport_info(&self, conn_id: usize) -> Option<ConnectionTransportInfo> {
         let conn = self.slots.handle(conn_id).ok()?;
         let info = self.network.transport_info(conn).ok()?;
@@ -2469,8 +2484,10 @@ mod tests {
             assert_ne!(end.port(), 0);
         }
         assert_ne!(ends[0].port(), ends[1].port());
+        assert_eq!(group.peer_addr(second), Some(server_addr()));
         group.close(first).unwrap();
         assert_eq!(group.local_addr(first), None);
+        assert_eq!(group.peer_addr(first), None);
         assert_eq!(group.local_addr(99), None);
         group.close_all().unwrap();
     }

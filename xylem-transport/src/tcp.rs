@@ -296,6 +296,10 @@ impl ConnectionGroup for TcpConnectionGroup {
         self.core.get(conn_id)?.stream.local_addr().ok()
     }
 
+    fn peer_addr(&self, conn_id: usize) -> Option<SocketAddr> {
+        self.core.get(conn_id)?.stream.peer_addr().ok()
+    }
+
     #[cfg(target_os = "linux")]
     fn poll_tx_timestamps(&mut self, out: &mut Vec<crate::TxTimestampInfo>) -> Result<()> {
         // The kernel stamps the last segment sent together: cumulative
@@ -524,9 +528,11 @@ mod tests {
             let conn_id = group.add_connection(&addr).unwrap();
             let (_, peer) = listener.accept().unwrap();
             assert_eq!(group.local_addr(conn_id), Some(peer));
+            assert_eq!(group.peer_addr(conn_id), Some(addr));
         }
         group.close(0).unwrap();
         assert_eq!(group.local_addr(0), None);
+        assert_eq!(group.peer_addr(0), None);
         assert_eq!(group.local_addr(99), None);
     }
 

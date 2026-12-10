@@ -59,6 +59,43 @@ fn wrapping_le(a: u32, b: u32) -> bool {
 /// With RESP protocol overhead, 64KB supports ~50KB values
 const MAX_PAYLOAD: usize = 65536; // 64KB
 
+/// The most bytes a parse failure shows on each side of its cursor (see
+/// [`ParseFailure`]): several whole responses of a small-response protocol
+const FAILURE_WINDOW: usize = 512;
+
+/// Where a connection's response stream failed: an error the protocol
+/// returned parsing it, or a response it parsed that the stream cannot have
+/// (more bytes than received, larger than the payload limit, or for no
+/// request sent); for the worker's error log
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParseFailure {
+    /// Stream offset of the cursor, at the failing response: the bytes of
+    /// the receive stream the protocol consumed before it, on the current
+    /// socket (on a datagram connection, of the datagrams before it and of
+    /// its own before the cursor)
+    pub consumed: u64,
+    /// Bytes received from the cursor on, not parsed
+    pub unparsed: usize,
+    /// Up to [`FAILURE_WINDOW`] bytes right before the cursor that are
+    /// still in the receive buffer: those of the read the cursor is in and
+    /// the partial frame carried into it; none at the start of a read that
+    /// follows a whole frame
+    pub before: Vec<u8>,
+    /// Up to [`FAILURE_WINDOW`] bytes from the cursor on
+    pub after: Vec<u8>,
+    /// The request of the last response matched on the socket, by its
+    /// `Debug` form
+    pub last_matched: Option<String>,
+    /// The requests sent longest ago that are still awaiting responses: the
+    /// one the failing response should have answered, or every request of
+    /// the write that sent it, if it carried more
+    pub oldest_outstanding: Vec<String>,
+    /// Requests sent and awaiting responses
+    pub outstanding: usize,
+    /// Requests queued but not yet taken by the transport
+    pub queued: usize,
+}
+
 /// Queued bytes at which a connection writes its queue without waiting for
 /// the round's flush. A round of large requests then reaches the peer in
 /// parts, so the peer works on the first while the rest are built, instead
@@ -468,6 +505,13 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     recv_buffer: Vec<u8>,
     /// Number of unparsed bytes at the front of `recv_buffer`
     recv_len: usize,
+    /// Bytes of the receive stream the protocol consumed on the current
+    /// socket, up to the last read: `recv_buffer` starts at this offset
+    recv_consumed: u64,
+    /// The request of the last response matched to a pending request
+    last_matched: Option<ReqId>,
+    /// Where the response stream failed, until the worker takes it
+    parse_failure: Option<Box<ParseFailure>>,
     /// Whether connection is closed
     closed: bool,
     /// When the pool started to open the connection (a `timing::time_ns`
@@ -561,6 +605,9 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             // of the run, where growing each buffer made sends late
             recv_buffer: vec![0; MAX_PAYLOAD],
             recv_len: 0,
+            recv_consumed: 0,
+            last_matched: None,
+            parse_failure: None,
             closed: false,
             opened_ns: 0,
             policy,
@@ -661,6 +708,8 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// the allocated receive buffer
     fn reset_io_for_reconnect(&mut self, next_state: ReconnectState) {
         self.recv_len = 0;
+        self.recv_consumed = 0;
+        self.last_matched = None;
         self.tx_pending_queue.clear();
         // Old deferred deadlines can remain until the next maintenance pass.
         // Never recycle their sequence numbers on the replacement socket.
@@ -1255,6 +1304,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 "Received response for unknown request ID: {req_id:?}"
             )));
         };
+        self.last_matched = Some(req_id.clone());
         // The kernel TX timestamp joins the send's own cycles, so the
         // latency falls back to cycles unless the receive has a kernel
         // timestamp from the same clock
@@ -1357,7 +1407,8 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// is set for an error reply. Bytes the parser absorbs count toward the
     /// next completed response. The latency is the request's send lag plus
     /// its service latency, from the send to the receive timestamp. With
-    /// `on_error = "abort"`, an error reply is an error.
+    /// `on_error = "abort"`, an error reply is an error. Any other error
+    /// leaves its [`ParseFailure`] for [`ConnectionPool::take_parse_failure`].
     fn process_received<F>(
         &mut self,
         len: usize,
@@ -1379,16 +1430,25 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         let mut cursor = 0;
         while cursor < self.recv_len {
             let available = self.recv_len - cursor;
-            let parsed = process_fn(&self.recv_buffer[cursor..self.recv_len])?;
+            let parsed = match process_fn(&self.recv_buffer[cursor..self.recv_len]) {
+                Ok(parsed) => parsed,
+                Err(error) => return Err(self.fail_parse(cursor, self.recv_len, error)),
+            };
             let consumed = parsed.consumed();
             if consumed > available {
-                return Err(crate::Error::Protocol(
-                    "Response parser consumed more bytes than available".to_string(),
+                return Err(self.fail_parse(
+                    cursor,
+                    self.recv_len,
+                    crate::Error::Protocol(
+                        "Response parser consumed more bytes than available".to_string(),
+                    ),
                 ));
             }
             if consumed > MAX_PAYLOAD || (consumed == 0 && available > MAX_PAYLOAD) {
-                return Err(crate::Error::Protocol(
-                    "Response exceeds maximum payload size".to_string(),
+                return Err(self.fail_parse(
+                    cursor,
+                    self.recv_len,
+                    crate::Error::Protocol("Response exceeds maximum payload size".to_string()),
                 ));
             }
             if consumed == 0 {
@@ -1402,17 +1462,51 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             let error = error
                 .map(|error| self.error_replies.report(self.group_id, self.connection_id, &error))
                 .transpose()?;
-            if let Some(completion) =
-                self.complete(req_id, recv_ts, false, accepts_unsolicited, error)?
-            {
-                responses.push(completion);
+            match self.complete(req_id, recv_ts, false, accepts_unsolicited, error) {
+                Ok(Some(completion)) => responses.push(completion),
+                Ok(None) => {}
+                Err(error) => return Err(self.fail_parse(cursor - consumed, self.recv_len, error)),
             }
         }
+        self.recv_consumed += cursor as u64;
         // Compact the remaining partial frame once, regardless of response count.
         self.recv_buffer.copy_within(cursor..self.recv_len, 0);
         self.recv_len -= cursor;
 
         Ok(())
+    }
+
+    /// Note where the response stream failed, `cursor` bytes into the `end`
+    /// bytes at the front of the receive buffer, and return `error`
+    ///
+    /// Both windows come from the buffer, which is compacted only after a
+    /// read is parsed: nothing is kept of earlier reads for them.
+    #[cold]
+    fn fail_parse(&mut self, cursor: usize, end: usize, error: crate::Error) -> crate::Error {
+        let before = self.recv_buffer[cursor.saturating_sub(FAILURE_WINDOW)..cursor].to_vec();
+        let after = self.recv_buffer[cursor..end.min(cursor + FAILURE_WINDOW)].to_vec();
+        let awaiting: Vec<_> = self
+            .requests
+            .awaiting()
+            .map(|(id, request)| (id, request.send_ts.cycles()))
+            .collect();
+        let oldest = awaiting.iter().map(|&(_, sent)| sent).min();
+        let oldest_outstanding = awaiting
+            .iter()
+            .filter(|&&(_, sent)| Some(sent) == oldest)
+            .map(|(id, _)| format!("{id:?}"))
+            .collect();
+        self.parse_failure = Some(Box::new(ParseFailure {
+            consumed: self.recv_consumed + cursor as u64,
+            unparsed: end - cursor,
+            before,
+            after,
+            last_matched: self.last_matched.as_ref().map(|id| format!("{id:?}")),
+            oldest_outstanding,
+            outstanding: awaiting.len(),
+            queued: self.requests.depth() - awaiting.len(),
+        }));
+        error
     }
 
     /// Process one datagram of `len` bytes the transport read into `recv_spare()`
@@ -1437,17 +1531,28 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         let mut cursor = 0;
         while cursor < len {
             let available = len - cursor;
-            let parsed = process_fn(&self.recv_buffer[cursor..len])?;
+            let parsed = match process_fn(&self.recv_buffer[cursor..len]) {
+                Ok(parsed) => parsed,
+                Err(error) => return Err(self.fail_parse(cursor, len, error)),
+            };
             let consumed = parsed.consumed();
             if consumed > available {
-                return Err(crate::Error::Protocol(
-                    "Response parser consumed more bytes than available".to_string(),
+                return Err(self.fail_parse(
+                    cursor,
+                    len,
+                    crate::Error::Protocol(
+                        "Response parser consumed more bytes than available".to_string(),
+                    ),
                 ));
             }
             if consumed == 0 {
-                return Err(crate::Error::Protocol(format!(
-                    "Protocol left {available} bytes of a {len}-byte datagram unparsed"
-                )));
+                return Err(self.fail_parse(
+                    cursor,
+                    len,
+                    crate::Error::Protocol(format!(
+                        "Protocol left {available} bytes of a {len}-byte datagram unparsed"
+                    )),
+                ));
             }
             cursor += consumed;
             self.absorbed_bytes += consumed;
@@ -1457,12 +1562,13 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             let error = error
                 .map(|error| self.error_replies.report(self.group_id, self.connection_id, &error))
                 .transpose()?;
-            if let Some(completion) =
-                self.complete(req_id, recv_ts, true, accepts_unsolicited, error)?
-            {
-                responses.push(completion);
+            match self.complete(req_id, recv_ts, true, accepts_unsolicited, error) {
+                Ok(Some(completion)) => responses.push(completion),
+                Ok(None) => {}
+                Err(error) => return Err(self.fail_parse(cursor - consumed, len, error)),
             }
         }
+        self.recv_consumed += len as u64;
         Ok(())
     }
 }
@@ -1851,6 +1957,30 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         connection_id: usize,
     ) -> Option<xylem_transport::ConnectionTransportInfo> {
         self.group.transport_info(connection_id)
+    }
+
+    /// Where `connection_id`'s response stream failed, once its receive
+    /// returned the error; see [`ConnectionState::process_received`]
+    pub(crate) fn take_parse_failure(&mut self, connection_id: usize) -> Option<Box<ParseFailure>> {
+        self.connection_states.get_mut(&connection_id)?.parse_failure.take()
+    }
+
+    /// `(local, peer)` socket addresses of `connection_id`: those the
+    /// transport reports while it is open, or else the local address the
+    /// connection had once open and the target it connected to
+    pub fn connection_ends(
+        &self,
+        connection_id: usize,
+    ) -> (Option<SocketAddr>, Option<SocketAddr>) {
+        let state = self.connection_states.get(&connection_id);
+        let local = self.group.local_addr(connection_id).or(state.and_then(|s| s.local_addr));
+        let peer = self.group.peer_addr(connection_id).or(state.map(|s| s.target));
+        (local, peer)
+    }
+
+    /// See [`ConnectionGroup::endpoint`]
+    pub fn endpoint(&self) -> Option<String> {
+        self.group.endpoint()
     }
 
     /// Set how long each request of traffic group `group_id` may stay pending
@@ -3329,6 +3459,98 @@ mod tests {
         }
     }
 
+    /// A masstree-like response: a tag byte, the request ID and 64 'x's
+    fn tagged(id: u64) -> Vec<u8> {
+        [&[0x95][..], &id.to_le_bytes(), &[b'x'; 64]].concat()
+    }
+
+    fn parse_tagged(data: &[u8]) -> Result<Parsed<'_, u64>> {
+        match data {
+            [] => Ok(Parsed::Incomplete),
+            [0x95, ..] if data.len() < 73 => Ok(Parsed::Incomplete),
+            [0x95, ..] => Ok(Parsed::ok(73, u64::from_le_bytes(data[1..9].try_into().unwrap()))),
+            [tag, ..] => Err(crate::Error::Protocol(format!("bad tag {tag:#04x}"))),
+        }
+    }
+
+    /// Send requests `ids` on `state`, each in its own write
+    fn send_each(state: &mut ConnectionState<u64>, ids: std::ops::Range<u64>) {
+        for id in ids {
+            state.record_send(id, Timestamp::now(), Duration::ZERO, None, false);
+        }
+    }
+
+    /// A response that lost bytes of its value makes the parser take the
+    /// start of the next one with it, and fail in that one's value: the
+    /// failure has the cursor's stream offset, the bytes of its read before
+    /// it, and the bytes after it
+    #[test]
+    fn a_parse_failure_has_its_stream_offset_and_the_bytes_of_its_read_around_it() {
+        let mut state = state();
+        send_each(&mut state, 0..16);
+        let ts = Timestamp::now();
+        let first: Vec<u8> = (0..7).flat_map(tagged).collect();
+        let mut short = tagged(8);
+        short.truncate(63);
+        let second = [tagged(7), short, tagged(9), tagged(10)].concat();
+        assert_eq!(state.process_recv(&first, ts, parse_tagged).unwrap().len(), 7);
+        let error = state.process_recv(&second, ts, parse_tagged).unwrap_err();
+        assert_eq!(error.to_string(), "Protocol error: bad tag 0x78");
+        let (offset, cursor) = (first.len(), 2 * 73);
+        assert_eq!(
+            *state.parse_failure.take().unwrap(),
+            ParseFailure {
+                consumed: (offset + cursor) as u64,
+                unparsed: second.len() - cursor,
+                before: second[..cursor].to_vec(),
+                after: second[cursor..].to_vec(),
+                last_matched: Some("8".to_string()),
+                oldest_outstanding: vec!["9".to_string()],
+                outstanding: 7,
+                queued: 0,
+            }
+        );
+    }
+
+    /// A read that fails at once, after a read that ended with a whole
+    /// response, has no bytes before the cursor: up to 512 after it
+    #[test]
+    fn a_parse_failure_at_the_start_of_a_read_shows_only_the_bytes_after_it() {
+        let mut state = state();
+        send_each(&mut state, 0..2);
+        let ts = Timestamp::now();
+        assert_eq!(state.process_recv(&tagged(0), ts, parse_tagged).unwrap().len(), 1);
+        let garbage: Vec<u8> = (0..600u32).map(|i| b'x' + (i % 3) as u8).collect();
+        state.process_recv(&garbage, ts, parse_tagged).unwrap_err();
+        let failure = state.parse_failure.take().unwrap();
+        assert_eq!((failure.consumed, failure.unparsed), (73, garbage.len()));
+        assert!(failure.before.is_empty());
+        assert_eq!(failure.after, garbage[..FAILURE_WINDOW]);
+        assert_eq!(failure.last_matched.as_deref(), Some("0"));
+        assert_eq!(failure.oldest_outstanding, ["1"]);
+        assert_eq!((failure.outstanding, failure.queued), (1, 0));
+    }
+
+    /// A response for no request sent fails at its own start; requests
+    /// sent in one write are all the oldest
+    #[test]
+    fn a_response_for_no_request_fails_at_its_start() {
+        let mut state = state();
+        let ts = Timestamp::now();
+        for id in 0..3 {
+            state.record_send(id, ts, Duration::ZERO, None, false);
+        }
+        let data = [tagged(0), tagged(99)].concat();
+        let error = state.process_recv(&data, ts, parse_tagged).unwrap_err();
+        assert!(error.to_string().contains("unknown request ID: 99"), "{error}");
+        let failure = state.parse_failure.take().unwrap();
+        assert_eq!((failure.consumed, failure.unparsed), (73, 73));
+        assert_eq!((failure.before, failure.after), (data[..73].to_vec(), data[73..].to_vec()));
+        let mut oldest = failure.oldest_outstanding;
+        oldest.sort();
+        assert_eq!(oldest, ["1", "2"]);
+    }
+
     #[test]
     fn coalesced_small_frames_preserve_partial_tail() {
         let mut state = state();
@@ -4708,6 +4930,10 @@ pub(crate) mod test_support {
         pub nic_tx_delay: Duration,
         /// Log of `nic_tx_packets` reads
         pub nic_tx_reads: Vec<NicTxRead>,
+        /// What `local_addr`, `peer_addr` and `endpoint` report
+        pub local_addr: Option<SocketAddr>,
+        pub peer_addr: Option<SocketAddr>,
+        pub endpoint: Option<String>,
     }
 
     /// What the fake looked like at a `nic_tx_packets` read
@@ -4763,6 +4989,9 @@ pub(crate) mod test_support {
                 nic_tx_port: None,
                 nic_tx_delay: Duration::ZERO,
                 nic_tx_reads: Vec::new(),
+                local_addr: None,
+                peer_addr: None,
+                endpoint: None,
             }
         }
     }
@@ -5022,6 +5251,20 @@ pub(crate) mod test_support {
 
         fn ntcp_counters(&self) -> Option<xylem_transport::NtcpCounters> {
             self.io.lock().unwrap().ntcp.then(Default::default)
+        }
+
+        fn local_addr(&self, conn_id: usize) -> Option<SocketAddr> {
+            self.check(conn_id).ok()?;
+            self.io.lock().unwrap().local_addr
+        }
+
+        fn peer_addr(&self, conn_id: usize) -> Option<SocketAddr> {
+            self.check(conn_id).ok()?;
+            self.io.lock().unwrap().peer_addr
+        }
+
+        fn endpoint(&self) -> Option<String> {
+            self.io.lock().unwrap().endpoint.clone()
         }
 
         fn nic_tx_packets(&self) -> Option<(u16, Option<u64>)> {

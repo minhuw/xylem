@@ -36,3 +36,4 @@ schema = ["schemars"]
 [dev-dependencies]
 xylem-protocols = { path = "../xylem-protocols" }
 tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }

@@ -45,6 +45,10 @@ impl NtcpBackend for HostedQueue {
     fn wait_fd(&self) -> Option<RawFd> {
         None
     }
+
+    fn endpoint(&self) -> Option<String> {
+        Some(format!("AF_XDP ifindex {} queue {}", self.ifindex(), self.queue()))
+    }
 }
 
 /// One member of the port: a worker thread with its own RX/TX queue pair,

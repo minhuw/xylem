@@ -4,7 +4,7 @@
 
 use crate::Result;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, PoisonError};
 use std::thread;
 
@@ -24,11 +24,54 @@ pub use xylem_common::{ConnectionRole, ErrorReply, Outbox, Parsed, Protocol, Req
 /// after the last thread finished preloading
 const START_DELAY_NS: u64 = 10_000_000;
 
+/// The stop signal shared by the threads of a run: the first thread to fail
+/// sets it, and the others stop within a pass of their loops instead of
+/// running to the end of their windows, so the run fails at once
+///
+/// A worker reads it with one relaxed load per pass of its loops, and waits
+/// in a poll at most [`worker::ABORT_POLL`] while it can be set. A worker
+/// that stops for it returns `Ok`: the run's error is the failed thread's.
+#[derive(Clone, Default)]
+pub struct RunAbort(Arc<AtomicBool>);
+
+impl RunAbort {
+    /// Whether a thread of the run failed
+    #[inline]
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Stop every thread of the run
+    pub fn set(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Sets its [`RunAbort`] when dropped armed, as by a thread that failed or
+/// unwound
+struct AbortOnFailure(Option<RunAbort>);
+
+impl AbortOnFailure {
+    /// The thread succeeded: drop without stopping the others
+    fn disarm(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for AbortOnFailure {
+    fn drop(&mut self) {
+        if let Some(abort) = self.0.take() {
+            abort.set();
+        }
+    }
+}
+
 /// Start gate shared by the threads of a run, and the barrier they meet at
 /// when they preload
 struct StartGate {
     state: Mutex<GateState>,
     released: Condvar,
+    abort: RunAbort,
 }
 
 struct GateState {
@@ -47,7 +90,7 @@ struct GateState {
 }
 
 impl StartGate {
-    fn new(count: usize) -> Arc<Self> {
+    fn new(count: usize, abort: RunAbort) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(GateState {
                 outstanding: count,
@@ -58,11 +101,12 @@ impl StartGate {
                 measure_ns: None,
             }),
             released: Condvar::new(),
+            abort,
         })
     }
 
-    fn tickets(count: usize) -> Vec<StartTicket> {
-        let gate = Self::new(count);
+    fn tickets(count: usize, abort: RunAbort) -> Vec<StartTicket> {
+        let gate = Self::new(count, abort);
         (0..count).map(|_| StartTicket { gate: Some(Arc::clone(&gate)) }).collect()
     }
 
@@ -94,6 +138,11 @@ pub struct StartTicket {
 }
 
 impl StartTicket {
+    /// The run's stop signal, which the runtime sets once a thread failed
+    pub fn run_abort(&self) -> RunAbort {
+        self.gate.as_ref().expect("a ticket arrives once").abort.clone()
+    }
+
     /// Wait until every thread has arrived; returns the shared start time, a
     /// `timing::time_ns` value shortly in the future
     ///
@@ -611,6 +660,11 @@ impl ThreadingRuntime {
 
     /// Optionally provide a second, abortable rendezvous after timed warmup.
     /// The new measurement epoch follows the last worker's preparation.
+    ///
+    /// The first thread to fail or unwind sets the run's [`RunAbort`] (see
+    /// [`StartTicket::run_abort`]): [`Worker::run_with_start`] stops on it,
+    /// so the others return soon after. Once every thread returned, the run
+    /// returns the error of the first, in thread order, that failed.
     pub fn run_workers_with_preparation<F, T>(
         &self,
         prepare: bool,
@@ -624,8 +678,9 @@ impl ThreadingRuntime {
             + 'static,
         T: Send + 'static,
     {
-        let after_warmup = prepare.then(|| StartGate::new(self.thread_ids.len()));
-        let tickets = StartGate::tickets(self.thread_ids.len());
+        let abort = RunAbort::default();
+        let after_warmup = prepare.then(|| StartGate::new(self.thread_ids.len(), abort.clone()));
+        let tickets = StartGate::tickets(self.thread_ids.len(), abort.clone());
         let preparation = self.preparation();
         let mut handles = Vec::new();
 
@@ -634,22 +689,40 @@ impl ThreadingRuntime {
                 .as_ref()
                 .map(|gate| PreloadTicket { gate: Arc::clone(gate), arrived: false });
             let worker_factory = worker_factory.clone();
+            let abort = abort.clone();
             // Pinned and bound before the worker allocates anything
-            let handle =
-                preparation.spawn(thread_id, move || worker_factory(thread_id, ticket, prepared));
+            let handle = preparation.spawn(thread_id, move || {
+                let stop_others = AbortOnFailure(Some(abort));
+                let result = worker_factory(thread_id, ticket, prepared);
+                if result.is_ok() {
+                    stop_others.disarm();
+                }
+                result
+            });
             handles.push(handle);
         }
         preparation.spawned();
 
+        // Join every thread, which the abort stops soon after a failure, so
+        // none still uses the transport once the run returns; the run's
+        // error is that of the first thread, in order, that failed
         let mut results = Vec::new();
+        let mut error = None;
         for handle in handles {
-            let stats = handle
-                .join()
-                .map_err(|e| crate::Error::Other(format!("Thread panicked: {e:?}")))??;
-            results.push(stats);
+            match handle.join() {
+                Ok(Ok(stats)) => results.push(stats),
+                Ok(Err(e)) => {
+                    error.get_or_insert(e);
+                }
+                Err(e) => {
+                    error.get_or_insert(crate::Error::Other(format!("Thread panicked: {e:?}")));
+                }
+            }
         }
-
-        Ok(results)
+        match error {
+            Some(error) => Err(error),
+            None => Ok(results),
+        }
     }
 
     /// Get number of threads
@@ -922,7 +995,7 @@ mod tests {
 
     #[test]
     fn start_wait_polls_until_last_thread_arrives_and_returns_shared_start_and_preload() {
-        let mut tickets = StartGate::tickets(3);
+        let mut tickets = StartGate::tickets(3, RunAbort::default());
         let mut wait0 = tickets.remove(0).arrive_for_run(false);
         assert!(wait0.poll().is_none(), "still waiting on two threads");
 
@@ -951,7 +1024,7 @@ mod tests {
         assert!(matches!(p0.poll(), PreloadWait::Start(_)));
 
         // When no thread has preload work, poll returns None for the preload ticket
-        let mut no_preload = StartGate::tickets(2);
+        let mut no_preload = StartGate::tickets(2, RunAbort::default());
         let mut a = no_preload.remove(0).arrive_for_run(false);
         assert!(a.poll().is_none());
         let mut b = no_preload.remove(0).arrive_for_run(false);
@@ -964,7 +1037,7 @@ mod tests {
 
     #[test]
     fn dropping_start_wait_before_release_abandons_preload_barrier() {
-        let mut tickets = StartGate::tickets(2);
+        let mut tickets = StartGate::tickets(2, RunAbort::default());
         let wait0 = tickets.remove(0).arrive_for_run(false);
         // Thread 0 exits early while polling at the start gate
         drop(wait0);

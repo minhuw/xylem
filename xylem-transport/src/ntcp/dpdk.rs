@@ -88,6 +88,10 @@ impl NtcpBackend for HostedQueue {
         })
     }
 
+    fn endpoint(&self) -> Option<String> {
+        Some(format!("DPDK port {} queue {}", self.port_id(), self.queue()))
+    }
+
     fn device_clock(&self) -> Option<ClockDescriptor> {
         self.clock()
     }

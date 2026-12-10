@@ -66,6 +66,22 @@ phases:
    percentiles and statistics, but not to throughput. Requests still pending
    when the drain ends count as `timed_out` and have no latency.
 
+An error that fails a thread, in any phase, stops every other thread within
+a pass of its loop (at most 100 ms in a poll) and fails the run with that
+error: exit status 1, no result files. A response stream that fails to parse
+(a parser error, or a response for no request sent) first logs one `ERROR`
+line, `Response stream failed at stream offset N: ...`, with the thread
+(`thread_id`) and, on ntcp, its NIC queue (`endpoint`), the connection's
+`local` and `peer` addresses, `stream_offset` (the bytes of the connection's
+response stream parsed before the failing response), `unparsed`, the bytes
+around the cursor in hex (`window`, `|` marking the cursor: before it, up to
+512 bytes of the read it is in, with any partial response carried into that
+read, so none when the read starts at the cursor; after it, up to 512 of the
+unparsed bytes; their counts in `before_bytes` and `after_bytes`), and
+`last_matched`, `oldest_outstanding` and `outstanding`, the request IDs of
+the last response matched and of the requests sent longest ago and still
+awaiting a response.
+
 ## Throughput and the measured window
 
 `experiment.duration_secs` is the configured duration. Throughput

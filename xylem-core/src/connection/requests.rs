@@ -132,6 +132,16 @@ impl<Id: Eq + Hash> Requests<Id> {
         }
     }
 
+    /// The requests sent and awaiting their responses, in no order
+    pub fn awaiting(&self) -> impl Iterator<Item = (&Id, &PendingRequest)> {
+        let (one, many) = match self {
+            Self::One(Single::Awaiting(id, request)) => (Some((id, request)), None),
+            Self::One(_) => (None, None),
+            Self::Pipelined { awaiting, .. } => (None, Some(awaiting.iter())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+
     pub fn count(&self, predicate: impl Fn(&PendingRequest) -> bool) -> usize {
         match self {
             Self::One(Single::Awaiting(_, r)) => usize::from(predicate(r)),
