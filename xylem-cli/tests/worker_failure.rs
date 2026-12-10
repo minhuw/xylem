@@ -1,5 +1,6 @@
 //! A worker's fatal error fails the run at once: the other workers stop,
-//! the executable exits with status 1, and no results file is written.
+//! the executable exits with status 1, and no results file is written, only
+//! a failure report next to where it would have been.
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
@@ -96,6 +97,34 @@ fn a_workers_parse_error_fails_the_run_at_once_without_results() {
     }
     let window = format!(" window=|{}", hex(b"xxxxxxxx\r\n\r\n"));
     assert!(errors[0].ends_with(&window), "{window} does not end {}", errors[0]);
+
+    // The failure report, which no `*.json` glob finds, has the same facts
+    let mut files: Vec<_> =
+        std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    files.sort();
+    assert_eq!(files, ["profile.toml", "results.json.failed"]);
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("results.json.failed")).unwrap())
+            .unwrap();
+    assert_eq!(report["status"], "failed");
+    assert!(report.get("verdict").is_none(), "{report}");
+    assert_eq!(report["source"], "parse");
+    assert!(report["error"].as_str().unwrap().contains("HTTP parse error"), "{report}");
+    let thread = report["thread_id"].as_u64().unwrap() as usize;
+    assert!(common::cpus(2).contains(&thread), "{report}");
+    let connection = &report["connection"];
+    assert_eq!(connection["group_id"], 0);
+    assert_eq!(connection["local_addr"], client.to_string());
+    assert_eq!(connection["peer_addr"], target);
+    let parse = &report["parse_failure"];
+    assert_eq!(parse["stream_offset"], OK.len());
+    assert_eq!((parse["unparsed"].as_u64(), parse["outstanding"].as_u64()), (Some(12), Some(1)));
+    assert_eq!(parse["before_hex"], "");
+    assert_eq!(parse["after_hex"], hex(b"xxxxxxxx\r\n\r\n"));
+    assert_eq!(parse["last_matched"], "(0, 0)");
+    // Kernel TCP has no ntcp counters, and no connection was lost
+    assert_eq!(report["ntcp_drops"], serde_json::json!([]));
+    assert_eq!(report["lost_connections"], serde_json::json!([]));
 }
 
 fn hex(bytes: &[u8]) -> String {

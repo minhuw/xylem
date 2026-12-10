@@ -17,8 +17,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use xylem_common::{ConnectionRole, ErrorReply, FastHashMap, Parsed, Protocol};
 use xylem_transport::{
-    ConnectionGroup, KernelTimestamp, RecvOutcome, SendProgress, Timestamp, TransportFactory,
-    TxRange, TxTimestampInfo,
+    Closer, ConnectionGroup, KernelTimestamp, RecvOutcome, SendProgress, Timestamp,
+    TransportFactory, TxRange, TxTimestampInfo,
 };
 
 /// TX counter subrange for a request ending at `request_end` inside a write
@@ -1622,6 +1622,9 @@ pub struct ConnectionPool<G: ConnectionGroup, ReqId: Eq + Hash + Clone> {
     next_deadline_ns: Option<u64>,
     /// Connections with bytes queued since the last flush, which writes them
     staged: Vec<StagedWrite>,
+    /// Connections a flush could not write to, with the connection error,
+    /// for the worker to close (see [`Self::take_write_failures`])
+    write_failures: Vec<(usize, crate::Error)>,
     /// Requests the transport took since the last [`Self::take_sent`]
     sent: Vec<SentRequest>,
     /// See [`Self::set_preloading`]
@@ -1828,6 +1831,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             tx_timestamps: Vec::new(),
             next_deadline_ns: None,
             staged: Vec::new(),
+            write_failures: Vec::new(),
             sent: Vec::new(),
             preloading: false,
             tx_timestamp_timeout_ns: DEFAULT_TX_TIMESTAMP_TIMEOUT.as_nanos() as u64,
@@ -2292,8 +2296,15 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     ///
     /// A connection waiting to become writable is left for
     /// [`Self::write_queued`] once it is.
+    ///
+    /// Fails with the error of the first connection it could not write to;
+    /// the worker instead closes each such connection.
     pub fn flush(&mut self) -> Result<()> {
-        self.flush_reporting(None::<fn(usize, usize, usize)>)
+        self.flush_reporting(None::<fn(usize, usize, usize)>)?;
+        match self.take_write_failures().into_iter().next() {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Finish stats after the group flush (including its accepted prefix on
@@ -2313,7 +2324,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             if result.is_err() || state.write_blocked {
                 continue;
             }
-            result =
+            let written =
                 Self::write_state(&mut self.group, state, &mut self.next_deadline_ns, |sent| {
                     if record.is_none() {
                         self.sent.push(sent);
@@ -2326,6 +2337,14 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                         entry.measured_bytes = sent.bytes;
                     }
                 });
+            // A connection error ends that connection alone, as on a read:
+            // the round's other writes go on
+            match written {
+                Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
+                    self.write_failures.push((entry.id, e));
+                }
+                written => result = written,
+            }
         }
         let result = result.and_then(|_| self.group.flush().map_err(Into::into));
         if let Some(record) = &mut record {
@@ -2341,6 +2360,18 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         }
         self.staged.clear();
         result
+    }
+
+    /// The connections the flushes since the last call could not write to,
+    /// in order, each with its connection error; the caller closes them
+    pub(crate) fn take_write_failures(&mut self) -> Vec<(usize, crate::Error)> {
+        std::mem::take(&mut self.write_failures)
+    }
+
+    /// Whether a flush could not write to a connection since the last
+    /// [`Self::take_write_failures`]
+    pub(crate) fn has_write_failures(&self) -> bool {
+        !self.write_failures.is_empty()
     }
 
     /// Hand the bytes queued on `connection_id` to the transport, as many as
@@ -2701,7 +2732,10 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             }
             RecvOutcome::WouldBlock => return Ok(()),
             RecvOutcome::Eof => {
-                return Err(crate::Error::Connection("Connection closed by peer".to_string()))
+                return Err(crate::Error::Closed(
+                    Closer::Peer,
+                    "Connection closed by peer".to_string(),
+                ))
             }
         };
         if let Err(error) = parsed {
@@ -2759,7 +2793,8 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         state.recv_len = 0;
         match self.group.recv(connection_id, state.recv_spare()) {
             Ok(RecvOutcome::Data { .. } | RecvOutcome::WouldBlock) => Ok(()),
-            Ok(RecvOutcome::Eof) | Err(xylem_transport::Error::Connection(_)) => {
+            Ok(RecvOutcome::Eof)
+            | Err(xylem_transport::Error::Connection(_) | xylem_transport::Error::Closed(..)) => {
                 let _ = self.close(connection_id);
                 Ok(())
             }
@@ -3793,10 +3828,13 @@ mod tests {
         let state = pool.get_state(0).unwrap();
         assert_eq!((state.recv_buffer.as_ptr(), state.recv_buffer.len()), buffer);
 
-        // Nothing to read is not an error; EOF is a connection error
+        // Nothing to read is not an error; EOF is the peer's end
         assert!(pool.recv_responses(0, parse_frame).unwrap().is_empty());
         io.lock().unwrap().eof = true;
-        assert!(matches!(pool.recv_responses(0, parse_frame), Err(crate::Error::Connection(_))));
+        assert!(matches!(
+            pool.recv_responses(0, parse_frame),
+            Err(crate::Error::Closed(Closer::Peer, _))
+        ));
         assert!(matches!(pool.send(9, &[0], 4, false), Err(crate::Error::Connection(_))));
     }
 
@@ -4949,6 +4987,8 @@ pub(crate) mod test_support {
         pub sent_on: Vec<usize>,
         pub fail_send: bool,
         pub fail_send_at: Option<usize>,
+        /// Sends on this connection fail with this error
+        pub send_error: Option<(usize, fn() -> xylem_transport::Error)>,
         pub timeouts: Vec<Duration>,
         /// When each poll of `timeouts` was made (`timing::time_ns`)
         pub poll_times: Vec<u64>,
@@ -5037,6 +5077,7 @@ pub(crate) mod test_support {
                 sent_on: Vec::new(),
                 fail_send: false,
                 fail_send_at: None,
+                send_error: None,
                 timeouts: Vec::new(),
                 poll_times: Vec::new(),
                 tx_polls: 0,
@@ -5129,6 +5170,9 @@ pub(crate) mod test_support {
             let mut io = self.io.lock().unwrap();
             if io.fail_send || io.fail_send_at == Some(io.sent.len()) {
                 return Err(xylem_transport::Error::Io(std::io::Error::other("send failed")));
+            }
+            if let Some((_, error)) = io.send_error.filter(|&(id, _)| id == conn_id) {
+                return Err(error());
             }
             io.sent.push(data.to_vec());
             io.sent_on.push(conn_id);

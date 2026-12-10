@@ -1172,7 +1172,7 @@
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "Run the checks (default true). With false, a run is never invalid.",
+          "description": "Run the checks (default true). With false, only \"lost_connections\"\nruns: a connection the peer ended after setup still makes the run\ninvalid.",
           "type": "boolean",
           "default": true
         },

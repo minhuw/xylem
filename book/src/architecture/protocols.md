@@ -69,8 +69,10 @@ pub trait Protocol: Send {
   as soon as `can_send` allows, off the connection's intended send schedule,
   which starts once setup is done. A connection error while it is true, or
   setup still pending at the end of the run, fails the run naming the
-  connection; after setup, a connection error only closes the connection and
-  counts its pending requests as `failed`.
+  connection. After setup, a connection its peer ended is closed, its
+  pending requests count as `failed` and the connection as lost, which makes
+  the run invalid; one the client's own transport ended, or whose end it
+  cannot attribute, fails the run.
 - `preload_pending` reports a connection whose next request, after setup, is
   preload: warmup that fills the server before measurement, such as the
   memcached, Redis and Masstree insert phase or NVMe/TCP verify mode's

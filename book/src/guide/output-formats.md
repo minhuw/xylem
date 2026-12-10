@@ -31,7 +31,8 @@ phases:
    phase. They are excluded from every statistic and count. A connection the
    server closes during setup, or whose setup has not finished
    `experiment.setup_timeout` (default 10 s) after its connect started or
-   when the run ends, fails the run at once (exit status 1, no result files)
+   when the run ends, fails the run at once (exit status 1, no result files,
+   only a [failure report](./thresholds.md#failed-runs))
    with an error naming its traffic group, connection and protocol, such as
    `Traffic group 0, connection 0 (clickhouse): connection closed during
    setup: Connection closed by peer` or `Traffic group 0, connection 0
@@ -68,7 +69,11 @@ phases:
 
 An error that fails a thread, in any phase, stops every other thread within
 a pass of its loop (at most 100 ms in a poll) and fails the run with that
-error: exit status 1, no result files. A response stream that fails to parse
+error: exit status 1, no result files, only a
+[failure report](./thresholds.md#failed-runs). A connection that the client's
+own transport ends after setup is such an error, while one its peer ends is
+lost and makes the run invalid (see
+[lost connections](./thresholds.md#lost-connections)). A response stream that fails to parse
 (a parser error, or a response for no request sent) first logs one `ERROR`
 line, `Response stream failed at stream offset N: ...`, with the thread
 (`thread_id`) and, on ntcp, its NIC queue (`endpoint`), the connection's
@@ -142,7 +147,9 @@ requests; warmup requests are excluded:
   They are dropped, identified by request ID, and add no latency; their
   requests stay in `timed_out`. Only UDP groups time out requests, so this is
   zero for the other transports.
-- `failed`: pending on a connection that closed or failed.
+- `failed`: pending on a connection that closed or failed. A connection its
+  peer ended is also counted in the group's `lost_connections`, which makes
+  the run invalid.
 - `late_sends`: requests whose send lag exceeded 100 µs.
 - `unsent`: sends a rate-driven schedule intended before the end of the
   measurement window that never went out, because the sender could not keep
@@ -509,6 +516,19 @@ connections in `connection_addrs`, by the same `thread_id` and
 `local_addr` is `null` on Unix sockets. A UDP socket is not connected, so its
 IP is the unspecified address it is bound to, `0.0.0.0` or `::`; its port is
 the source port the server sees.
+
+An entry of `traffic_groups` whose peer ended any of its connections after
+setup has `lost_connections`: how many, and their distinct errors, the first 8,
+each with the connections it ended (see
+[lost connections](./thresholds.md#lost-connections)). The field is absent
+when the group lost none.
+
+```json
+"lost_connections": {
+  "count": 1,
+  "errors": [{ "error": "recv: Connection reset by peer (os error 104)", "count": 1 }]
+}
+```
 
 Each record covers one `(bucket, group_id, thread_id, connection_id)` and has
 its own `latency_sample_count`: the number of successful latencies recorded for

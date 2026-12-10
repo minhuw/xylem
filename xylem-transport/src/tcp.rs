@@ -11,7 +11,7 @@
 use crate::group::{GroupCore, GroupSocket, TimestampConfig, TxCounter};
 use crate::mux::Interest;
 use crate::{
-    ConnectionGroup, Error, RecvOutcome, Result, SendProgress, SendReceipt, Timestamp,
+    Closer, ConnectionGroup, Error, RecvOutcome, Result, SendProgress, SendReceipt, Timestamp,
     TransportFactory,
 };
 use socket2::{Domain, Protocol, Socket, Type};
@@ -81,7 +81,12 @@ impl TcpConn {
     /// stopping there
     fn write(&mut self, data: &[u8], spin: bool) -> Result<SendProgress> {
         if !self.connected {
-            return Err(Error::Connection("Connection closed".to_string()));
+            // The peer closed the stream earlier, unless it never connected
+            return Err(if self.connecting {
+                Error::Connection("Connection not established".to_string())
+            } else {
+                Error::Closed(Closer::Peer, "Connection closed by peer".to_string())
+            });
         }
 
         let mut total_written = 0;
@@ -93,7 +98,7 @@ impl TcpConn {
                     continue;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(Error::stream("send", e)),
             }
         }
 
@@ -135,7 +140,7 @@ impl TcpConn {
             }
             Ok(len) => Ok(RecvOutcome::Data { len, timestamp: Timestamp::now() }),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(RecvOutcome::WouldBlock),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(Error::stream("recv", e)),
         }
     }
 
@@ -156,7 +161,7 @@ impl TcpConn {
                 Ok(RecvOutcome::Data { len, timestamp })
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(RecvOutcome::WouldBlock),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(Error::stream("recv", e)),
         }
     }
 }
@@ -355,7 +360,7 @@ impl ConnectionGroup for TcpConnectionGroup {
                 self.core.insert(conn_id, TcpConn::new_connecting(stream));
                 Ok(false)
             }
-            Err(e) => Err(Error::Connection(format!("Connection failed: {e}"))),
+            Err(e) => Err(Error::connect_failed(e)),
         }
     }
 
@@ -367,7 +372,7 @@ impl ConnectionGroup for TcpConnectionGroup {
             }
             if let Some(err) = conn.stream.take_error()? {
                 let _ = self.core.close(conn_id);
-                return Err(Error::Connection(format!("Connection failed: {err}")));
+                return Err(Error::connect_failed(err));
             }
             match conn.stream.peer_addr() {
                 Ok(_) => {}
@@ -378,13 +383,13 @@ impl ConnectionGroup for TcpConnectionGroup {
                 {
                     if let Some(err) = conn.stream.take_error()? {
                         let _ = self.core.close(conn_id);
-                        return Err(Error::Connection(format!("Connection failed: {err}")));
+                        return Err(Error::connect_failed(err));
                     }
                     return Ok(false);
                 }
                 Err(e) => {
                     let _ = self.core.close(conn_id);
-                    return Err(Error::Connection(format!("Connection failed: {e}")));
+                    return Err(Error::connect_failed(e));
                 }
             }
         }
@@ -1039,16 +1044,74 @@ mod tests {
         let peer_ports = server.join().unwrap();
         assert_eq!(peer_ports.len(), 4);
 
-        // Reconnecting to a closed port must surface Error::Connection
+        // Reconnecting to a closed port fails as the peer's refusal
         let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_addr = closed_listener.local_addr().unwrap();
         drop(closed_listener);
 
         let outcome = complete_reconnect(&mut group, conn_id, &closed_addr, &mut ready);
         assert!(
-            matches!(outcome, Err(Error::Connection(_))),
-            "expected Connection error, got {outcome:?}"
+            matches!(&outcome, Err(Error::Closed(Closer::Peer, m)) if m.contains("refused")),
+            "expected the peer's refusal, got {outcome:?}"
         );
+    }
+
+    #[test]
+    fn stream_errors_name_the_peer_for_resets_refusals_and_timeouts() {
+        use io::ErrorKind::*;
+        for kind in [ConnectionReset, BrokenPipe, ConnectionRefused, TimedOut] {
+            let error = Error::stream("recv", io::Error::from(kind));
+            assert!(matches!(&error, Error::Closed(Closer::Peer, m) if m.starts_with("recv: ")));
+            let error = Error::connect_failed(io::Error::from(kind));
+            assert!(matches!(&error, Error::Closed(Closer::Peer, m)
+                if m.starts_with("Connection failed: ")));
+        }
+        // The client's own errors stay its own
+        for kind in [OutOfMemory, AddrNotAvailable, PermissionDenied, Other] {
+            let error = Error::stream("send", io::Error::from(kind));
+            assert!(matches!(&error, Error::Io(e) if e.kind() == kind), "{error}");
+            let error = Error::connect_failed(io::Error::from(kind));
+            assert!(matches!(&error, Error::Connection(m) if m.starts_with("Connection failed: ")));
+        }
+    }
+
+    #[test]
+    fn a_peer_reset_fails_the_receive_as_the_peer_s_end_and_a_close_reads_eof() {
+        for reset in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut group = TcpConnectionGroup::new().unwrap();
+            let conn_id = group.add_connection(&addr).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            // SO_LINGER 0: the close sends a RST
+            socket2::SockRef::from(&server)
+                .set_linger(reset.then_some(Duration::ZERO))
+                .unwrap();
+            drop(server);
+            let mut ready = Vec::new();
+            let mut buf = [0u8; 16];
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let outcome = loop {
+                assert!(std::time::Instant::now() < deadline, "the close never arrived");
+                group.poll(Duration::from_millis(100), &mut ready).unwrap();
+                match group.recv(conn_id, &mut buf) {
+                    Ok(RecvOutcome::WouldBlock) => continue,
+                    outcome => break outcome,
+                }
+            };
+            if reset {
+                assert!(
+                    matches!(&outcome, Err(Error::Closed(Closer::Peer, m))
+                        if m.starts_with("recv: Connection reset by peer")),
+                    "{outcome:?}"
+                );
+            } else {
+                assert!(matches!(outcome, Ok(RecvOutcome::Eof)), "{outcome:?}");
+                // A write after the peer's close is the peer's end too
+                let sent = group.try_send(conn_id, b"x");
+                assert!(matches!(sent, Err(Error::Closed(Closer::Peer, _))), "{sent:?}");
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

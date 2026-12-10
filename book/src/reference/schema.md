@@ -204,7 +204,8 @@ type = "unlimited"
 - `threads` (array of integers, required): Thread IDs to use for this group.
   Each worker thread is pinned to the CPU of its ID; if a thread cannot be
   pinned (its CPU is outside the CPUs xylem may run on, for instance), the run
-  fails before it starts, with exit status 1 and no results
+  fails before it starts, with exit status 1, no results and a
+  [failure report](../guide/thresholds.md#failed-runs)
 - `connections_per_thread` (integer, required): Number of connections per thread
 - `max_pending_per_connection` (integer, required): Maximum pending requests per connection
   - `1` = no pipelining (accurate latency measurement)
@@ -507,7 +508,9 @@ skip = []
   `requests.errors`, `error_latency` and the `latency_breakdown` parts),
   aggregations, units and evaluation. Its keys are checked as metrics, not as
   profile keys.
-- `validity.enabled` (bool, default true): false disables every check.
+- `validity.enabled` (bool, default true): false disables every check but
+  `lost_connections`: a connection the peer ended after setup still makes
+  the run invalid.
 - `validity.max_unsent_ratio` (number from 0 to 1, default 0.001)
 - `validity.max_late_send_ratio` (number from 0 to 1, default 0.01)
 - `validity.skip` (list of `"unsent"`, `"late_sends"`, default empty)

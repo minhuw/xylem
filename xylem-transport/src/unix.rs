@@ -9,7 +9,7 @@
 
 use crate::group::{GroupCore, GroupSocket};
 use crate::{
-    ConnectionGroup, Error, RecvOutcome, Result, SendProgress, SendReceipt, Timestamp,
+    Closer, ConnectionGroup, Error, RecvOutcome, Result, SendProgress, SendReceipt, Timestamp,
     TransportFactory,
 };
 use std::io::{self, Read, Write};
@@ -45,8 +45,9 @@ impl UnixConn {
     /// Write `data`, spinning while the socket would block if `spin`, else
     /// stopping there
     fn write(&mut self, data: &[u8], spin: bool) -> Result<SendProgress> {
+        // The peer closed the stream earlier
         if !self.connected {
-            return Err(Error::Connection("Connection closed".to_string()));
+            return Err(Error::Closed(Closer::Peer, "Connection closed by peer".to_string()));
         }
 
         let mut total_written = 0;
@@ -58,7 +59,7 @@ impl UnixConn {
                     continue;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(Error::stream("send", e)),
             }
         }
 
@@ -80,7 +81,7 @@ impl UnixConn {
             }
             Ok(len) => Ok(RecvOutcome::Data { len, timestamp: Timestamp::now() }),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(RecvOutcome::WouldBlock),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(Error::stream("recv", e)),
         }
     }
 }

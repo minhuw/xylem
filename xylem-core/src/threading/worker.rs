@@ -12,6 +12,9 @@ use crate::connection::{
 };
 use crate::request_dump::RequestDumper;
 use crate::stats::{ReceivedAt, StatsRecorder, TupleStatsCollector, UNSENT_WALK_CAP};
+use crate::threading::failure::{
+    FailedConnection, FailureSource, LostConnections, ParseFailureReport, WorkerFailure,
+};
 use crate::threading::{
     IdleHoldBarrier, IdleHoldGuard, MeasurementHook, PreloadTicket, PreloadWait, RunAbort,
     StartTicket,
@@ -19,12 +22,12 @@ use crate::threading::{
 use crate::timing;
 use crate::traffic_group::OnError;
 use crate::Result;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xylem_common::{ConnectionRole, FastHashMap, Outbox, Parsed, Protocol};
-use xylem_transport::{ConnectionGroup, NtcpCounters, TransportFactory};
+use xylem_transport::{Closer, ConnectionGroup, NtcpCounters, TransportFactory};
 
 fn unix_time_us() -> Option<u64> {
     SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_micros().try_into().ok()
@@ -264,6 +267,10 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     request_dumper: Option<Arc<RequestDumper>>,
     /// Thread ID for request dumping
     thread_id: usize,
+    /// The connections whose peer ended them after setup, by traffic group
+    lost: BTreeMap<usize, LostConnections>,
+    /// Where and why this worker failed, once it did at a connection
+    failure: Option<WorkerFailure>,
     /// Coarse maintenance deadline for stale TX timestamp correlation entries.
     next_tx_cleanup_ns: u64,
     /// Reused buffer for the connection IDs each poll reports ready.
@@ -428,6 +435,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             config,
             request_dumper: None,
             thread_id: 0,
+            lost: BTreeMap::new(),
+            failure: None,
             next_tx_cleanup_ns: timing::time_ns().saturating_add(1_000_000_000),
             ready_ids: Vec::new(),
             outbox: Outbox::default(),
@@ -1264,8 +1273,17 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 }
             }
 
-            let (was_setup, is_one_way, is_measured) =
-                self.queue_next_request(connection_id, group_id, intended_ns, connect_start_ts)?;
+            let queued =
+                self.queue_next_request(connection_id, group_id, intended_ns, connect_start_ts);
+            let (was_setup, is_one_way, is_measured) = match queued {
+                Ok(queued) => queued,
+                // A write the queue made at once: a datagram, or a full batch
+                Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
+                    self.close_failed(connection_id, group_id, e)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             saw_one_way |= is_one_way;
             if is_measured && pick_cap_blocked {
                 self.cap_blocked_sends += 1;
@@ -1324,7 +1342,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 }
                 Ok(ReconnectStep::InProgress)
             }
-            Err(e @ crate::Error::Connection(_)) => {
+            Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
                 self.close_failed(connection_id, group_id, e)?;
                 Ok(ReconnectStep::Closed)
             }
@@ -1439,7 +1457,27 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             stats.record_sent(group, id, None);
         }));
         self.record_sent();
-        flushed
+        flushed?;
+        self.close_write_failures()
+    }
+
+    /// Close each connection a flush could not write to, as
+    /// [`Self::close_failed`] does
+    fn close_write_failures(&mut self) -> Result<()> {
+        if !self.pool.has_write_failures() {
+            return Ok(());
+        }
+        for (connection_id, error) in self.pool.take_write_failures() {
+            let Some(state) = self.pool.get_state(connection_id) else {
+                continue;
+            };
+            if state.is_closed() {
+                continue;
+            }
+            let group_id = state.group_id();
+            self.close_failed(connection_id, group_id, error)?;
+        }
+        Ok(())
     }
 
     /// Record the stats of the measurement requests the transport took, and
@@ -1478,7 +1516,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// now; on a connection error, close the connection
     fn write_queued(&mut self, connection_id: usize, group_id: usize) -> Result<()> {
         match self.pool.write_queued(connection_id) {
-            Err(e @ crate::Error::Connection(_)) => self.close_failed(connection_id, group_id, e),
+            Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
+                self.close_failed(connection_id, group_id, e)
+            }
             result => result,
         }
     }
@@ -1613,18 +1653,26 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             let done = accepts_unsolicited && protocol.is_done();
             match outcome {
                 Ok(()) => (),
-                Err(crate::Error::Connection(_)) if done => {
+                // A receiver that took its quota expects its peer to stop;
+                // an abort of the client's own stack still fails the run
+                Err(crate::Error::Closed(Closer::Peer, _)) if done => {
                     let _ = self.pool.close(connection_id);
                     continue;
                 }
-                Err(e @ crate::Error::Connection(_)) => {
+                Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
                     self.close_failed(connection_id, group_id, e)?;
                     continue;
                 }
                 Err(e) => {
-                    if let Some(failure) = self.pool.take_parse_failure(connection_id) {
-                        self.log_parse_failure(connection_id, group_id, &failure, &e);
-                    }
+                    let parse_failure = self.pool.take_parse_failure(connection_id);
+                    let source = match &parse_failure {
+                        Some(failure) => {
+                            self.log_parse_failure(connection_id, group_id, failure, &e);
+                            FailureSource::Parse
+                        }
+                        None => FailureSource::of(&e),
+                    };
+                    self.fail_at(connection_id, group_id, source, parse_failure.as_deref());
                     return Err(self.setup_failure(connection_id, group_id, &e).unwrap_or(e));
                 }
             }
@@ -1644,7 +1692,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             // What the parsed data made the protocol send or unblock
             match self.drain_outbox(connection_id, group_id) {
                 Ok(sent) => driven_sends |= sent,
-                Err(e @ crate::Error::Connection(_)) => {
+                Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
                     self.close_failed(connection_id, group_id, e)?;
                     continue;
                 }
@@ -1692,10 +1740,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         }
         // Driven sends answer the peer at once, like the first send of a round
         if driven_sends {
-            self.pool.flush()?;
+            self.pool.flush_reporting(None::<fn(usize, usize, usize)>)?;
         }
         // Requests written once their connections became writable
         self.record_sent();
+        self.close_write_failures()?;
         self.expire_connects(timing::time_ns())?;
 
         Ok(())
@@ -1811,7 +1860,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let Some((connect_start_ts, intended_ns, abandoned)) =
             (match self.pool.finish_reconnect(connection_id) {
                 Ok(outcome) => outcome,
-                Err(e @ crate::Error::Connection(_)) => {
+                Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
                     self.close_failed(connection_id, group_id, e)?;
                     return Ok(false);
                 }
@@ -1824,8 +1873,15 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             self.pool.close_for_reconnect(connection_id)?;
             return Ok(false);
         }
-        let _ =
-            self.queue_next_request(connection_id, group_id, intended_ns, Some(connect_start_ts))?;
+        match self.queue_next_request(connection_id, group_id, intended_ns, Some(connect_start_ts))
+        {
+            Ok(_) => {}
+            Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
+                self.close_failed(connection_id, group_id, e)?;
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
         let protocol = self.protocols.get(&group_id).expect("Protocol not found for group_id");
         self.pool.try_schedule_connection(connection_id, protocol);
         self.write_queued(connection_id, group_id)?;
@@ -1868,7 +1924,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             self.close_failed(
                 connection_id,
                 group_id,
-                crate::Error::Connection("Connection timeout".to_string()),
+                // The peer did not answer within the connect timeout
+                crate::Error::Closed(Closer::Peer, "Connection timeout".to_string()),
             )?;
         }
         Ok(())
@@ -1967,9 +2024,13 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         }
     }
 
-    /// Close a connection that failed with `error`, counting its pending
-    /// measurement requests as failed. A connection still in setup fails the
-    /// run instead: it never applied its load.
+    /// Close a connection that failed with `error` after setup, if its peer
+    /// ended it, counting its pending measurement requests as failed and
+    /// the connection as lost, which makes the run invalid: it measured
+    /// fewer connections than configured. A connection still in setup fails
+    /// the run instead, since it never applied its load, and so does one
+    /// that the client's own transport ended, or whose end it cannot
+    /// attribute (see [`Self::client_failure`]).
     fn close_failed(
         &mut self,
         connection_id: usize,
@@ -1977,9 +2038,14 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         error: crate::Error,
     ) -> Result<()> {
         if let Some(failure) = self.setup_failure(connection_id, group_id, &error) {
+            self.fail_at(connection_id, group_id, FailureSource::of(&error), None);
             let _ = self.pool.close(connection_id);
             return Err(failure);
         }
+        let crate::Error::Closed(Closer::Peer, cause) = &error else {
+            return Err(self.client_failure(connection_id, group_id, error));
+        };
+        self.lost.entry(group_id).or_default().record(cause);
         let close_error = self
             .protocols
             .get_mut(&group_id)
@@ -2008,6 +2074,71 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         Ok(())
     }
 
+    /// The run's error for `connection_id`, which failed after setup with
+    /// `error`, a connection error that is not its peer's end: its own
+    /// transport ended it (an abort of the client's stack, such as ntcp's
+    /// fail-closed sync), or cannot tell who did. The measuring client
+    /// failed, not the server, so the run fails at once, as for a parse
+    /// failure; the error and an ERROR line name the connection and the
+    /// cause. The connection is closed.
+    #[cold]
+    fn client_failure(
+        &mut self,
+        connection_id: usize,
+        group_id: usize,
+        error: crate::Error,
+    ) -> crate::Error {
+        let source = FailureSource::of(&error);
+        self.fail_at(connection_id, group_id, source, None);
+        let (local, peer) = self.pool.connection_ends(connection_id);
+        let _ = self.pool.close(connection_id);
+        let addr =
+            |addr: Option<SocketAddr>| addr.map_or_else(|| "?".to_string(), |a| a.to_string());
+        let ended = match source {
+            FailureSource::Local => "the client's transport ended it",
+            _ => "who ended it is undetermined",
+        };
+        tracing::error!(
+            thread_id = self.thread_id,
+            group_id,
+            connection_id,
+            local = %addr(local),
+            peer = %addr(peer),
+            "Connection failed after setup, {ended}: {error}"
+        );
+        error.context(format_args!(
+            "Thread {}, traffic group {group_id}, connection {connection_id} (local {}, peer {}) \
+             failed after setup, {ended}",
+            self.thread_id,
+            addr(local),
+            addr(peer)
+        ))
+    }
+
+    /// Record that this worker fails at `connection_id`, for `source`, with
+    /// where its response stream failed to parse, if it did
+    #[cold]
+    fn fail_at(
+        &mut self,
+        connection_id: usize,
+        group_id: usize,
+        source: FailureSource,
+        parse_failure: Option<&ParseFailure>,
+    ) {
+        let (local_addr, peer_addr) = self.pool.connection_ends(connection_id);
+        self.failure = Some(WorkerFailure {
+            thread_id: self.thread_id,
+            source,
+            connection: Some(FailedConnection {
+                group_id,
+                connection_id,
+                local_addr,
+                peer_addr,
+            }),
+            parse_failure: parse_failure.map(ParseFailureReport::new),
+        });
+    }
+
     /// The run's error for the connection or I/O `error` of `connection_id`
     /// if the connection is still in setup, naming it; none otherwise
     fn setup_failure(
@@ -2017,7 +2148,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         error: &crate::Error,
     ) -> Option<crate::Error> {
         let cause = match error {
-            crate::Error::Connection(cause) => cause.clone(),
+            crate::Error::Connection(cause) | crate::Error::Closed(_, cause) => cause.clone(),
             crate::Error::Io(e) => e.to_string(),
             _ => return None,
         };
@@ -2250,6 +2381,37 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// from before the window opened and after its responses drained.
     pub fn take_ntcp_window(&mut self) -> Option<(NtcpCounters, NtcpCounters)> {
         self.ntcp_window.take()
+    }
+
+    /// The connections whose peer ended them after setup, by traffic group
+    pub fn lost_connections(&self) -> &BTreeMap<usize, LostConnections> {
+        &self.lost
+    }
+
+    /// Where and why the run failed with `error`, this worker's error: at
+    /// the connection it recorded, if it failed at one, else by the
+    /// error's kind
+    pub fn failure(&self, error: &crate::Error) -> WorkerFailure {
+        self.failure.clone().unwrap_or_else(|| WorkerFailure {
+            thread_id: self.thread_id,
+            source: FailureSource::of(error),
+            connection: None,
+            parse_failure: None,
+        })
+    }
+
+    /// The packets the worker's ntcp network discarded so far, over its
+    /// whole run, by drop reason; only the reasons that counted any, and
+    /// none for other transports
+    pub fn ntcp_drops(&self) -> BTreeMap<String, u64> {
+        self.pool.ntcp_counters().map_or_else(BTreeMap::new, |counters| {
+            counters
+                .drops
+                .into_iter()
+                .filter(|&(_, count)| count > 0)
+                .map(|(reason, count)| (reason.to_string(), count))
+                .collect()
+        })
     }
 
     /// Number of connections whose close linger expired, read after the run.
@@ -3029,12 +3191,7 @@ mod tests {
             worker.process_responses(Duration::ZERO).unwrap();
             assert_eq!(global(&worker).total_requests, 1);
             if disconnect {
-                factory
-                    .0
-                    .lock()
-                    .unwrap()
-                    .responses
-                    .push_back(Err(xylem_transport::Error::Connection("closed".into())));
+                factory.0.lock().unwrap().responses.push_back(Err(peer_closed()));
             }
             worker.config.duration = Duration::ZERO;
             worker.run().unwrap();
@@ -3289,17 +3446,25 @@ mod tests {
         let factory = FakeFactory::default();
         let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
         worker.send_requests().unwrap();
-        factory
-            .0
-            .lock()
-            .unwrap()
-            .responses
-            .push_back(Err(xylem_transport::Error::Connection("closed".into())));
+        factory.0.lock().unwrap().responses.push_back(Err(peer_closed()));
         worker.drain_responses().unwrap();
         assert!(factory.0.lock().unwrap().closed);
         assert_eq!(worker.pool.get_state(0).unwrap().pending_count(), 0);
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.failed, counts.timed_out), (1, 1, 0));
+        assert_eq!(lost(&worker).0, 1);
+    }
+
+    /// The error of a connection its peer closed, as a transport reports it
+    fn peer_closed() -> xylem_transport::Error {
+        xylem_transport::Error::Closed(Closer::Peer, "Connection closed by peer".into())
+    }
+
+    /// The lost connections of `worker`'s group 0: their count and errors
+    fn lost(worker: &Worker<FakeGroup, FakeProtocol>) -> (u64, Vec<(String, u64)>) {
+        worker.lost_connections().get(&0).map_or((0, Vec::new()), |lost| {
+            (lost.count, lost.errors.iter().map(|e| (e.error.clone(), e.count)).collect())
+        })
     }
 
     /// A worker whose protocol sets each connection up with one request
@@ -3345,23 +3510,118 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_closed_after_setup_only_fails_its_requests() {
+    fn a_connection_its_peer_closed_after_setup_fails_its_requests_and_is_lost() {
         let factory = FakeFactory::default();
         let mut worker = setup_worker(&factory);
         worker.send_requests().unwrap();
         factory.0.lock().unwrap().responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
         worker.process_responses(Duration::ZERO).unwrap();
         worker.send_requests().unwrap();
-        factory
-            .0
-            .lock()
-            .unwrap()
-            .responses
-            .push_back(Err(xylem_transport::Error::Connection("closed".into())));
+        factory.0.lock().unwrap().responses.push_back(Err(peer_closed()));
         worker.process_responses(Duration::ZERO).unwrap();
         assert!(factory.0.lock().unwrap().closed);
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.failed), (1, 1));
+        // Not reconnected: the run measured one connection fewer
+        assert_eq!(lost(&worker), (1, vec![("Connection closed by peer".into(), 1)]));
+        assert!(worker.failure.is_none());
+    }
+
+    #[test]
+    fn a_connection_the_client_ended_after_setup_fails_the_run_naming_it() {
+        // An abort of the client's own stack, and an end no one can tell
+        // the cause of
+        for (error, source, ended) in [
+            (
+                xylem_transport::Error::Closed(
+                    Closer::Local,
+                    "ntcp recv: connection closed (Aborted)".into(),
+                ),
+                FailureSource::Local,
+                "the client's transport ended it",
+            ),
+            (
+                xylem_transport::Error::Connection(
+                    "ntcp recv: connection closed (no reason)".into(),
+                ),
+                FailureSource::Undetermined,
+                "who ended it is undetermined",
+            ),
+        ] {
+            let factory = FakeFactory::default();
+            let mut worker = setup_worker(&factory);
+            worker.set_thread_id(5);
+            worker.send_requests().unwrap();
+            factory.0.lock().unwrap().responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
+            worker.process_responses(Duration::ZERO).unwrap();
+            worker.send_requests().unwrap();
+            let cause = error.to_string();
+            factory.0.lock().unwrap().responses.push_back(Err(error));
+            let error = worker.process_responses(Duration::ZERO).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{}: Thread 5, traffic group 0, connection 0 (local ?, peer 127.0.0.1:1) \
+                     failed after setup, {ended}: {}",
+                    "Connection error",
+                    cause.trim_start_matches("Connection error: ")
+                )
+            );
+            assert!(factory.0.lock().unwrap().closed);
+            // Nothing is charged to the server
+            assert_eq!(lost(&worker), (0, Vec::new()));
+            let failure = worker.failure(&error);
+            assert_eq!((failure.thread_id, failure.source), (5, source));
+            let connection = failure.connection.unwrap();
+            assert_eq!((connection.group_id, connection.connection_id), (0, 0));
+            assert_eq!(connection.peer_addr, Some("127.0.0.1:1".parse().unwrap()));
+            assert!(failure.parse_failure.is_none());
+        }
+    }
+
+    /// A closed-loop worker with two connections, one request in flight each
+    fn two_connection_worker(factory: &FakeFactory) -> Worker<FakeGroup, FakeProtocol> {
+        let mut stats = TupleStatsCollector::default();
+        stats.register_group_policy(0, SamplingPolicy::Limited { max_samples: 1000, rate: 1.0 });
+        Worker::with_closed_loop(
+            factory,
+            FakeProtocol::default(),
+            stats,
+            WorkerConfig {
+                target: "127.0.0.1:1".parse().unwrap(),
+                duration: Duration::from_millis(100),
+                conn_count: 2,
+                max_pending_per_conn: 1,
+                drain_timeout: FAKE_DRAIN_TIMEOUT,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_write_the_peer_refused_closes_only_its_connection() {
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().send_error = Some((0, || {
+            xylem_transport::Error::Closed(Closer::Peer, "send: Broken pipe (os error 32)".into())
+        }));
+        let mut worker = two_connection_worker(&factory);
+        worker.send_requests().unwrap();
+        // The round's other connection still wrote its request
+        assert_eq!(factory.0.lock().unwrap().sent_on, vec![1]);
+        assert!(worker.pool.get_state(0).unwrap().is_closed());
+        assert!(!worker.pool.get_state(1).unwrap().is_closed());
+        assert_eq!(lost(&worker), (1, vec![("send: Broken pipe (os error 32)".into(), 1)]));
+
+        // A write the client's own stack refused fails the run
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().send_error = Some((0, || {
+            xylem_transport::Error::Closed(Closer::Local, "ntcp send: network stopped".into())
+        }));
+        let mut worker = two_connection_worker(&factory);
+        let error = worker.send_requests().unwrap_err();
+        assert!(matches!(error, crate::Error::Closed(Closer::Local, _)), "{error}");
+        assert!(error.to_string().contains("connection 0 "), "{error}");
+        assert_eq!(lost(&worker), (0, Vec::new()));
     }
 
     #[test]
@@ -3632,12 +3892,7 @@ mod tests {
         .unwrap();
         worker.pool.send(0, &0u64.to_le_bytes(), 0, false).unwrap();
         worker.pool.send(1, &1u64.to_le_bytes(), 1, false).unwrap();
-        factory
-            .0
-            .lock()
-            .unwrap()
-            .responses
-            .push_back(Err(xylem_transport::Error::Connection("closed".into())));
+        factory.0.lock().unwrap().responses.push_back(Err(peer_closed()));
         worker.process_responses(Duration::ZERO).unwrap();
         assert!(worker.pool.get_state(0).unwrap().is_closed());
         assert!(!worker.pool.get_state(1).unwrap().is_closed());
@@ -3659,6 +3914,7 @@ mod tests {
             8
         );
         assert_eq!(worker.stats.request_counts_global().failed, 1);
+        assert_eq!(lost(&worker).0, 1);
         assert_eq!(factory.0.lock().unwrap().timeouts.len(), 2);
         assert!(!worker.has_pending());
         assert!(worker.pool.get_state(1).unwrap().is_closed());
@@ -4534,12 +4790,7 @@ mod tests {
         let counts = worker.stats.request_counts_global();
         assert_eq!(counts.sent, 1);
 
-        factory
-            .0
-            .lock()
-            .unwrap()
-            .responses
-            .push_back(Err(xylem_transport::Error::Connection("closed".into())));
+        factory.0.lock().unwrap().responses.push_back(Err(peer_closed()));
         worker.process_responses(Duration::ZERO).unwrap();
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.failed, counts.unsent), (1, 1, 1));
@@ -5649,8 +5900,12 @@ mod tests {
 
     #[test]
     fn reconnect_failures_and_timeout_close_failed_connection_cleanly() {
-        let conn_err: fn() -> xylem_transport::Error =
-            || xylem_transport::Error::Connection("connection refused".into());
+        let conn_err: fn() -> xylem_transport::Error = || {
+            xylem_transport::Error::Closed(
+                Closer::Peer,
+                "Connection failed: Connection refused (os error 111)".into(),
+            )
+        };
 
         // 1. FailStart and FailFinish close the failed connection while sibling keeps going
         for mode in [ReconnectMode::FailStart(conn_err), ReconnectMode::FailFinish(conn_err)] {
@@ -5700,6 +5955,12 @@ mod tests {
             assert!(worker.pool.get_state(0).unwrap().is_closed(), "{mode:?}");
             assert!(!worker.pool.get_state(1).unwrap().is_closed(), "{mode:?}");
             assert_eq!(worker.pool.connection_ids(), &[1]);
+            // The peer refused the reconnect: the connection is lost
+            assert_eq!(
+                lost(&worker),
+                (1, vec![("Connection failed: Connection refused (os error 111)".into(), 1)]),
+                "{mode:?}"
+            );
         }
 
         // 2. Hung SYN times out and counts open-loop arrival as unsent
@@ -5749,6 +6010,8 @@ mod tests {
         worker.process_responses(Duration::ZERO).unwrap();
         assert!(worker.pool.get_state(0).unwrap().is_closed());
         assert_eq!(worker.stats.request_counts_global().unsent, 1);
+        // The peer did not answer the connect in time: the connection is lost
+        assert_eq!(lost(&worker), (1, vec![("Connection timeout".into(), 1)]));
     }
 
     fn drive_one_open_loop_send(

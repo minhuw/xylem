@@ -4,14 +4,15 @@ use clap_complete::{generate, Shell};
 use schemars::schema_for;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use xylem_core::threading::{
-    CpuPinning, IdleHoldBarrier, MeasurementHook, StartTicket, ThreadingRuntime, Worker,
-    WorkerConfig,
+    CpuPinning, FailureSource, IdleHoldBarrier, LostConnections, MeasurementHook, StartTicket,
+    ThreadingRuntime, Worker, WorkerConfig, WorkerFailure,
 };
 use xylem_transport::{TcpTransportFactory, UdpTransportFactory};
 
+use output::failure::{write_failure_report, FailureReport, ThreadAccount};
 use xylem_cli::{completions, config, output, thresholds};
 
 use config::ProfileConfig;
@@ -454,6 +455,10 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     // Support multiple traffic groups per thread with per-group protocols.
     // Each thread connects, then waits at the start gate: every thread starts
     // at the same time, which anchors every schedule and the stats' buckets.
+    // What each worker thread reports once it returns: the lost connections
+    // of the results, and what a failed run's report needs
+    let accounts: Arc<Mutex<Vec<ThreadAccount>>> = Arc::default();
+    let accounts_for_worker = Arc::clone(&accounts);
     let build_worker = move |thread_idx, start, prepared| {
         let start = (start, prepared);
         // Abort the idle_hold barrier if this thread fails or unwinds before
@@ -688,6 +693,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             experiment: &config::ExperimentConfig,
             idle_hold_barrier: Option<Arc<IdleHoldBarrier>>,
             measurement_hook: Option<Arc<MeasurementHook>>,
+            accounts: &Mutex<Vec<ThreadAccount>>,
             start: (StartTicket, Option<xylem_core::threading::PreloadTicket>),
         ) -> xylem_core::Result<(S, WorkerReport, WorkerDiagnostics)>
         where
@@ -717,7 +723,14 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             worker.set_unbounded_duration(experiment.duration.is_none());
 
             worker.set_warmup_preparation(start.1);
-            worker.run_with_start(start.0)?;
+            let run = worker.run_with_start(start.0);
+            accounts.lock().unwrap_or_else(PoisonError::into_inner).push(ThreadAccount {
+                thread_id: thread_idx,
+                failure: run.as_ref().err().map(|error| worker.failure(error)),
+                ntcp_drops: worker.ntcp_drops(),
+                lost_connections: worker.lost_connections().clone(),
+            });
+            run?;
             let calibration = worker
                 .clock_calibration()
                 .map(|report| output::NicClockCalibration::new(thread_idx, &report));
@@ -761,6 +774,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                     &config_for_worker.experiment,
                     idle_hold_barrier,
                     measurement_hook,
+                    &accounts_for_worker,
                     start,
                 )
             }
@@ -786,6 +800,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                     &config_for_worker.experiment,
                     idle_hold_barrier,
                     measurement_hook,
+                    &accounts_for_worker,
                     start,
                 )
             }
@@ -827,6 +842,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                     &config_for_worker.experiment,
                     idle_hold_barrier,
                     measurement_hook,
+                    &accounts_for_worker,
                     start,
                 )
             }
@@ -866,6 +882,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                             &config_for_worker.experiment,
                             idle_hold_barrier,
                             measurement_hook,
+                            &accounts_for_worker,
                             start,
                         )
                     }
@@ -899,6 +916,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                             &config_for_worker.experiment,
                             idle_hold_barrier,
                             measurement_hook,
+                            &accounts_for_worker,
                             start,
                         )
                     }
@@ -935,6 +953,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                             &config_for_worker.experiment,
                             idle_hold_barrier,
                             measurement_hook,
+                            &accounts_for_worker,
                             start,
                         )
                     }
@@ -974,11 +993,42 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             ((stats, report), worker_thread)
         })
     };
+    // Each thread's work, recording the failure of a thread that failed
+    // before its worker ran (connecting, say), which reported nothing
+    let accounts_for_failure = Arc::clone(&accounts);
+    let build_worker = move |thread_idx, start, prepared| {
+        let result = build_worker(thread_idx, start, prepared);
+        if let Err(error) = &result {
+            let mut accounts = accounts_for_failure.lock().unwrap_or_else(PoisonError::into_inner);
+            if !accounts.iter().any(|account| account.thread_id == thread_idx) {
+                accounts.push(ThreadAccount {
+                    thread_id: thread_idx,
+                    failure: Some(WorkerFailure {
+                        thread_id: thread_idx,
+                        source: FailureSource::of(error),
+                        connection: None,
+                        parse_failure: None,
+                    }),
+                    ntcp_drops: Default::default(),
+                    lost_connections: Default::default(),
+                });
+            }
+        }
+        result
+    };
     let run_result = runtime.run_workers_with_preparation(warmup_reservation, build_worker);
+    let accounts = std::mem::take(&mut *accounts.lock().unwrap_or_else(PoisonError::into_inner));
 
     let results = match run_result {
         Ok(results) => results,
         Err(e) => {
+            // No results: readers take a results file for a run that
+            // produced results. The report goes where no `*.json` glob
+            // finds it.
+            let group_names: Vec<String> =
+                config.traffic_groups.iter().map(|group| group.name.clone()).collect();
+            let report = FailureReport::new(&e, accounts, &thread_ids, &group_names);
+            write_failure_report(&report, &config.output.file);
             #[cfg(feature = "evalsync")]
             if evalsync_enabled {
                 if let Err(abort_err) = evalsync::abort() {
@@ -1069,6 +1119,14 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     detailed_results.nic_clock_calibration.sort_by_key(|c| c.thread_id);
     detailed_results.set_connection_addrs(local_addrs);
     detailed_results.set_verification_reports(verification_reports);
+    let mut lost_connections: std::collections::BTreeMap<usize, LostConnections> =
+        std::collections::BTreeMap::new();
+    for account in &accounts {
+        for (&group_id, lost) in &account.lost_connections {
+            lost_connections.entry(group_id).or_default().merge(lost);
+        }
+    }
+    detailed_results.set_lost_connections(lost_connections);
     worker_threads.sort_by_key(|thread| thread.thread_id);
     detailed_results.worker_threads = worker_threads;
     let verdict = thresholds::evaluate(&mut detailed_results, &config);

@@ -41,7 +41,7 @@
 //! Linux's rate limits; `close_all` warns if any of them was not sent.
 
 use crate::{
-    ClockCalibrationReport, ConnectionGroup, ConnectionTransportInfo, Error, KernelClock,
+    ClockCalibrationReport, Closer, ConnectionGroup, ConnectionTransportInfo, Error, KernelClock,
     KernelTimestamp, NtcpCounters, RecvOutcome, Result, SendProgress, SendReceipt, Timestamp,
     TransportFactory, TxRange, TxTimestampInfo,
 };
@@ -498,7 +498,7 @@ fn network_error(context: &str, e: ntcp_native::Error) -> Error {
             format!("{context}: no ephemeral port is left for this destination (EADDRNOTAVAIL)"),
         )),
         ntcp_native::Error::ConnectionClosed(reason) => {
-            Error::Connection(format!("{context}: connection closed ({})", reason_text(reason)))
+            closed_error(format!("{context}: connection closed ({})", reason_text(reason)), reason)
         }
         e => Error::Connection(format!("{context}: {e}")),
     }
@@ -506,6 +506,42 @@ fn network_error(context: &str, e: ntcp_native::Error) -> Error {
 
 fn reason_text(reason: Option<CloseReason>) -> String {
     reason.map_or_else(|| "no reason".to_string(), |r| format!("{r:?}"))
+}
+
+/// Who ended a connection that closed with `reason`, if the reason tells
+///
+/// The peer, for a reset (`Reset`), a close (`Normal`) or a timeout
+/// (`TimedOut`): under xylem only the peer's silence times a connection out
+/// (the retransmission or user timeout, R2, the SYN's limit, keepalive),
+/// since ntcp-native sets no application timeout and never resumes a
+/// suspended clock, the other causes of `TimedOut`. The client's own stack,
+/// for an abort (`Aborted`), which only it makes: the fast path's
+/// fail-closed sync that would have rewound RCV.NXT (FAST_PATH_RX_REWIND),
+/// an abort of its own, or abandoned output. Neither for a network error
+/// (`NetworkError`, a hard ICMP error or the local neighbour's failure) or
+/// no reason.
+///
+/// `TimedOut` is the peer's only while xylem sets neither
+/// `Endpoint::set_application_timeout` nor `set_user_timeout`: ntcp's
+/// application-deadline timeouts (connection.rs:6997,
+/// connection_local_repair.rs:247/290/336 and the application half of
+/// connection.rs:17564 at f51c6a52) are the client's own, so setting either
+/// means this mapping must change.
+fn closer(reason: Option<CloseReason>) -> Option<Closer> {
+    match reason? {
+        CloseReason::Reset | CloseReason::Normal | CloseReason::TimedOut => Some(Closer::Peer),
+        CloseReason::Aborted => Some(Closer::Local),
+        CloseReason::NetworkError => None,
+    }
+}
+
+/// The error `message` of a connection that closed with `reason`,
+/// attributed as [`closer`] tells
+fn closed_error(message: String, reason: Option<CloseReason>) -> Error {
+    match closer(reason) {
+        Some(closer) => Error::Closed(closer, message),
+        None => Error::Connection(message),
+    }
 }
 
 /// Read 32 bytes from the kernel CSPRNG for ntcp's TCP secret
@@ -550,6 +586,10 @@ pub struct NtcpConnectionGroup<P: NtcpBackend> {
     closing: Vec<ConnId>,
     /// Cumulative number of connections still waiting for that handshake at the linger deadline
     close_linger_timeouts: u64,
+    /// Discards a test counts in the network's at teardown, for those no
+    /// test traffic reaches
+    #[cfg(test)]
+    test_drops: ntcp::DropCounts,
     /// Reused buffer for `drain_events`
     events: Vec<Event>,
     /// Reused buffer for `drain_timestamps`, created with the first
@@ -639,6 +679,8 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             slots: SlotTable::new(),
             closing: Vec::new(),
             close_linger_timeouts: 0,
+            #[cfg(test)]
+            test_drops: ntcp::DropCounts::default(),
             events: vec![Event::NetworkStopped; EVENT_BATCH],
             stamp_records: Vec::new(),
             tx_stamps: Vec::new(),
@@ -748,7 +790,10 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     fn network_error(&self, context: &str, e: ntcp_native::Error) -> Error {
         match (&e, self.network.failure()) {
             (ntcp_native::Error::Stopped, Some(failure)) => {
-                Error::Connection(format!("{context}: {e}: {failure}"))
+                Error::Closed(Closer::Local, format!("{context}: {e}: {failure}"))
+            }
+            (ntcp_native::Error::Stopped, None) => {
+                Error::Closed(Closer::Local, format!("{context}: {e}"))
             }
             _ => network_error(context, e),
         }
@@ -1126,6 +1171,62 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         line
     }
 
+    /// Close every connection and drive the network until their closes
+    /// finish or the close linger passes, for `close_all`
+    fn close_and_linger(&mut self) -> Result<()> {
+        let ids: Vec<usize> = self.slots.live_handles().map(|(id, _)| id).collect();
+        for id in ids {
+            self.close(id)?;
+        }
+
+        // Keep driving so the FINs, their retransmissions and the final
+        // ACKs reach the peers; dropping the network sends nothing
+        let deadline = self.deadline_after(self.close_linger);
+        loop {
+            let (report, more_events) = match self.service() {
+                Ok(service) => service,
+                // A stopped network cannot send anything more
+                Err(_) if self.network.is_stopped() => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            // ntcp frees a closed connection's slot once its `Closed` event
+            // and all its TX timestamp records were drained
+            self.drain_stamps();
+            // A final ACK can still be queued when its connection enters TIME-WAIT.
+            let done = self.closes_done();
+            if done && !report.tx_blocked && report.transmitted == 0 {
+                return Ok(());
+            }
+            if self.now() >= deadline {
+                let pending = self.closing.len();
+                self.close_linger_timeouts += pending as u64;
+                self.closing.clear();
+                tracing::debug!(
+                    "ntcp: {pending} connection(s) still closing after the {:?} linger",
+                    self.close_linger
+                );
+                return Ok(());
+            }
+            // After sending the final ACK, drive once more to observe a quiet transmitter.
+            if !report.more_work && !more_events && (!done || report.tx_blocked) {
+                self.wait(deadline)?;
+            }
+        }
+    }
+
+    /// The stack's counters at teardown, without the device's, and with
+    /// the discards a test counted
+    fn teardown_counters(&self) -> Counters {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut counters = self.network.stack_counters();
+        #[cfg(test)]
+        {
+            counters.drops += self.test_drops;
+            counters.discarded = counters.drops.total();
+        }
+        counters
+    }
+
     /// Log the run's counters, as `close_all` does before it closes the
     /// connections
     #[cold]
@@ -1415,6 +1516,35 @@ fn drop_reasons(counters: &Counters) -> String {
     reasons.join(", ")
 }
 
+/// The run's error if the network counted FAST_PATH_RX_REWIND: its fast
+/// path refused a sync that would have rewound RCV.NXT and aborted the
+/// connection, so the client's stack failed. A read or write of the
+/// connection reports the abort only if one came after it, and it may have
+/// come during the drain or the close. FAST_PATH_SYNC_PENDING, input
+/// dropped while a connection waited for its sync, fails nothing: the peer
+/// retransmits it.
+fn rx_rewind_failure(local: impl std::fmt::Display, counters: &Counters) -> Result<()> {
+    let rewinds: u64 = counters
+        .drops
+        .iter()
+        .filter(|(reason, _)| reason.name() == "FAST_PATH_RX_REWIND")
+        .map(|(_, count)| count)
+        .sum();
+    if rewinds == 0 {
+        return Ok(());
+    }
+    Err(Error::Closed(
+        Closer::Local,
+        format!(
+            "ntcp ({local}) counted FAST_PATH_RX_REWIND {rewinds}: its fast path aborted a \
+             connection for a sync that would have rewound RCV.NXT, so the client's stack \
+             failed (discarded {} packets: {})",
+            counters.discarded,
+            drop_reasons(counters)
+        ),
+    ))
+}
+
 /// Each ICMP output count that is nonzero, by its `IcmpOutputCounters`
 /// field: "echo_replies 3, rate_limited_global 1"
 fn icmp_counts(icmp: &IcmpOutputCounters) -> String {
@@ -1578,10 +1708,10 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
                 self.slots.remove(id);
                 let reason = self.network.connection_info(conn).ok().and_then(|i| i.reason);
                 let _ = self.network.close(conn);
-                return Err(Error::Connection(format!(
-                    "Connection to {target} failed: {}",
-                    reason_text(reason)
-                )));
+                return Err(closed_error(
+                    format!("Connection to {target} failed: {}", reason_text(reason)),
+                    reason,
+                ));
             }
             if self.now() >= deadline {
                 self.slots.remove(id);
@@ -1792,46 +1922,16 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         Ok(())
     }
 
+    /// Close every connection, then fail if the fast path aborted any
+    /// connection for a sync that would have rewound RCV.NXT, at any time
+    /// of the run, the drain and this close included: the network counted
+    /// FAST_PATH_RX_REWIND
     fn close_all(&mut self) -> Result<()> {
         self.report_counters();
-        let ids: Vec<usize> = self.slots.live_handles().map(|(id, _)| id).collect();
-        for id in ids {
-            self.close(id)?;
-        }
-
-        // Keep driving so the FINs, their retransmissions and the final
-        // ACKs reach the peers; dropping the network sends nothing
-        let deadline = self.deadline_after(self.close_linger);
-        loop {
-            let (report, more_events) = match self.service() {
-                Ok(service) => service,
-                // A stopped network cannot send anything more
-                Err(_) if self.network.is_stopped() => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            // ntcp frees a closed connection's slot once its `Closed` event
-            // and all its TX timestamp records were drained
-            self.drain_stamps();
-            // A final ACK can still be queued when its connection enters TIME-WAIT.
-            let done = self.closes_done();
-            if done && !report.tx_blocked && report.transmitted == 0 {
-                return Ok(());
-            }
-            if self.now() >= deadline {
-                let pending = self.closing.len();
-                self.close_linger_timeouts += pending as u64;
-                self.closing.clear();
-                tracing::debug!(
-                    "ntcp: {pending} connection(s) still closing after the {:?} linger",
-                    self.close_linger
-                );
-                return Ok(());
-            }
-            // After sending the final ACK, drive once more to observe a quiet transmitter.
-            if !report.more_work && !more_events && (!done || report.tx_blocked) {
-                self.wait(deadline)?;
-            }
-        }
+        let closed = self.close_and_linger();
+        // Read after the linger, which drives the network too
+        rx_rewind_failure(self.network.config().local_address, &self.teardown_counters())
+            .and(closed)
     }
 
     /// The run's counters, as `close_all` logs them, and the fast path's,
@@ -2187,6 +2287,39 @@ mod tests {
         }
     }
 
+    /// A link end that, once muted, loses every packet both ways, as a path
+    /// to a peer that stopped answering
+    struct MuteWire {
+        wire: Wire,
+        mute: Arc<AtomicBool>,
+    }
+
+    impl PacketIo for MuteWire {
+        fn layer(&self) -> PacketLayer {
+            PacketLayer::Ip
+        }
+        fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
+            while self.mute.load(Ordering::Relaxed) {
+                if self.wire.receive(out)?.is_none() {
+                    return Ok(None);
+                }
+            }
+            self.wire.receive(out)
+        }
+        fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+            if self.mute.load(Ordering::Relaxed) {
+                return Ok(TxOutcome::Submitted);
+            }
+            self.wire.transmit(packet)
+        }
+    }
+
+    impl NtcpBackend for MuteWire {
+        fn wait_fd(&self) -> Option<RawFd> {
+            self.wire.wait_fd()
+        }
+    }
+
     /// A link end that corrupts the TCP checksum of each SYN-ACK it
     /// receives, as a peer's TX checksum offload leaves it partial on a veth
     struct SynAckCorruptingWire(Wire);
@@ -2294,6 +2427,8 @@ mod tests {
         },
         /// After echoing this many bytes
         After(usize),
+        /// By a reset (RST), after echoing this many bytes
+        ResetAfter(usize),
         /// Never: the connection stays half-open after the client's FIN
         Never,
     }
@@ -2380,10 +2515,12 @@ mod tests {
                         deferred_fins.push(*id);
                         false
                     }
-                    ServerClose::After(n) => !open || *echoed >= *n,
+                    ServerClose::After(n) | ServerClose::ResetAfter(n) => !open || *echoed >= *n,
                     ServerClose::DelayedFin { .. } | ServerClose::Never => false,
                 };
-                if close_now {
+                if close_now && matches!(close, ServerClose::ResetAfter(_)) {
+                    let _ = network.abort(*id);
+                } else if close_now {
                     let _ = network.close(*id);
                 }
                 open && !close_now
@@ -2586,7 +2723,8 @@ mod tests {
         let _server = EchoServer::start(b, false, ServerClose::OnEof);
         let mut group = client(a);
         let err = group.add_connection(&server_addr()).unwrap_err();
-        assert!(matches!(err, Error::Connection(_)), "{err}");
+        // The peer's RST ended it
+        assert!(matches!(&err, Error::Closed(Closer::Peer, m) if m.ends_with("Reset")), "{err}");
         assert_eq!(group.len(), 0);
         assert!(matches!(group.send(0, b"x"), Err(Error::Connection(_))));
     }
@@ -2758,6 +2896,124 @@ mod tests {
         assert_eq!(group.close_linger_timeouts(), Some(4));
     }
 
+    /// Poll and receive on `id` until a receive fails, and return the error
+    fn recv_error<P: NtcpBackend>(group: &mut NtcpConnectionGroup<P>, id: usize) -> Error {
+        let mut ready = Vec::new();
+        let mut buf = [0u8; 1024];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "no receive failed");
+            group.poll(Duration::from_millis(100), &mut ready).unwrap();
+            if ready.contains(&id) {
+                if let Err(e) = group.recv(id, &mut buf) {
+                    return e;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_close_reason_names_who_ended_the_connection() {
+        for (reason, closer) in [
+            (Some(CloseReason::Reset), Some(Closer::Peer)),
+            (Some(CloseReason::Normal), Some(Closer::Peer)),
+            (Some(CloseReason::TimedOut), Some(Closer::Peer)),
+            (Some(CloseReason::Aborted), Some(Closer::Local)),
+            (Some(CloseReason::NetworkError), None),
+            (None, None),
+        ] {
+            let error = network_error("ntcp recv", ntcp_native::Error::ConnectionClosed(reason));
+            let text = format!("ntcp recv: connection closed ({})", reason_text(reason));
+            match closer {
+                Some(closer) => assert!(
+                    matches!(&error, Error::Closed(c, m) if *c == closer && *m == text),
+                    "{reason:?}: {error}"
+                ),
+                None => assert!(
+                    matches!(&error, Error::Connection(m) if *m == text),
+                    "{reason:?}: {error}"
+                ),
+            }
+        }
+        // Anything else ntcp refuses names no closer either
+        let error = network_error("ntcp recv", ntcp_native::Error::InvalidHandle);
+        assert!(matches!(error, Error::Connection(_)), "{error}");
+    }
+
+    #[test]
+    fn a_peer_reset_ends_the_connection_as_the_peer_s() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::ResetAfter(4));
+        let mut group = client(a);
+        let id = group.add_connection(&server_addr()).unwrap();
+        group.send(id, b"ping").unwrap();
+        let err = recv_error(&mut group, id);
+        assert_eq!(err.to_string(), "Connection error: ntcp recv: connection closed (Reset)");
+        assert!(matches!(err, Error::Closed(Closer::Peer, _)), "{err}");
+    }
+
+    #[test]
+    fn a_peer_that_stops_answering_times_out_as_the_peer_s_end() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::Never);
+        let mute = Arc::new(AtomicBool::new(false));
+        let mut config = network_config(CLIENT);
+        // R2 after 300 ms without progress, instead of 300 s
+        config.tcp.connection.user_timeout_us = 300_000;
+        let wire = MuteWire { wire: a, mute: mute.clone() };
+        let mut group = NtcpConnectionGroup::new(config, wire).unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        group.send(id, b"ping").unwrap();
+        assert_eq!(recv_exact(&mut group, id, 4), b"ping");
+        // Nothing reaches the peer or comes back from now on: the stack
+        // retransmits the request until R2 gives up on the connection
+        mute.store(true, Ordering::Relaxed);
+        group.send(id, b"lost").unwrap();
+        let err = recv_error(&mut group, id);
+        assert_eq!(err.to_string(), "Connection error: ntcp recv: connection closed (TimedOut)");
+        assert!(matches!(err, Error::Closed(Closer::Peer, _)), "{err}");
+    }
+
+    /// A group whose network counts one discard of each of `reasons`, as
+    /// ntcp's Endpoint does, by the time it closes, with its link's other end
+    fn group_counting(reasons: &[ntcp::DropReason]) -> (NtcpConnectionGroup<Wire>, Wire) {
+        let (a, b) = link();
+        let mut group = client(a);
+        let mut recorder = ntcp::DropRecorder::new();
+        for &reason in reasons {
+            recorder.record(reason, group.network().now(), 0, || ntcp::DropSubject::Unknown);
+        }
+        group.test_drops = recorder.counts();
+        (group, b)
+    }
+
+    #[test]
+    fn close_all_fails_once_the_fast_path_refused_to_rewind_rcv_nxt() {
+        // Counted at any time before or during the close: no read or write
+        // need have seen the connection it aborted
+        let (mut group, _peer) = group_counting(&[
+            ntcp::DropReason::FastPathSyncPending,
+            ntcp::DropReason::FastPathRxRewind,
+            ntcp::DropReason::FastPathRxRewind,
+        ]);
+        let err = group.close_all().unwrap_err();
+        assert!(matches!(err, Error::Closed(Closer::Local, _)), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "Connection error: ntcp (10.99.0.2) counted FAST_PATH_RX_REWIND 2: its fast path \
+             aborted a connection for a sync that would have rewound RCV.NXT, so the client's \
+             stack failed (discarded 3 packets: FAST_PATH_SYNC_PENDING 1, FAST_PATH_RX_REWIND 2)"
+        );
+    }
+
+    #[test]
+    fn close_all_passes_a_sync_pending_drop_which_the_peer_retransmits() {
+        let (mut group, _peer) = group_counting(&[ntcp::DropReason::FastPathSyncPending]);
+        group.close_all().unwrap();
+        let (mut group, _peer) = group_counting(&[]);
+        group.close_all().unwrap();
+    }
+
     #[test]
     fn drop_reasons_name_each_reason_that_counted() {
         let (a, b) = link();
@@ -2916,8 +3172,9 @@ mod tests {
             group.recv(id, &mut [0u8; 8]).unwrap_err(),
             group.add_connection(&server_addr()).unwrap_err(),
         ] {
+            // The client's own network stopped
             assert!(
-                matches!(&err, Error::Connection(m) if m.contains("stopped")
+                matches!(&err, Error::Closed(Closer::Local, m) if m.contains("stopped")
                 && m.contains("the link broke")),
                 "{err}"
             );

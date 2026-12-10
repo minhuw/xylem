@@ -196,6 +196,10 @@ Each `ntcp_counters` line also samples TCP fast-path state and cumulative events
 
 The RX counters describe individual fallback branches. They include events on control packets and omit traffic handled outside the burst path. ntcp exposes no cumulative count of fast RX data admissions for this API, so an RX hit fraction cannot be derived from these fields. Enabling NIC timestamp ranges prevents TCP fast-path admission. A measured worker with accepted writes can therefore have a genuine zero TX hit fraction.
 
+## Connection ends
+
+A connection's close reason tells xylem who ended it: `Reset`, `Normal` and `TimedOut` (R2, the SYN limit or keepalive giving up on a silent peer) are the peer's end, which makes the run invalid; `Aborted`, an abort of the client's own stack, fails the run (exit status 1), and so does a stopped network or a reason that names no side (`NetworkError`, none). A worker whose network counted any `FAST_PATH_RX_REWIND` discard by the time it closed its connections also fails the run, naming the count. See [lost connections](../thresholds.md#lost-connections).
+
 ## Buffer memory
 
 ntcp sizes buffers as Linux does: each connection starts with a 64 KiB receive window and a 64 KiB send limit, the receive buffer grows with what the application reads per round trip (up to 32 MiB, window scale 10), and the send limit grows with the congestion window (up to 4 MiB). A connection is charged only what it has allocated: about 1.6 KB when it opens, a send ring at its first write (6 KB for a small request), which grows with the data it holds queued, and the data it receives while that is held unread or beyond a gap (each frame's length plus its queue slot; on DPDK and AF_XDP, where ntcp holds the device's frame itself, the frame's size in the device's pool), returned as it is read.

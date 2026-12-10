@@ -99,14 +99,30 @@ use std::time::Duration;
 /// Result type for transport operations
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Who ended a connection, as its transport tells (see [`Error::Closed`])
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closer {
+    /// The peer: it reset or closed the connection, refused a reconnect, or
+    /// stopped answering until the stack gave up on it (a retransmission,
+    /// user or keepalive timeout)
+    Peer,
+    /// The client's own stack: an abort it made itself (for a broken
+    /// invariant, say), or its network stopped
+    Local,
+}
+
 /// Transport layer error types
 #[derive(Debug)]
 pub enum Error {
     /// I/O errors from transport layer
     Io(std::io::Error),
 
-    /// Connection errors
+    /// Connection errors the transport cannot attribute to the peer or to
+    /// itself
     Connection(String),
+
+    /// A connection that ended, and who ended it
+    Closed(Closer, String),
 
     /// Configuration errors
     Config(String),
@@ -119,9 +135,37 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => write!(f, "I/O error: {e}"),
-            Error::Connection(msg) => write!(f, "Connection error: {msg}"),
+            Error::Connection(msg) | Error::Closed(_, msg) => {
+                write!(f, "Connection error: {msg}")
+            }
             Error::Config(msg) => write!(f, "Configuration error: {msg}"),
             Error::Other(msg) => write!(f, "Error: {msg}"),
+        }
+    }
+}
+
+impl Error {
+    /// The error of a kernel stream socket's `call` that failed with `e`:
+    /// the peer's end for a reset (ECONNRESET), a write after its close
+    /// (EPIPE), a refused connect (ECONNREFUSED) or a retransmission
+    /// timeout (ETIMEDOUT); any other is the client's own I/O error
+    pub(crate) fn stream(call: &str, e: std::io::Error) -> Error {
+        use std::io::ErrorKind;
+        match e.kind() {
+            ErrorKind::ConnectionReset
+            | ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::TimedOut => Error::Closed(Closer::Peer, format!("{call}: {e}")),
+            _ => Error::Io(e),
+        }
+    }
+
+    /// The error of a kernel stream socket's connect that failed with `e`:
+    /// the peer's end as for [`Self::stream`], else unattributed
+    pub(crate) fn connect_failed(e: std::io::Error) -> Error {
+        match Error::stream("Connection failed", e) {
+            Error::Io(e) => Error::Connection(format!("Connection failed: {e}")),
+            closed => closed,
         }
     }
 }

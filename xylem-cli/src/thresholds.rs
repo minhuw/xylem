@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use xylem_core::stats::{BreakdownClock, ErrorKindCounts, RequestCounts, LATE_SEND_THRESHOLD};
+use xylem_core::threading::LostConnections;
 use xylem_core::traffic_group::{PolicyConfig, TimestampSourceConfig, TrafficGroupConfig};
 
 /// Outcome of a run, from its validity checks and thresholds
@@ -125,6 +126,11 @@ pub enum ValidityCheck {
     /// Fraction of verified responses that failed opt-in payload verification;
     /// fails on any mismatch or when zero responses were verified
     Verification,
+    /// Connections of a group whose peer ended them after setup (reset,
+    /// closed, refused their reconnect, or stopped answering until their
+    /// transport gave up); fails on any. It cannot be skipped.
+    #[schemars(skip)]
+    LostConnections,
 }
 
 impl ValidityCheck {
@@ -136,6 +142,7 @@ impl ValidityCheck {
             ValidityCheck::LateSends => "late_sends",
             ValidityCheck::KernelSplit => "kernel_split",
             ValidityCheck::Verification => "verification",
+            ValidityCheck::LostConnections => "lost_connections",
         }
     }
 }
@@ -173,7 +180,9 @@ impl ValidityResult {
     pub fn observed_text(&self) -> String {
         match (self.check, self.observed) {
             (_, None) => "n/a".to_string(),
-            (ValidityCheck::RequestsSent, Some(value)) => format!("{value:.0}"),
+            (ValidityCheck::RequestsSent | ValidityCheck::LostConnections, Some(value)) => {
+                format!("{value:.0}")
+            }
             (_, Some(value)) => percent(value),
         }
     }
@@ -184,6 +193,7 @@ impl ValidityResult {
         match self.check {
             ValidityCheck::KernelSplit => format!("> {}", percent(self.limit)),
             ValidityCheck::RequestsSent => format!("> {:.0}", self.limit),
+            ValidityCheck::LostConnections => format!("{:.0}", self.limit),
             _ => percent(self.limit),
         }
     }
@@ -200,7 +210,9 @@ impl ValidityResult {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ValidityConfig {
-    /// Run the checks (default true). With false, a run is never invalid.
+    /// Run the checks (default true). With false, only "lost_connections"
+    /// runs: a connection the peer ended after setup still makes the run
+    /// invalid.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     /// Largest fraction of a group's intended sends (`sent + unsent`) that may
@@ -253,12 +265,18 @@ impl ValidityConfig {
                 ));
             }
         }
+        if self.skip.contains(&ValidityCheck::LostConnections) {
+            errors.push(anyhow::anyhow!(
+                "validity.skip cannot skip \"lost_connections\": a run that lost a connection \
+                 measured fewer connections than configured"
+            ));
+        }
     }
 
-    /// The checks to run, with their limits
+    /// The checks to run, with their limits; "lost_connections" always runs
     fn checks(&self) -> Vec<(ValidityCheck, f64)> {
         if !self.enabled {
-            return Vec::new();
+            return vec![(ValidityCheck::LostConnections, 0.0)];
         }
         [
             (ValidityCheck::RequestsSent, 0.0),
@@ -266,6 +284,7 @@ impl ValidityConfig {
             (ValidityCheck::LateSends, self.max_late_send_ratio),
             (ValidityCheck::KernelSplit, 0.0),
             (ValidityCheck::Verification, 0.0),
+            (ValidityCheck::LostConnections, 0.0),
         ]
         .into_iter()
         .filter(|(check, _)| !self.skip.contains(check))
@@ -906,6 +925,7 @@ fn check_validity(
                 ValidityCheck::RequestsSent
                     | ValidityCheck::KernelSplit
                     | ValidityCheck::Verification
+                    | ValidityCheck::LostConnections
             ) || closed_loop
             {
                 continue;
@@ -927,8 +947,41 @@ fn check_validity(
         ) {
             outcomes.push(outcome);
         }
+        if checks.iter().any(|&(check, _)| check == ValidityCheck::LostConnections) {
+            if let Some(outcome) = check_lost_connections_validity(
+                group,
+                group_result.and_then(|g| g.lost_connections.as_ref()),
+            ) {
+                outcomes.push(outcome);
+            }
+        }
     }
     outcomes
+}
+
+/// Evaluate the lost-connection validity check for one traffic group: it
+/// fails when the peer ended any of the group's connections after setup,
+/// since the worker closes such a connection for good, and passes silently
+/// otherwise, like "requests_sent"
+fn check_lost_connections_validity(
+    group: &TrafficGroupConfig,
+    lost: Option<&LostConnections>,
+) -> Option<ValidityResult> {
+    let lost = lost.filter(|lost| lost.count > 0)?;
+    let reason = format!(
+        "the peer ended {} connection(s) after setup, which were not reconnected: {}",
+        lost.count,
+        lost.summary()
+    );
+    tracing::error!("Invalid run: traffic group '{}': {}", group.name, reason);
+    Some(ValidityResult {
+        check: ValidityCheck::LostConnections,
+        group: Some(group.name.clone()),
+        observed: Some(lost.count as f64),
+        limit: 0.0,
+        ok: false,
+        reason: Some(reason),
+    })
 }
 
 /// Evaluate the non-empty activity validity check for one traffic group.
@@ -1158,8 +1211,11 @@ fn check_group_validity(
     let (count, total) = match check {
         ValidityCheck::Unsent => (requests.unsent, requests.sent + requests.unsent),
         ValidityCheck::LateSends => (requests.late_sends, requests.sent),
-        ValidityCheck::RequestsSent | ValidityCheck::KernelSplit | ValidityCheck::Verification => {
-            unreachable!("check_validity checks requests_sent, kernel splits and verification")
+        ValidityCheck::RequestsSent
+        | ValidityCheck::KernelSplit
+        | ValidityCheck::Verification
+        | ValidityCheck::LostConnections => {
+            unreachable!("check_validity checks these elsewhere")
         }
     };
     let observed = if total == 0 {
@@ -1190,8 +1246,11 @@ fn check_group_validity(
             percent(observed),
             percent(limit),
         ),
-        ValidityCheck::RequestsSent | ValidityCheck::KernelSplit | ValidityCheck::Verification => {
-            unreachable!("check_validity checks requests_sent, kernel splits and verification")
+        ValidityCheck::RequestsSent
+        | ValidityCheck::KernelSplit
+        | ValidityCheck::Verification
+        | ValidityCheck::LostConnections => {
+            unreachable!("check_validity checks these elsewhere")
         }
     };
     outcome(Some(observed), Some(reason))
@@ -2680,11 +2739,58 @@ enabled = false
             ("max_late_send_ratio = -0.1", "validity.max_late_send_ratio must be a fraction"),
             ("max_late_send_ratio = nan", "validity.max_late_send_ratio must be a fraction"),
             ("skip = [\"slow\"]", "unknown variant `slow`"),
+            (
+                "skip = [\"lost_connections\"]",
+                "validity.skip cannot skip \"lost_connections\"",
+            ),
             ("max_unsent = 0.1", "unknown field `max_unsent`"),
         ] {
             let error = format!("{:#}", profile(&format!("[validity]\n{validity}")).unwrap_err());
             assert!(error.contains(expected), "{validity}: {error}");
         }
+    }
+
+    #[test]
+    fn a_group_that_lost_connections_makes_the_run_invalid_naming_their_errors() {
+        let config = profile("").unwrap();
+        let mut results = results(&config);
+        assert_eq!(evaluate(&mut results, &config), Verdict::Pass);
+        assert!(results.validity.iter().all(|c| c.check != ValidityCheck::LostConnections));
+        // The closed-loop group, which no other check covers
+        let mut lost = LostConnections::default();
+        for error in ["recv: Connection reset by peer (os error 104)"; 2] {
+            lost.record(error);
+        }
+        lost.record("Connection closed by peer");
+        let batch = results.traffic_groups.iter_mut().find(|g| g.name == "batch").unwrap();
+        batch.lost_connections = Some(lost);
+        assert_eq!(evaluate(&mut results, &config), Verdict::InvalidRun);
+        let failed: Vec<_> = results.validity.iter().filter(|c| !c.ok).collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        let check = failed[0];
+        assert_eq!(
+            (check.key(), check.observed_text(), check.limit_text()),
+            ("lost_connections{group=batch}".into(), "3".into(), "0".into())
+        );
+        assert_eq!(
+            check.reason.as_deref(),
+            Some(
+                "the peer ended 3 connection(s) after setup, which were not reconnected: recv: \
+                 Connection reset by peer (os error 104) (2); Connection closed by peer"
+            )
+        );
+        assert_eq!(serde_json::to_value(check).unwrap()["check"], "lost_connections");
+
+        // No setting turns the check off: with every other check disabled,
+        // the lost connection alone makes the run invalid
+        let disabled = profile("[validity]\nenabled = false").unwrap();
+        results.traffic_groups[0].stats.requests.unsent = 1_000;
+        assert_eq!(evaluate(&mut results, &disabled), Verdict::InvalidRun);
+        let keys: Vec<String> = results.validity.iter().map(ValidityResult::key).collect();
+        assert_eq!(keys, ["lost_connections{group=batch}"]);
+        results.traffic_groups.iter_mut().for_each(|g| g.lost_connections = None);
+        assert_eq!(evaluate(&mut results, &disabled), Verdict::Pass);
+        assert!(results.validity.is_empty());
     }
 
     #[test]

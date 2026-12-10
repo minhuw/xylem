@@ -9,6 +9,7 @@ use std::sync::{Arc, Barrier, Condvar, Mutex, PoisonError};
 use std::thread;
 
 pub mod affinity;
+pub mod failure;
 pub mod worker;
 
 // Re-export main types
@@ -16,6 +17,7 @@ pub use affinity::{
     bind_memory_to_node, cpu_numa_node, get_available_core_ids, get_core_count, memory_policy,
     numa_nodes, pin_thread, unbind_memory, CpuPinning, MemoryPolicy,
 };
+pub use failure::{FailureSource, LostConnections, WorkerFailure};
 pub use worker::{Worker, WorkerConfig, DEFAULT_DRAIN_TIMEOUT, DEFAULT_SETUP_TIMEOUT};
 pub use xylem_common::{ConnectionRole, ErrorReply, Outbox, Parsed, Protocol, RequestMeta};
 

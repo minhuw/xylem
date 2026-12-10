@@ -1,5 +1,6 @@
 //! Results output formatting
 
+pub mod failure;
 pub mod html;
 
 use crate::config::OutputFormat;
@@ -18,6 +19,7 @@ use xylem_core::stats::{
     AggregatedStats, BreakdownClock, BreakdownSummary, PartSummary, RequestCounts, SendLagSummary,
     SplitMissCounts, TupleStatsCollector, WorkerSendLagSummary, LATE_SEND_THRESHOLD,
 };
+use xylem_core::threading::LostConnections;
 use xylem_core::traffic_group::Dispatch;
 
 /// Latency summary in microseconds. Optional min, max, standard deviation, and
@@ -705,6 +707,10 @@ pub struct TrafficGroupResults {
     /// Payload verification summary when opt-in verification is enabled on this group
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<VerificationStats>,
+    /// The group's connections whose peer ended them after setup, which
+    /// makes the run invalid; omitted when it lost none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_connections: Option<LostConnections>,
 }
 
 /// The local socket address of one connection
@@ -780,6 +786,16 @@ impl DetailedExperimentResults {
         }
         for group in &mut self.traffic_groups {
             group.connection_addrs.sort_by_key(|addr| (addr.thread_id, addr.connection_id));
+        }
+    }
+
+    /// Record each traffic group's lost connections, those of every thread
+    /// merged; a group that recorded no requests is not in the results
+    pub fn set_lost_connections(&mut self, lost: BTreeMap<usize, LostConnections>) {
+        for (group_id, lost) in lost {
+            if let Some(group) = self.traffic_groups.iter_mut().find(|group| group.id == group_id) {
+                group.lost_connections = Some(lost);
+            }
         }
     }
 
@@ -917,6 +933,7 @@ impl DetailedExperimentResults {
                     protocol_metadata: None,
                     connection_addrs: Vec::new(),
                     verification: None,
+                    lost_connections: None,
                 };
 
                 traffic_groups.push(group_result);

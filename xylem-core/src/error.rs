@@ -9,8 +9,12 @@ pub enum Error {
     /// I/O errors from transport layer
     Io(std::io::Error),
 
-    /// Connection errors
+    /// Connection errors the transport cannot attribute to the peer or to
+    /// itself
     Connection(String),
+
+    /// A connection that ended, and who ended it
+    Closed(xylem_transport::Closer, String),
 
     /// Protocol errors
     Protocol(String),
@@ -29,7 +33,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => write!(f, "I/O error: {e}"),
-            Error::Connection(msg) => write!(f, "Connection error: {msg}"),
+            Error::Connection(msg) | Error::Closed(_, msg) => write!(f, "Connection error: {msg}"),
             Error::Protocol(msg) => write!(f, "Protocol error: {msg}"),
             Error::Config(msg) => write!(f, "Configuration error: {msg}"),
             Error::Stats(msg) => write!(f, "Statistics error: {msg}"),
@@ -46,6 +50,7 @@ impl Error {
         match self {
             Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), format!("{context}: {e}"))),
             Error::Connection(msg) => Error::Connection(format!("{context}: {msg}")),
+            Error::Closed(closer, msg) => Error::Closed(closer, format!("{context}: {msg}")),
             Error::Protocol(msg) => Error::Protocol(format!("{context}: {msg}")),
             Error::Config(msg) => Error::Config(format!("{context}: {msg}")),
             Error::Stats(msg) => Error::Stats(format!("{context}: {msg}")),
@@ -71,6 +76,7 @@ impl From<xylem_transport::Error> for Error {
         match err {
             xylem_transport::Error::Io(e) => Error::Io(e),
             xylem_transport::Error::Connection(msg) => Error::Connection(msg),
+            xylem_transport::Error::Closed(closer, msg) => Error::Closed(closer, msg),
             xylem_transport::Error::Config(msg) => Error::Config(msg),
             xylem_transport::Error::Other(msg) => Error::Other(msg),
         }

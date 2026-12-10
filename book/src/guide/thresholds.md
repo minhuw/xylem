@@ -55,12 +55,38 @@ max_late_send_ratio = 0.01
 | Status | Verdict | Meaning |
 |---|---|---|
 | 0 | `pass` | Every applicable validity check and threshold passed |
-| 1 | | Error: the profile is invalid (including any threshold), the run failed, or a result file could not be written |
+| 1 | | Error: the profile is invalid (including any threshold), the run failed (see [failed runs](#failed-runs)), or a result file could not be written |
 | 2 | `thresholds_failed` | The run is valid and exceeded a default timeout limit or failed a configured threshold |
 | 3 | `invalid_run` | A validity check failed. Takes precedence over 2: a threshold of an invalid run says nothing about the configured load |
 
 Every result file is written before xylem exits with 2 or 3, so a CI job
 can keep the results of a failed run as artifacts.
+
+## Failed runs
+
+A run fails with exit status 1 when a worker thread's error ends it once the
+threads started: a response stream that fails to parse, a connection that
+the client's own transport ended (see [lost connections](#lost-connections)),
+any other error of a thread. It also fails when a worker thread cannot be
+pinned to its CPU. Such a run writes no result files. A results file means
+the run produced results, and a failed run has none.
+
+Instead, xylem writes a failure report: JSON at the JSON results path with
+`.failed` appended (`xylem_results.json.failed` for `output.file =
+"xylem_results.json"`, whatever `output.format` is), which no `*.json` glob
+matches. If it cannot write the report, it logs an error and still exits 1
+with the run's error.
+
+| Field | Content |
+|---|---|
+| `status` | `"failed"`. There is no `verdict` field |
+| `error` | The run's error, as printed on stderr after `Error: ` |
+| `source` | What failed the run: `"parse"` (a response stream), `"local"` (the client: its transport ended a connection, its sockets or memory failed, a thread could not be pinned), `"peer"` (a connection the peer ended during setup or preload), or `"undetermined"` |
+| `thread_id` | The thread whose error is the run's, or `null` when no worker ran |
+| `connection` | The connection that thread failed at, `{ group_id, connection_id, local_addr, peer_addr }`, or `null` |
+| `parse_failure` | For a parse failure, the fields of its `ERROR` line: `stream_offset`, `unparsed`, `before_hex`, `after_hex`, `last_matched`, `oldest_outstanding`, `outstanding`, `queued`; else `null` |
+| `ntcp_drops` | Each ntcp thread's discards over its whole run, `[{ thread_id, drops: { REASON: count } }]`, listing only reasons that counted and threads that discarded any |
+| `lost_connections` | Each traffic group's lost connections until the run failed, `[{ group_id, group, count, errors }]`, as in the results |
 
 ## Thresholds
 
@@ -208,14 +234,16 @@ such thresholds in the profile.
 A rate-driven traffic policy (every policy except `closed-loop`) gives each
 request an intended send time. Two checks compare each rate-driven traffic
 group's [request accounting](./output-formats.md#request-accounting) with that
-schedule, and a third checks that a group with kernel or hardware
-[timestamps](configuration/transport.md#timestamps) measured with them:
+schedule, a third checks that a group with kernel or hardware
+[timestamps](configuration/transport.md#timestamps) measured with them, and a
+fourth that every group kept its connections:
 
 | Check | Observed | Default limit |
 |---|---|---|
 | `unsent` | `unsent / (sent + unsent)`: intended sends that never went out | `max_unsent_ratio = 0.001` |
 | `late_sends` | `late_sends / sent`: sends more than 100 µs behind their intended time | `max_late_send_ratio = 0.01` |
 | `kernel_split` | `kernel_split_count / service_us.sample_count` of the [latency breakdown](./output-formats.md#latency-breakdown): completed requests with a kernel split | must be above 0 (fixed) |
+| `lost_connections` | connections the peer ended after setup | 0 (fixed) |
 
 A closed-loop group is exempt from `unsent` and `late_sends`: it sends
 whenever a response frees its pipeline, so it has no schedule to fall behind.
@@ -229,11 +257,49 @@ and xylem logs a warning with the counts (also when the check is skipped).
 
 ```toml
 [validity]
-enabled = true                # false: no checks, the run is never invalid
+enabled = true                # false: only "lost_connections" runs
 max_unsent_ratio = 0.001
 max_late_send_ratio = 0.01
 skip = ["late_sends"]         # leave out single checks: "unsent", "late_sends", "kernel_split"
 ```
+
+### Lost connections
+
+xylem never reconnects a connection that ended unless it closed the
+connection itself. A connection that ends after its setup leaves the run
+measuring fewer connections than configured, and what happens next depends
+on who ended it, as its transport tells:
+
+| Transport | The peer's end: the connection is lost, the run is invalid | The client's own, or undetermined: the run fails (exit status 1) |
+|---|---|---|
+| `tcp`, `unix` | EOF (the peer's FIN); a read, write or reconnect failing with `ECONNRESET`, `EPIPE`, `ECONNREFUSED` or `ETIMEDOUT`; a reconnect that does not connect within its connect timeout | Any other error |
+| `ntcp` | Close reason `Reset` (the peer's RST), `Normal` (its FIN) or `TimedOut` (the stack retransmitted until R2, the user timeout, or the SYN limit or keepalive gave up on a silent peer) | Close reason `Aborted` (an abort of the client's stack, such as the fast path's fail-closed sync, `FAST_PATH_RX_REWIND`), a stopped network, out of memory, a backend I/O error; `NetworkError` (a hard ICMP error or a failed neighbour) or no reason, as undetermined |
+
+A lost connection's pending measured requests count as `failed`, its unsent
+ones as `unsent`, and xylem logs `Connection disconnected: <error>` (WARN).
+The group's `lost_connections` in the results gives the count and the
+distinct errors (the first 8, each with how many connections it ended), and
+the `lost_connections` check fails, for closed loops as well. A peer ending a
+connection while the drain waits for its responses counts the same. Nothing
+turns the check off: `skip` cannot leave it out, and with `enabled = false`
+it is the one check that still runs, so a lost connection still makes the
+run invalid.
+
+A connection the client's own transport ended means the measuring client
+failed, not the server: the run fails at once, as for a parse failure, with
+an `ERROR` line and an error naming the thread, traffic group, connection,
+its addresses and the cause (`... failed after setup, the client's transport
+ended it: ...`). On ntcp, a worker that counted any `FAST_PATH_RX_REWIND`
+discard by the time it closed its connections fails the run the same way,
+naming the count, even if no read or write saw the aborted connection.
+`FAST_PATH_SYNC_PENDING` discards fail nothing: the peer retransmits what
+they dropped.
+
+Closes xylem makes itself lose nothing: the reconnect after
+`max_requests_per_connection` requests, the end of the run, `idle_hold`
+(which discards what arrives and closes a connection the peer ends), and a
+`stream` receiver that took its byte quota and whose peer then ends the
+connection.
 
 ### What an invalid run tells you
 
