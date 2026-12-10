@@ -73,14 +73,21 @@ error: exit status 1, no result files. A response stream that fails to parse
 line, `Response stream failed at stream offset N: ...`, with the thread
 (`thread_id`) and, on ntcp, its NIC queue (`endpoint`), the connection's
 `local` and `peer` addresses, `stream_offset` (the bytes of the connection's
-response stream parsed before the failing response), `unparsed`, the bytes
-around the cursor in hex (`window`, `|` marking the cursor: before it, up to
-512 bytes of the read it is in, with any partial response carried into that
-read, so none when the read starts at the cursor; after it, up to 512 of the
-unparsed bytes; their counts in `before_bytes` and `after_bytes`), and
+response stream parsed before the failing response), `unparsed`,
 `last_matched`, `oldest_outstanding` and `outstanding`, the request IDs of
 the last response matched and of the requests sent longest ago and still
-awaiting a response.
+awaiting a response, `pool_last_matched`, the last request ID each connection
+of the thread matched on its current socket
+(`[connection_id@local_port=ID; ...]`, `none` for one that matched nothing),
+and last the bytes around the cursor in hex (`window`, `|` marking the
+cursor: before it, up to 512 bytes of the read it is in, with any partial
+response carried into that read, so none when the read starts at the cursor;
+after it, every unparsed byte, of a read of up to 64 KiB and any partial
+response carried into it, so the line can be long; their counts in
+`before_bytes` and `after_bytes`, which equals `unparsed`). A failing thread
+closes none of its connections, so on ntcp it logs the counters a thread logs
+when it closes them (`ntcp (<ip>): rx=...` and the warnings that follow), and
+a `ntcp_counters` line with the fast path's exits and RX and TX fallbacks.
 
 ## Throughput and the measured window
 

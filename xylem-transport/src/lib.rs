@@ -517,6 +517,13 @@ pub trait ConnectionGroup {
     /// Close all connections
     fn close_all(&mut self) -> Result<()>;
 
+    /// Log the group's cumulative counters as [`Self::close_all`] does, for
+    /// a thread that fails and returns without closing its connections
+    ///
+    /// Called only on that error path. The default implementation (groups
+    /// with no counters of their own to log) logs nothing.
+    fn log_counters(&self) {}
+
     /// Number of connections still closing when the linger deadline expired.
     /// Read after [`Self::close_all`]. Groups without this counter return `None`.
     fn close_linger_timeouts(&self) -> Option<u64> {

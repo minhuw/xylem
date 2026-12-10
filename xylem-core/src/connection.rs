@@ -59,7 +59,7 @@ fn wrapping_le(a: u32, b: u32) -> bool {
 /// With RESP protocol overhead, 64KB supports ~50KB values
 const MAX_PAYLOAD: usize = 65536; // 64KB
 
-/// The most bytes a parse failure shows on each side of its cursor (see
+/// The most bytes a parse failure shows before its cursor (see
 /// [`ParseFailure`]): several whole responses of a small-response protocol
 const FAILURE_WINDOW: usize = 512;
 
@@ -81,7 +81,8 @@ pub(crate) struct ParseFailure {
     /// the partial frame carried into it; none at the start of a read that
     /// follows a whole frame
     pub before: Vec<u8>,
-    /// Up to [`FAILURE_WINDOW`] bytes from the cursor on
+    /// Every byte from the cursor on, unparsed: `unparsed` bytes, at most
+    /// the receive buffer's
     pub after: Vec<u8>,
     /// The request of the last response matched on the socket, by its
     /// `Debug` form
@@ -1480,11 +1481,12 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// bytes at the front of the receive buffer, and return `error`
     ///
     /// Both windows come from the buffer, which is compacted only after a
-    /// read is parsed: nothing is kept of earlier reads for them.
+    /// read is parsed: nothing is kept of earlier reads for them. The one
+    /// after the cursor is the whole unparsed rest.
     #[cold]
     fn fail_parse(&mut self, cursor: usize, end: usize, error: crate::Error) -> crate::Error {
         let before = self.recv_buffer[cursor.saturating_sub(FAILURE_WINDOW)..cursor].to_vec();
-        let after = self.recv_buffer[cursor..end.min(cursor + FAILURE_WINDOW)].to_vec();
+        let after = self.recv_buffer[cursor..end].to_vec();
         let awaiting: Vec<_> = self
             .requests
             .awaiting()
@@ -1978,9 +1980,35 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         (local, peer)
     }
 
+    /// `(connection_id, local port, last matched request)` of every
+    /// connection of the pool, closed ones included, by connection ID: the
+    /// request of the last response each matched on its current socket, by
+    /// its `Debug` form; for a parse failure's log
+    #[cold]
+    pub(crate) fn last_matched_by_connection(&self) -> Vec<(usize, Option<u16>, Option<String>)> {
+        let mut matched: Vec<_> = self
+            .connection_states
+            .values()
+            .map(|state| {
+                let id = state.connection_id;
+                let local = self.group.local_addr(id).or(state.local_addr);
+                let last = state.last_matched.as_ref().map(|req_id| format!("{req_id:?}"));
+                (id, local.map(|addr| addr.port()), last)
+            })
+            .collect();
+        matched.sort_unstable_by_key(|&(id, ..)| id);
+        matched
+    }
+
     /// See [`ConnectionGroup::endpoint`]
     pub fn endpoint(&self) -> Option<String> {
         self.group.endpoint()
+    }
+
+    /// See [`ConnectionGroup::log_counters`]
+    #[cold]
+    pub(crate) fn log_counters(&self) {
+        self.group.log_counters();
     }
 
     /// Set how long each request of traffic group `group_id` may stay pending
@@ -3513,22 +3541,72 @@ mod tests {
     }
 
     /// A read that fails at once, after a read that ended with a whole
-    /// response, has no bytes before the cursor: up to 512 after it
+    /// response, has no bytes before the cursor, and all of its own after it
     #[test]
     fn a_parse_failure_at_the_start_of_a_read_shows_only_the_bytes_after_it() {
         let mut state = state();
         send_each(&mut state, 0..2);
         let ts = Timestamp::now();
         assert_eq!(state.process_recv(&tagged(0), ts, parse_tagged).unwrap().len(), 1);
-        let garbage: Vec<u8> = (0..600u32).map(|i| b'x' + (i % 3) as u8).collect();
+        let garbage: Vec<u8> = (0..1425u32).map(|i| b'x' + (i % 3) as u8).collect();
         state.process_recv(&garbage, ts, parse_tagged).unwrap_err();
         let failure = state.parse_failure.take().unwrap();
-        assert_eq!((failure.consumed, failure.unparsed), (73, garbage.len()));
+        assert_eq!((failure.consumed, failure.unparsed), (73, 1425));
         assert!(failure.before.is_empty());
-        assert_eq!(failure.after, garbage[..FAILURE_WINDOW]);
+        assert_eq!(failure.after, garbage);
         assert_eq!(failure.last_matched.as_deref(), Some("0"));
         assert_eq!(failure.oldest_outstanding, ["1"]);
         assert_eq!((failure.outstanding, failure.queued), (1, 0));
+    }
+
+    /// A failure deep in a read shows the 512 bytes before its cursor, and
+    /// every unparsed byte after it, however many: a whole 1425-byte rest
+    #[test]
+    fn a_parse_failure_shows_512_bytes_before_its_cursor_and_the_whole_rest_after_it() {
+        let mut state = state();
+        send_each(&mut state, 0..16);
+        let ts = Timestamp::now();
+        let matched: Vec<u8> = (0..10).flat_map(tagged).collect();
+        let rest: Vec<u8> = (0..1425u32).map(|i| b'x' + (i % 3) as u8).collect();
+        let read = [&matched[..], &rest].concat();
+        state.process_recv(&read, ts, parse_tagged).unwrap_err();
+        let failure = state.parse_failure.take().unwrap();
+        assert_eq!((failure.consumed, failure.unparsed), (730, 1425));
+        assert_eq!(failure.before, matched[730 - FAILURE_WINDOW..]);
+        assert_eq!(failure.after, rest);
+        assert_eq!(failure.last_matched.as_deref(), Some("9"));
+    }
+
+    /// A pool lists the last request each of its connections matched, and
+    /// its local port: none for a connection that matched nothing yet
+    #[test]
+    fn a_pool_lists_the_last_request_each_connection_matched() {
+        let factory = test_support::FakeFactory::default();
+        factory.0.lock().unwrap().local_addr = Some("10.10.1.13:41234".parse().unwrap());
+        let mut pool = ConnectionPool::new(
+            &factory,
+            "127.0.0.1:1".parse().unwrap(),
+            3,
+            4,
+            Box::new(crate::scheduler::UniformPolicyScheduler::closed_loop()),
+            0,
+        )
+        .unwrap();
+        for (connection_id, id) in [(0, 10u64), (0, 11), (1, 20), (2, 30)] {
+            pool.send(connection_id, &[0], id, false).unwrap();
+        }
+        for (connection_id, id) in [(0, 10), (0, 11), (2, 30)] {
+            factory.0.lock().unwrap().responses.push_back(Ok(tagged(id)));
+            assert_eq!(pool.recv_responses(connection_id, parse_tagged).unwrap().len(), 1);
+        }
+        assert_eq!(
+            pool.last_matched_by_connection(),
+            [
+                (0, Some(41234), Some("11".to_string())),
+                (1, Some(41235), None),
+                (2, Some(41236), Some("30".to_string())),
+            ]
+        );
     }
 
     /// A response for no request sent fails at its own start; requests
@@ -4930,10 +5008,13 @@ pub(crate) mod test_support {
         pub nic_tx_delay: Duration,
         /// Log of `nic_tx_packets` reads
         pub nic_tx_reads: Vec<NicTxRead>,
-        /// What `local_addr`, `peer_addr` and `endpoint` report
+        /// What `local_addr` (with the connection's ID added to its port),
+        /// `peer_addr` and `endpoint` report
         pub local_addr: Option<SocketAddr>,
         pub peer_addr: Option<SocketAddr>,
         pub endpoint: Option<String>,
+        /// Calls of `log_counters`
+        pub counters_logged: usize,
     }
 
     /// What the fake looked like at a `nic_tx_packets` read
@@ -4992,6 +5073,7 @@ pub(crate) mod test_support {
                 local_addr: None,
                 peer_addr: None,
                 endpoint: None,
+                counters_logged: 0,
             }
         }
     }
@@ -5255,7 +5337,12 @@ pub(crate) mod test_support {
 
         fn local_addr(&self, conn_id: usize) -> Option<SocketAddr> {
             self.check(conn_id).ok()?;
-            self.io.lock().unwrap().local_addr
+            let addr = self.io.lock().unwrap().local_addr?;
+            Some(SocketAddr::new(addr.ip(), addr.port() + conn_id as u16))
+        }
+
+        fn log_counters(&self) {
+            self.io.lock().unwrap().counters_logged += 1;
         }
 
         fn peer_addr(&self, conn_id: usize) -> Option<SocketAddr> {

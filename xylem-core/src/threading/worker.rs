@@ -660,13 +660,16 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// Once another thread failed (see [`StartTicket::run_abort`]), this one
     /// stops within a pass of its loops, wherever it is in the run, closes
     /// its connections and returns `Ok`. If this one fails, it stops the
-    /// others before it returns its error.
+    /// others, then logs its transport's counters (see
+    /// [`ConnectionGroup::log_counters`]), which closing its connections
+    /// would have, before it returns its error.
     pub fn run_with_start(&mut self, start: StartTicket) -> Result<()> {
         let abort = start.run_abort();
         self.run_abort = Some(abort.clone());
         let result = self.run_from_gate(start);
         if result.is_err() {
             abort.set();
+            self.pool.log_counters();
         }
         result
     }
@@ -1700,8 +1703,10 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
 
     /// Log where `connection_id`'s response stream failed with `error`, in
     /// one line: the thread and the transport's endpoint, the connection's
-    /// addresses, the cursor's stream offset, the bytes around the cursor in
-    /// hex (`|` marks it) and the requests the connection matched and awaits
+    /// addresses, the cursor's stream offset, the requests the connection
+    /// matched and awaits, the last request each connection of the pool
+    /// matched, and last, the bytes around the cursor in hex (`|` marks it):
+    /// up to 512 before it and every unparsed byte after it
     #[cold]
     fn log_parse_failure(
         &self,
@@ -1724,6 +1729,17 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         if failure.oldest_outstanding.len() > LOGGED_OLDEST {
             oldest += &format!(", +{} more", failure.oldest_outstanding.len() - LOGGED_OLDEST);
         }
+        // `connection_id@local port=last matched` of each connection
+        let pool_last_matched = self
+            .pool
+            .last_matched_by_connection()
+            .into_iter()
+            .map(|(id, port, last)| {
+                let port = port.map_or_else(|| "?".to_string(), |port| port.to_string());
+                format!("{id}@{port}={}", last.as_deref().unwrap_or("none"))
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
         tracing::error!(
             thread_id = self.thread_id,
             endpoint = ?self.pool.endpoint().unwrap_or_else(|| "-".to_string()),
@@ -1736,11 +1752,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             unparsed = failure.unparsed,
             before_bytes = failure.before.len(),
             after_bytes = failure.after.len(),
-            window = %format_args!("{}|{}", hex::encode(&failure.before), hex::encode(&failure.after)),
             last_matched = failure.last_matched.as_deref().unwrap_or("none"),
             oldest_outstanding = %format_args!("[{oldest}]"),
             outstanding = failure.outstanding,
             queued = failure.queued,
+            pool_last_matched = %format_args!("[{pool_last_matched}]"),
+            window = %format_args!("{}|{}", hex::encode(&failure.before), hex::encode(&failure.after)),
             "Response stream failed at stream offset {}: {error}",
             failure.consumed
         );
@@ -6983,10 +7000,13 @@ mod tests {
 
     /// A response that lost 10 bytes of its value makes the parser take the
     /// start of the next one with it and fail in that one's value, as a
-    /// stream that lost bytes would: the worker logs one error line with
-    /// the thread, the transport's endpoint, both ends of the connection,
-    /// the cursor's stream offset, the bytes of its read around it in hex,
-    /// and the requests the connection matched last and awaits
+    /// stream that lost bytes would, and replies sent before follow it: the
+    /// worker logs one error line with the thread, the transport's
+    /// endpoint, both ends of the connection, the cursor's stream offset,
+    /// the requests the connection matched last and awaits, the last
+    /// request each connection of the thread matched, and the bytes around
+    /// the cursor in hex: those of its read before it, and the whole
+    /// unparsed rest after it
     #[test]
     fn a_response_parse_error_logs_the_connection_and_its_stream_position() {
         let factory = FakeFactory::default();
@@ -6997,19 +7017,39 @@ mod tests {
             io.peer_addr = Some("10.10.1.1:2117".parse().unwrap());
             io.endpoint = Some("DPDK port 0 queue 3".to_string());
         }
-        let mut worker = fake_worker(&factory, 16, Box::new(UniformPolicyScheduler::closed_loop()));
+        let mut stats = TupleStatsCollector::default();
+        stats.register_group_policy(0, SamplingPolicy::Limited { max_samples: 1000, rate: 1.0 });
+        let config = WorkerConfig {
+            target: "127.0.0.1:1".parse().unwrap(),
+            duration: Duration::from_millis(100),
+            conn_count: 3,
+            max_pending_per_conn: 16,
+            drain_timeout: FAKE_DRAIN_TIMEOUT,
+        };
+        let scheduler = Box::new(UniformPolicyScheduler::closed_loop());
+        let mut worker =
+            Worker::new(&factory, FakeProtocol::default(), stats, config, scheduler).unwrap();
         worker.set_thread_id(7);
         worker.protocols.get_mut(&0).unwrap().tagged = true;
-        // Sixteen requests, each in its own write, so one is the oldest
-        for limit in 1..=16 {
-            worker.protocols.get_mut(&0).unwrap().limit = Some(limit);
-            worker.reschedule_all_connections();
-            assert_eq!(worker.send_requests().unwrap(), 1);
+        // Sixteen requests on connection 0, each in its own write, so one is
+        // the oldest; then one on each other connection
+        for (connection_id, id) in (0..16u64).map(|id| (0, id)).chain([(1, 16), (2, 17)]) {
+            worker.pool.send(connection_id, &id.to_le_bytes(), id, false).unwrap();
         }
+        assert_eq!(factory.0.lock().unwrap().sent_on[15..], [0, 1, 2]);
+        // Connection 1 matches its request; connection 2 matches none
+        {
+            let mut io = factory.0.lock().unwrap();
+            io.response_connection_id = 1;
+            io.responses.push_back(Ok(tagged(16)));
+        }
+        worker.process_responses(Duration::ZERO).unwrap();
+        factory.0.lock().unwrap().response_connection_id = 0;
         let first: Vec<u8> = (0..7).flat_map(tagged).collect();
         let mut short = tagged(8);
         short.truncate(63);
-        let second = [tagged(7), short, tagged(9), tagged(10)].concat();
+        let replayed: Vec<u8> = (0..17).flat_map(tagged).collect();
+        let second = [tagged(7), short, tagged(9), tagged(10), replayed].concat();
         factory
             .0
             .lock()
@@ -7032,8 +7072,11 @@ mod tests {
         assert_eq!(lines.len(), 1, "{log}");
         let line = lines[0];
         println!("{line}");
-        // The cursor is 146 bytes into the second read, in 9's value
+        // The cursor is 146 bytes into the second read, in 9's value; the
+        // 1377 bytes from there on are all shown, past the 512 before it
         let cursor = 2 * 73;
+        let unparsed = second.len() - cursor;
+        assert_eq!(unparsed, 1377);
         let window =
             format!("{}|{}", hex::encode(&second[..cursor]), hex::encode(&second[cursor..]));
         for field in [
@@ -7042,15 +7085,16 @@ mod tests {
             "endpoint=\"DPDK port 0 queue 3\"",
             "group_id=0 connection_id=0 protocol=\"Fake\"",
             "local=10.10.1.13:41234 peer=10.10.1.1:2117",
-            "stream_offset=657 unparsed=136",
-            "before_bytes=146 after_bytes=136",
-            &format!("window={window} "),
+            "stream_offset=657 unparsed=1377",
+            "before_bytes=146 after_bytes=1377",
             "last_matched=\"8\" oldest_outstanding=[9] outstanding=7 queued=0",
+            "pool_last_matched=[0@41234=8; 1@41235=16; 2@41236=none]",
         ] {
             assert!(line.contains(field), "{field} not in {line}");
         }
+        assert!(line.ends_with(&format!(" window={window}")), "{line}");
         // Each byte is two hex digits; the cursor mark sits after 146 of them
-        assert_eq!(window.len(), (146 + 136) * 2 + 1);
+        assert_eq!(window.len(), (146 + 1377) * 2 + 1);
         assert_eq!(&window[292..295], "|78");
     }
 
@@ -7065,17 +7109,22 @@ mod tests {
     /// One thread's parse error stops the others within a poll of their
     /// loops, long before the end of their window, and fails the run with
     /// that error; the stopped threads return without an error of their own
+    /// and close their connections, and the failed one, which closes none,
+    /// logs its transport's counters
     #[test]
     fn a_threads_parse_error_stops_the_other_threads_at_once() {
         use crate::threading::{CpuPinning, ThreadingRuntime};
         const FAILING: usize = 2;
         let runtime = ThreadingRuntime::with_thread_ids(vec![0, 1, 2], CpuPinning::None);
         let stopped = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ios = Arc::new(std::sync::Mutex::new(Vec::new()));
         let started = std::time::Instant::now();
         let result = runtime.run_workers_with_start({
             let stopped = Arc::clone(&stopped);
+            let ios = Arc::clone(&ios);
             move |thread_id, start| {
                 let factory = FakeFactory::default();
+                ios.lock().unwrap().push((thread_id, Arc::clone(&factory.0)));
                 let mut worker =
                     fake_worker(&factory, 4, Box::new(UniformPolicyScheduler::closed_loop()));
                 worker.config.duration = Duration::from_secs(10);
@@ -7102,5 +7151,15 @@ mod tests {
             assert!(at >= Duration::from_millis(200), "thread {thread_id} stopped at {at:?}");
             assert!(at < Duration::from_secs(2), "thread {thread_id} stopped at {at:?}");
         }
+        let mut ios = ios.lock().unwrap().clone();
+        ios.sort_by_key(|&(thread_id, _)| thread_id);
+        let closed: Vec<_> = ios
+            .iter()
+            .map(|(_, io)| {
+                let io = io.lock().unwrap();
+                (io.closed, io.counters_logged)
+            })
+            .collect();
+        assert_eq!(closed, [(true, 0), (true, 0), (false, 1)]);
     }
 }

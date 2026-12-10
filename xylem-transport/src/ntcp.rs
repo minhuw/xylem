@@ -1118,6 +1118,51 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         line
     }
 
+    /// Log the run's counters, as `close_all` does before it closes the
+    /// connections
+    #[cold]
+    fn report_counters(&self) {
+        let counters = self.network.counters();
+        let busy_polls_pct = if self.polls > 0 {
+            100.0 * (self.polls - self.empty_polls) as f64 / self.polls as f64
+        } else {
+            0.0
+        };
+        let poll_span_ns =
+            self.first_poll_ns.map_or(0, |first| self.last_poll_ns.saturating_sub(first));
+        let busy_time_pct = if poll_span_ns > 0 {
+            100.0 * poll_span_ns.saturating_sub(self.empty_poll_ns) as f64 / poll_span_ns as f64
+        } else {
+            0.0
+        };
+        tracing::info!(
+            "ntcp ({}): rx={} tx={} discarded={} arp_rx={} arp_tx={} \
+             polls={} empty_polls={} busy_polls_pct={:.2} busy_time_pct={:.2}",
+            self.network.config().local_address,
+            counters.received,
+            counters.transmitted,
+            counters.discarded,
+            counters.arp_received,
+            counters.arp_sent,
+            self.polls,
+            self.empty_polls,
+            busy_polls_pct,
+            busy_time_pct,
+        );
+        self.report_memory(&counters);
+        self.report_receive_memory(&counters);
+        self.report_drops(&counters);
+        self.report_device(&counters);
+        self.report_frames(&counters);
+        self.report_icmp(&self.network.icmp_counters());
+        tracing::debug!(
+            "ntcp ({}): {} segments sent, {} pushes held by autocorking",
+            self.network.config().local_address,
+            counters.out_segments,
+            counters.autocorked,
+        );
+    }
+
     /// Warn if the run met buffer memory limits: writes that waited for
     /// memory, opens it refused, or memory pressure
     ///
@@ -1740,45 +1785,7 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
     }
 
     fn close_all(&mut self) -> Result<()> {
-        let counters = self.network.counters();
-        let busy_polls_pct = if self.polls > 0 {
-            100.0 * (self.polls - self.empty_polls) as f64 / self.polls as f64
-        } else {
-            0.0
-        };
-        let poll_span_ns =
-            self.first_poll_ns.map_or(0, |first| self.last_poll_ns.saturating_sub(first));
-        let busy_time_pct = if poll_span_ns > 0 {
-            100.0 * poll_span_ns.saturating_sub(self.empty_poll_ns) as f64 / poll_span_ns as f64
-        } else {
-            0.0
-        };
-        tracing::info!(
-            "ntcp ({}): rx={} tx={} discarded={} arp_rx={} arp_tx={} \
-             polls={} empty_polls={} busy_polls_pct={:.2} busy_time_pct={:.2}",
-            self.network.config().local_address,
-            counters.received,
-            counters.transmitted,
-            counters.discarded,
-            counters.arp_received,
-            counters.arp_sent,
-            self.polls,
-            self.empty_polls,
-            busy_polls_pct,
-            busy_time_pct,
-        );
-        self.report_memory(&counters);
-        self.report_receive_memory(&counters);
-        self.report_drops(&counters);
-        self.report_device(&counters);
-        self.report_frames(&counters);
-        self.report_icmp(&self.network.icmp_counters());
-        tracing::debug!(
-            "ntcp ({}): {} segments sent, {} pushes held by autocorking",
-            self.network.config().local_address,
-            counters.out_segments,
-            counters.autocorked,
-        );
+        self.report_counters();
         let ids: Vec<usize> = self.slots.live_handles().map(|(id, _)| id).collect();
         for id in ids {
             self.close(id)?;
@@ -1817,6 +1824,14 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
                 self.wait(deadline)?;
             }
         }
+    }
+
+    /// The run's counters, as `close_all` logs them, and the fast path's,
+    /// as a `ntcp_counters` line: its exits and RX and TX fallbacks
+    #[cold]
+    fn log_counters(&self) {
+        self.report_counters();
+        tracing::info!("{}", self.poll_counter_line());
     }
 }
 
