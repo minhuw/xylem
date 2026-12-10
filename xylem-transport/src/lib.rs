@@ -246,6 +246,10 @@ pub struct NtcpCounters {
     pub rx_fallbacks: std::collections::BTreeMap<&'static str, u64>,
     pub tx_fallbacks: std::collections::BTreeMap<&'static str, u64>,
     pub native_fallbacks: std::collections::BTreeMap<&'static str, u64>,
+    /// Cumulative packets the network discarded, by every drop reason
+    /// (`FAST_PATH_RX_REWIND`, ...), zero or not: the stack's own counts,
+    /// read without the device counters' port-wide query
+    pub drops: std::collections::BTreeMap<&'static str, u64>,
     /// Whole-port device counter from its publishing worker. A failed read
     /// retains the port ID and leaves the value unavailable.
     ///

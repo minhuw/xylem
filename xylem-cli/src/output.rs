@@ -410,6 +410,10 @@ pub struct NtcpWindow {
     pub rx_fallbacks: BTreeMap<String, u64>,
     pub tx_fallbacks: BTreeMap<String, u64>,
     pub native_fallbacks: BTreeMap<String, u64>,
+    /// Packets the network discarded during the window, by ntcp drop
+    /// reason; only the reasons that counted any
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drops: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dpdk_port_id: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -452,6 +456,7 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
             rx_fallbacks: deltas(start.rx_fallbacks, end.rx_fallbacks),
             tx_fallbacks: deltas(start.tx_fallbacks, end.tx_fallbacks),
             native_fallbacks: deltas(start.native_fallbacks, end.native_fallbacks),
+            drops: deltas(start.drops, end.drops).into_iter().filter(|&(_, n)| n > 0).collect(),
             dpdk_port_id,
             dpdk_port_tx_packets,
         }
@@ -1519,6 +1524,7 @@ mod ntcp_window_tests {
             rx_fallbacks: [("duplicate_ack", 2)].into(),
             tx_fallbacks: [("retx_ring_full", 2)].into(),
             native_fallbacks: [("tx_retx_ring_full", 2)].into(),
+            drops: [("FAST_PATH_SYNC_PENDING", 1), ("TCP_OLD_DATA", 4)].into(),
             dpdk_port_tx: Some((3, Some(400))),
         };
         let end = NtcpCounters {
@@ -1535,6 +1541,7 @@ mod ntcp_window_tests {
             rx_fallbacks: [("duplicate_ack", 5)].into(),
             tx_fallbacks: [("retx_ring_full", 5)].into(),
             native_fallbacks: [("tx_retx_ring_full", 5)].into(),
+            drops: [("FAST_PATH_SYNC_PENDING", 3), ("TCP_OLD_DATA", 4)].into(),
             dpdk_port_tx: Some((3, Some(412))),
         };
         let report = NtcpWindow::from((start(), end));
@@ -1557,7 +1564,10 @@ mod ntcp_window_tests {
         assert_eq!(report.tx_fallbacks["retx_ring_full"], 3);
         assert_eq!(report.native_fallbacks["tx_retx_ring_full"], 3);
         assert_eq!(report.dpdk_port_tx_packets, Some(12));
+        // Only the reasons that counted during the window
+        assert_eq!(json["drops"], serde_json::json!({ "FAST_PATH_SYNC_PENDING": 2 }));
         let idle = serde_json::to_value(NtcpWindow::from((start(), start()))).unwrap();
+        assert!(idle.get("drops").is_none(), "{idle}");
         assert_eq!(idle["tx_fast_write_fraction"], JsonValue::Null);
         assert_eq!(idle["dpdk_port_tx_packets"], 0);
         assert_eq!(idle["graduations"], 0);

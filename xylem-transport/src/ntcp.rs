@@ -1053,6 +1053,14 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
                 ("tx_retx_ring_full", stats.tx_retx_ring_full),
             ]
             .into(),
+            // The stack's counts alone: `counters` would query the device
+            drops: self
+                .network
+                .stack_counters()
+                .drops
+                .iter()
+                .map(|(reason, count)| (reason.name(), count))
+                .collect(),
             dpdk_port_tx: None,
         }
     }
@@ -2766,6 +2774,11 @@ mod tests {
         let mut counters = group.network().counters();
         assert_eq!(counters.discarded, 2);
         assert_eq!(drop_reasons(&counters), "PKT_TOO_SMALL 1, IP_CSUM 1");
+        // The window's snapshot carries every reason, from the stack's counts
+        let drops = group.ntcp_counters().unwrap().drops;
+        assert_eq!(drops.len(), counters.drops.iter().count());
+        assert_eq!((drops["PKT_TOO_SMALL"], drops["IP_CSUM"]), (1, 1));
+        assert_eq!(drops.values().sum::<u64>(), 2);
         // A connect timeout names them, with no TCP checksum hint
         assert_eq!(
             connect_timeout_text(CLIENT.parse().unwrap(), &counters),
