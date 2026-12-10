@@ -72,7 +72,7 @@ fn a_workers_parse_error_fails_the_run_at_once_without_results() {
         .unwrap();
     let elapsed = started.elapsed();
     server.join().expect("HTTP stub failed");
-    let stdout = strip_ansi(&String::from_utf8_lossy(&output.stdout));
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
     assert!(elapsed < Duration::from_secs(5), "the run took {elapsed:?}");
@@ -91,20 +91,6 @@ fn a_workers_parse_error_fails_the_run_at_once_without_results() {
     ] {
         assert!(errors[0].contains(&field), "{field} not in {}", errors[0]);
     }
-}
-
-/// `text` without its ANSI escape sequences: the log colours its fields
-fn strip_ansi(text: &str) -> String {
-    let mut plain = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            chars.by_ref().find(|&c| c == 'm');
-        } else {
-            plain.push(c);
-        }
-    }
-    plain
 }
 
 fn hex(bytes: &[u8]) -> String {

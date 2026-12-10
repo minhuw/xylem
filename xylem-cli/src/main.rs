@@ -2,7 +2,7 @@ use anyhow::Context;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use schemars::schema_for;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -100,13 +100,18 @@ fn main() {
 
     let cli = Cli::parse();
 
-    // Initialize tracing
+    // Initialize tracing: colours only on a terminal, so a piped or
+    // redirected log stays plain text
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| cli.log_level.clone().into()),
         )
-        .with(tracing_subscriber::fmt::layer())
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(io::stdout)
+                .with_ansi(io::stdout().is_terminal()),
+        )
         .init();
 
     let result = match cli.command {
