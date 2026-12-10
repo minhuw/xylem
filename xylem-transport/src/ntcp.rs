@@ -2763,13 +2763,28 @@ mod tests {
         header[16..20].copy_from_slice(&CLIENT.parse::<std::net::Ipv4Addr>().unwrap().octets());
         b.0.send(&header).unwrap();
         group.drive().unwrap();
-        let counters = group.network().counters();
+        let mut counters = group.network().counters();
         assert_eq!(counters.discarded, 2);
         assert_eq!(drop_reasons(&counters), "PKT_TOO_SMALL 1, IP_CSUM 1");
         // A connect timeout names them, with no TCP checksum hint
         assert_eq!(
             connect_timeout_text(CLIENT.parse().unwrap(), &counters),
             "Connection timeout; ntcp (10.99.0.2) discarded 2 packets: PKT_TOO_SMALL 1, IP_CSUM 1"
+        );
+        // The fast path's discards: an arrival on the cold path for a
+        // connection parked for its fast-to-cold sync, and a sync that
+        // refused to rewind RCV.NXT and aborted the connection. No traffic
+        // here reaches either, so count one of each as ntcp's Endpoint does
+        let mut fast_path = ntcp::DropRecorder::new();
+        for reason in [ntcp::DropReason::FastPathSyncPending, ntcp::DropReason::FastPathRxRewind] {
+            fast_path.record(reason, group.network().now(), 0, || ntcp::DropSubject::Unknown);
+        }
+        counters.drops += fast_path.counts();
+        counters.discarded = counters.drops.total();
+        assert_eq!(counters.discarded, 4);
+        assert_eq!(
+            drop_reasons(&counters),
+            "PKT_TOO_SMALL 1, IP_CSUM 1, FAST_PATH_SYNC_PENDING 1, FAST_PATH_RX_REWIND 1"
         );
     }
 
