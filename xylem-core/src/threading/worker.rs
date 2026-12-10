@@ -2360,6 +2360,9 @@ fn connection_roles<P: Protocol>(
 }
 
 #[cfg(test)]
+mod split_fuzz;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
