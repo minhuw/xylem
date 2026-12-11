@@ -198,10 +198,6 @@ impl NtcpBackend for ntcp_io_tun::Tun {
 
 /// The receive drops of a backend's device counters, for
 /// [`NtcpBackend::nic_rx_drops`]
-///
-/// At the pinned ntcp, `PacketIo::device_counters` reads a failed query
-/// (DPDK's rte_eth_stats_get, an AF_XDP socket's XDP_STATISTICS) as zeros.
-/// The window's check takes counters that went down for a failed read.
 impl From<DeviceCounters> for NicRxDrops {
     fn from(counters: DeviceCounters) -> Self {
         Self {
@@ -908,7 +904,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
                      waited for buffer memory)",
                     sent,
                     data.len(),
-                    self.network.counters().memory_throttled_writes
+                    self.network.stack_counters().memory_throttled_writes
                 )));
             }
             // A full drive: send space frees only as received ACKs are
@@ -1263,7 +1259,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     /// connections
     #[cold]
     fn report_counters(&self) {
-        let counters = self.network.counters();
+        let counters = self.network.stack_counters();
         let busy_polls_pct = if self.polls > 0 {
             100.0 * (self.polls - self.empty_polls) as f64 / self.polls as f64
         } else {
@@ -1293,7 +1289,21 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         self.report_memory(&counters);
         self.report_receive_memory(&counters);
         self.report_drops(&counters);
-        self.report_device(&counters);
+        // The window's checks read the device at its edges; this read
+        // decides nothing, so neither error changes the run's outcome, and
+        // no device count is printed for either
+        match self.network.device_counters() {
+            Ok(device) => self.report_device(&device),
+            // A backend without device counters
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => tracing::info!(
+                "ntcp ({}): device counters unread: the device counts none ({e})",
+                self.network.config().local_address
+            ),
+            Err(e) => tracing::error!(
+                "ntcp ({}): cannot read the device counters at close: {e}",
+                self.network.config().local_address
+            ),
+        }
         self.report_frames(&counters);
         self.report_icmp(&self.network.icmp_counters());
         tracing::debug!(
@@ -1391,7 +1401,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     /// ([`NtcpBackend::RX_COUNTERS_PER_PORT`]) `rx_nombuf` and `rx_missed`
     /// are the port's totals, the same in every member's warning, so they
     /// must not be summed over the members; on AF_XDP they are the socket's.
-    fn report_device(&self, counters: &Counters) {
+    fn report_device(&self, counters: &DeviceCounters) {
         if counters.rx_nombuf == 0 && counters.rx_missed == 0 && counters.tx_nombuf == 0 {
             return;
         }
@@ -1704,7 +1714,7 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
                 format!(
                     "ntcp connect to {target}: buffer memory exhausted (ENOMEM): {} of {} bytes \
                      charged with {} connections open",
-                    self.network.counters().buffer_bytes,
+                    self.network.stack_counters().buffer_bytes,
                     self.network.config().tcp.max_buffer_bytes,
                     self.slots.len()
                 ),
@@ -1750,7 +1760,7 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
                 let _ = self.network.abort(conn);
                 return Err(Error::Connection(connect_timeout_text(
                     self.network.config().local_address,
-                    &self.network.counters(),
+                    &self.network.stack_counters(),
                 )));
             }
             if !report.more_work && !more_events {
@@ -2346,8 +2356,11 @@ mod tests {
         fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
             self.wire.transmit(packet)
         }
-        fn device_counters(&self) -> DeviceCounters {
-            DeviceCounters { rx_nombuf: 2, rx_missed: 4, tx_nombuf: 1 }
+        fn device_counters(&self) -> io::Result<DeviceCounters> {
+            match self.broken.load(Ordering::Relaxed) {
+                true => Err(io::Error::other("the device went away")),
+                false => Ok(DeviceCounters { rx_nombuf: 2, rx_missed: 4, tx_nombuf: 1 }),
+            }
         }
     }
 
@@ -2356,11 +2369,33 @@ mod tests {
             self.wire.wait_fd()
         }
         fn nic_rx_drops(&self) -> Option<(String, io::Result<NicRxDrops>)> {
-            let drops = match self.broken.load(Ordering::Relaxed) {
-                true => Err(io::Error::other("the device went away")),
-                false => Ok(self.device_counters().into()),
-            };
+            let drops = self.device_counters().map(NicRxDrops::from);
             Some(("AF_XDP ifindex 3 queue 1".to_string(), drops))
+        }
+    }
+
+    /// A link end whose device counts nothing, as ntcp's backends without
+    /// device counters answer
+    struct UncountedWire(Wire);
+
+    impl PacketIo for UncountedWire {
+        fn layer(&self) -> PacketLayer {
+            PacketLayer::Ip
+        }
+        fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
+            self.0.receive(out)
+        }
+        fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+            self.0.transmit(packet)
+        }
+        fn device_counters(&self) -> io::Result<DeviceCounters> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "no device counters"))
+        }
+    }
+
+    impl NtcpBackend for UncountedWire {
+        fn wait_fd(&self) -> Option<RawFd> {
+            self.0.wait_fd()
         }
     }
 
@@ -2974,7 +3009,7 @@ mod tests {
         };
         let failed = group
             .network()
-            .counters()
+            .stack_counters()
             .drops
             .iter()
             .find(|(reason, _)| reason.name() == "TCP_CSUM")
@@ -3236,7 +3271,7 @@ mod tests {
     fn drop_reasons_name_each_reason_that_counted() {
         let (a, b) = link();
         let mut group = client(a);
-        assert_eq!(drop_reasons(&group.network().counters()), "");
+        assert_eq!(drop_reasons(&group.network().stack_counters()), "");
         // Shorter than an IPv4 header, and an IPv4 header whose checksum is
         // wrong
         b.0.send(&[0x45, 0, 0]).unwrap();
@@ -3245,7 +3280,7 @@ mod tests {
         header[16..20].copy_from_slice(&CLIENT.parse::<std::net::Ipv4Addr>().unwrap().octets());
         b.0.send(&header).unwrap();
         group.drive().unwrap();
-        let mut counters = group.network().counters();
+        let mut counters = group.network().stack_counters();
         assert_eq!(counters.discarded, 2);
         assert_eq!(drop_reasons(&counters), "PKT_TOO_SMALL 1, IP_CSUM 1");
         // The window's snapshot carries every reason, from the stack's counts
@@ -3343,7 +3378,7 @@ mod tests {
         allowance.store(0, Ordering::Relaxed);
         assert_eq!(group.try_send(id, b"pong").unwrap().accepted, 4);
         group.flush().unwrap();
-        let pushed_back = group.network().counters().backend_backpressure;
+        let pushed_back = group.network().stack_counters().backend_backpressure;
         assert!(pushed_back > 0);
         assert!(group.drive().unwrap().tx_blocked);
 
@@ -3360,7 +3395,7 @@ mod tests {
             group.poll(Duration::from_millis(5), &mut ready).unwrap();
             assert!(ready.is_empty(), "{ready:?}");
         }
-        assert!(group.network().counters().backend_backpressure > pushed_back);
+        assert!(group.network().stack_counters().backend_backpressure > pushed_back);
 
         // Once the backend takes packets again, the held "pong" leaves and
         // its echo comes back
@@ -3414,14 +3449,14 @@ mod tests {
         let id = group.add_connection(&server_addr()).unwrap();
         let conn = group.slots.handle(id).unwrap();
         for (round, request) in [&b"ping"[..], b"pong"].into_iter().enumerate() {
-            let before = group.network().counters().out_segments;
+            let before = group.network().stack_counters().out_segments;
             if round == 0 {
                 group.send(id, request).unwrap();
             } else {
                 assert_eq!(group.try_send(id, request).unwrap().accepted, 4);
             }
             // Sent in the call, before any drive, flush or poll
-            assert!(group.network().counters().out_segments > before);
+            assert!(group.network().stack_counters().out_segments > before);
             assert_eq!(group.network().transport_info(conn).unwrap().notsent_bytes, 0);
             assert!(!group.push_work);
             assert_eq!(recv_exact(&mut group, id, 4), request);
@@ -3444,10 +3479,10 @@ mod tests {
         // the first is still in the device, is held
         group.send(id, b"one").unwrap();
         assert_eq!(info(&group), 0);
-        assert_eq!(group.network().counters().autocorked, 0);
+        assert_eq!(group.network().stack_counters().autocorked, 0);
         group.send(id, b"two").unwrap();
         group.flush().unwrap();
-        assert_eq!(group.network().counters().autocorked, 1);
+        assert_eq!(group.network().stack_counters().autocorked, 1);
         assert_eq!(info(&group), 3);
         assert!(group.push_work);
 
@@ -3584,7 +3619,7 @@ mod tests {
         let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
         let progress = group.try_send(id, &data).unwrap();
         assert!(progress.accepted < data.len(), "{}", progress.accepted);
-        assert!(group.network().counters().memory_throttled_writes > 0);
+        assert!(group.network().stack_counters().memory_throttled_writes > 0);
         // Not an error: like a full socket, the rest waits for ntcp's
         // Writable event, which comes once memory returns: here when the
         // ACK of what it accepted frees its send ring, or once the other
@@ -3930,6 +3965,32 @@ mod tests {
         // A failed read is no zero
         broken.store(true, Ordering::Relaxed);
         assert_eq!(group.nic_rx_drops(), Some((scope, None)));
+    }
+
+    #[test]
+    fn close_all_succeeds_whatever_the_device_counters_read_returns() {
+        // A device without counters: the close logs them unread
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::OnEof);
+        let mut group = NtcpConnectionGroup::new(network_config(CLIENT), UncountedWire(a)).unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        group.send(id, b"ping").unwrap();
+        assert_eq!(recv_exact(&mut group, id, 4), b"ping");
+        let err = group.network().device_counters().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        group.report_counters();
+        group.close_all().unwrap();
+
+        // A device whose read fails: the close logs the failure
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::OnEof);
+        let broken = Arc::new(AtomicBool::new(true));
+        let wire = DropsWire { wire: a, broken };
+        let mut group = NtcpConnectionGroup::new(network_config(CLIENT), wire).unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        assert!(group.network().device_counters().is_err());
+        group.close(id).unwrap();
+        group.close_all().unwrap();
     }
 
     #[test]

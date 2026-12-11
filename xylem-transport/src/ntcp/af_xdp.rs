@@ -49,7 +49,7 @@ impl NtcpBackend for HostedQueue {
     // Every member reads its own socket's XDP_STATISTICS
     fn nic_rx_drops(&self) -> Option<(String, io::Result<NicRxDrops>)> {
         let scope = format!("AF_XDP ifindex {} queue {}", self.ifindex(), self.queue());
-        Some((scope, Ok(ntcp_io::PacketIo::device_counters(self).into())))
+        Some((scope, ntcp_io::PacketIo::device_counters(self).map(NicRxDrops::from)))
     }
 
     fn endpoint(&self) -> Option<String> {

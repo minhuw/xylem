@@ -369,9 +369,9 @@ fn vport_tx_sample(
 fn port_rx_drops_sample(
     queue: u16,
     port: u16,
-    read: impl FnOnce() -> DeviceCounters,
+    read: impl FnOnce() -> io::Result<DeviceCounters>,
 ) -> Option<(String, io::Result<NicRxDrops>)> {
-    (queue == 0).then(|| (format!("DPDK port {port}"), Ok(NicRxDrops::from(read()))))
+    (queue == 0).then(|| (format!("DPDK port {port}"), read().map(NicRxDrops::from)))
 }
 
 impl NtcpBackend for HostedQueue {
@@ -806,14 +806,20 @@ mod tests {
     #[test]
     fn only_queue_zero_reads_the_port_s_receive_drops() {
         assert!(port_rx_drops_sample(1, 7, || panic!("queue 1 queried the port")).is_none());
-        let (scope, drops) = port_rx_drops_sample(0, 7, || DeviceCounters {
-            rx_nombuf: 2,
-            rx_missed: 1 << 40,
-            tx_nombuf: 9,
+        let (scope, drops) = port_rx_drops_sample(0, 7, || {
+            Ok(DeviceCounters {
+                rx_nombuf: 2,
+                rx_missed: 1 << 40,
+                tx_nombuf: 9,
+            })
         })
         .unwrap();
         assert_eq!(scope, "DPDK port 7");
         assert_eq!(drops.unwrap(), NicRxDrops { rx_missed: 1 << 40, rx_nombuf: 2 });
+        // A failed read stays an error, never zeros
+        let (_, drops) =
+            port_rx_drops_sample(0, 7, || Err(io::Error::from_raw_os_error(libc::ENODEV))).unwrap();
+        assert_eq!(drops.unwrap_err().raw_os_error(), Some(libc::ENODEV));
     }
 
     /// ntcp's RX scatter test (`shim.c:1529` at f51c6a52)
