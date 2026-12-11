@@ -1459,21 +1459,6 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     }
 }
 
-/// A network's configuration for local address `local_address` on links of
-/// IP MTU `mtu`: Linux's TCP defaults ([`NetworkConfig::new`]) with the MSS
-/// the MTU allows, MTU less the IP and TCP base headers
-///
-/// ntcp offers the peer the MTU's MSS in its SYN, but caps what it sends at
-/// `tcp.connection.mss`, which `NetworkConfig::new` leaves at 1460 whatever
-/// the MTU: at MTU 9000 it would send 1448-byte segments (1460 less the
-/// timestamp option) to a peer that offered 8960.
-pub fn network_config(local_address: IpAddr, mtu: u32) -> NetworkConfig {
-    let headers = if local_address.is_ipv4() { 40 } else { 60 };
-    let mut config = NetworkConfig::new(local_address, mtu);
-    config.tcp.connection.mss = u16::try_from(mtu.saturating_sub(headers)).unwrap_or(u16::MAX);
-    config
-}
-
 /// The memory this host has for ntcp's buffers: `MemTotal` less the memory
 /// reserved for huge pages, which buffers never use (`/proc/meminfo`)
 pub fn host_buffer_memory() -> Result<usize> {
@@ -2010,7 +1995,7 @@ impl TransportFactory for NtcpTunFactory {
         let tun = ntcp_io_tun::Tun::open(&self.ifname).map_err(|e| {
             Error::Io(io::Error::new(e.kind(), format!("open TUN '{}': {e}", self.ifname)))
         })?;
-        let mut config = network_config(self.local_ip, self.mtu);
+        let mut config = NetworkConfig::new(self.local_ip, self.mtu);
         config.tcp.max_connections = self.max_connections;
         NtcpConnectionGroup::new(config, tun)
     }
@@ -2653,25 +2638,6 @@ mod tests {
         assert_eq!(group.len(), 0);
     }
 
-    #[test]
-    fn network_config_sends_the_mss_of_the_mtu() {
-        let v4: IpAddr = CLIENT.parse().unwrap();
-        let v6: IpAddr = "fd00::2".parse().unwrap();
-        // ntcp's own 1460 at 1500, which `NetworkConfig::new` keeps at any MTU
-        assert_eq!(NetworkConfig::new(v4, 9000).tcp.connection.mss, 1460);
-        for (address, mtu, mss) in [
-            (v4, 1500, 1460),
-            (v4, 9000, 8960),
-            (v4, 576, 536),
-            (v4, 65535, 65495),
-            (v6, 9000, 8940),
-        ] {
-            let config = super::network_config(address, mtu);
-            assert_eq!(config.tcp.connection.mss, mss, "{address} MTU {mtu}");
-            assert_eq!(config.mtu, mtu);
-        }
-    }
-
     /// A link end that records the IP packets it sends and receives
     struct RecordingWire {
         wire: Wire,
@@ -2733,7 +2699,7 @@ mod tests {
     /// An ntcp echo server on links of IP MTU `mtu`, reading up to `read`
     /// bytes at a time, until `stop`
     fn run_echo_server_at(wire: Wire, mtu: u32, read: usize, stop: &AtomicBool) {
-        let mut config = super::network_config(SERVER.parse().unwrap(), mtu);
+        let mut config = NetworkConfig::new(SERVER.parse().unwrap(), mtu);
         config.tcp.connection.timebase.units_per_second = UNITS_PER_SECOND;
         config.tcp.max_connections = 4;
         set_memory_cap(&mut config, &wire, host_buffer_memory().unwrap()).unwrap();
@@ -2775,7 +2741,7 @@ mod tests {
             std::thread::spawn(move || run_echo_server_at(b, MTU, WRITE, &stop))
         };
 
-        let mut config = super::network_config(CLIENT.parse().unwrap(), MTU);
+        let mut config = NetworkConfig::new(CLIENT.parse().unwrap(), MTU);
         config.tcp.max_connections = 4;
         let mut group = NtcpConnectionGroup::new(config, wire).unwrap();
         let id = group.add_connection(&server_addr()).unwrap();
@@ -2789,8 +2755,8 @@ mod tests {
         server.join().unwrap();
 
         // Each 64 KiB write leaves as 7 full segments and a short one, or
-        // fewer where writes share segments; 1448-byte segments (ntcp's
-        // 1460 MSS) would take 46 a write
+        // fewer where writes share segments; 1448-byte segments (a 1460
+        // MSS) would take 46 a write
         for (direction, packets) in [("sent", &sent), ("received", &received)] {
             let payloads = tcp_payloads(&packets.lock().unwrap());
             let bytes: usize = payloads.iter().sum();

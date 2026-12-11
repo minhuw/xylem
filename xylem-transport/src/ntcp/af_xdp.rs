@@ -23,12 +23,12 @@
 //! to the user's locked memory and refuses one past RLIMIT_MEMLOCK;
 //! `create_group` then fails naming the limit and the size the port needs.
 
-use super::{network_config, NtcpBackend, NtcpConnectionGroup, UNITS_PER_SECOND};
+use super::{NtcpBackend, NtcpConnectionGroup, UNITS_PER_SECOND};
 use crate::{Error, Result, TransportFactory};
 /// Where ntcp's XDP program runs: in the driver or on socket buffers
 pub use ntcp_io_af_xdp::XdpMode;
 use ntcp_io_af_xdp::{Address, HostedQueue, Port, PortConfig, QueueHandle, Rule};
-use ntcp_native::{EthernetNextHop, Link, SharedNeighborLimits, SharedNeighbors};
+use ntcp_native::{EthernetNextHop, Link, NetworkConfig, SharedNeighborLimits, SharedNeighbors};
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -332,7 +332,7 @@ impl TransportFactory for NtcpAfXdpFactory {
             socket_error(e, member.queue, port.members.len(), self.port.umem_bytes, memlock_limit())
         })?;
 
-        let mut config = network_config(IpAddr::V4(member.local_ip), port.mtu);
+        let mut config = NetworkConfig::new(IpAddr::V4(member.local_ip), port.mtu);
         config.tcp.max_connections = member.max_connections.max(1);
         config.link = Link::Ethernet {
             local_mac: self.port.neighbors.local_mac(),

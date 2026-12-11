@@ -40,13 +40,13 @@
 //! count unavailable. Other members skip the read entirely.
 
 use super::{
-    network_config, NtcpBackend, NtcpConnectionGroup, NIC_RX_TIMESTAMP_RANGES,
-    NIC_TX_TIMESTAMP_SPARE, UNITS_PER_SECOND,
+    NtcpBackend, NtcpConnectionGroup, NIC_RX_TIMESTAMP_RANGES, NIC_TX_TIMESTAMP_SPARE,
+    UNITS_PER_SECOND,
 };
 use crate::{Error, Result, TransportFactory};
 use ntcp_io::{ClockDescriptor, PacketIo};
 use ntcp_io_dpdk::{Eal, Flow, HostedQueue, Port, PortConfig, QueueHandle};
-use ntcp_native::{EthernetNextHop, Link, SharedNeighborLimits, SharedNeighbors};
+use ntcp_native::{EthernetNextHop, Link, NetworkConfig, SharedNeighborLimits, SharedNeighbors};
 use std::ffi::{c_char, CString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -725,7 +725,7 @@ impl TransportFactory for NtcpDpdkFactory {
             );
         }
 
-        let mut config = network_config(IpAddr::V4(member.local_ip), u32::from(port.mtu));
+        let mut config = NetworkConfig::new(IpAddr::V4(member.local_ip), u32::from(port.mtu));
         config.tcp.max_connections = member.max_connections.max(1);
         config.link = Link::Ethernet {
             local_mac: self.port.neighbors.local_mac(),
