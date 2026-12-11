@@ -18,16 +18,16 @@ libc = { workspace = true }
 nix = { workspace = true }
 # User-space TCP (the `ntcp` and `ntcp-dpdk` features), pinned to one ntcp
 # commit; flake.nix pins the same commit as the `ntcp` input
-ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "ea22ec454584ac6e50d89bf451ee08adcc6cd7df", optional = true }
-ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "ea22ec454584ac6e50d89bf451ee08adcc6cd7df", optional = true }
-ntcp-io-tun = { git = "https://github.com/minhuw/ntcp", rev = "ea22ec454584ac6e50d89bf451ee08adcc6cd7df", optional = true }
+ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "a0b81eedd34d2bca23b0980589c887ea29bf6dfe", optional = true }
+ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "a0b81eedd34d2bca23b0980589c887ea29bf6dfe", optional = true }
+ntcp-io-tun = { git = "https://github.com/minhuw/ntcp", rev = "a0b81eedd34d2bca23b0980589c887ea29bf6dfe", optional = true }
 # NIC clock calibration (pure Rust) and, with its `static` feature, DPDK ports
 # linked statically against the DPDK SDK (pkg-config libdpdk, from the
 # flake's dev shell)
-ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "ea22ec454584ac6e50d89bf451ee08adcc6cd7df", optional = true }
+ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "a0b81eedd34d2bca23b0980589c887ea29bf6dfe", optional = true }
 # AF_XDP sockets with an XDP steering program (the `host` feature: libbpf
 # and a BPF clang, from the flake's dev shell)
-ntcp-io-af-xdp = { git = "https://github.com/minhuw/ntcp", rev = "ea22ec454584ac6e50d89bf451ee08adcc6cd7df", optional = true }
+ntcp-io-af-xdp = { git = "https://github.com/minhuw/ntcp", rev = "a0b81eedd34d2bca23b0980589c887ea29bf6dfe", optional = true }
 
 # Non-Linux: I/O multiplexing via mio (kqueue on macOS/BSD, IOCP on Windows)
 [target.'cfg(not(target_os = "linux"))'.dependencies]
@@ -55,7 +55,7 @@ tempfile = { workspace = true }
 # ntcp's drop recorder, to count the discards no test traffic reaches; the
 # commit the `ntcp` dependencies pin
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-ntcp = { git = "https://github.com/minhuw/ntcp", rev = "ea22ec454584ac6e50d89bf451ee08adcc6cd7df" }
+ntcp = { git = "https://github.com/minhuw/ntcp", rev = "a0b81eedd34d2bca23b0980589c887ea29bf6dfe" }
 
 [lints]
 workspace = true
