@@ -208,6 +208,38 @@ mod tests {
         assert!(json.get("verdict").is_none());
     }
 
+    /// A worker whose NIC lost received frames in the window fails the run
+    /// at no connection, as the client's failure: a report and no results
+    #[test]
+    fn a_client_nic_that_dropped_received_frames_is_a_local_failure() {
+        let message = "Thread 2: client NIC dropped 5 received frames (rx_missed) and found no \
+                       receive buffer 1 times (rx_nombuf) during the measurement window on DPDK \
+                       port 0: the instrument, not the server, lost them";
+        let error = xylem_core::Error::Io(std::io::Error::other(message));
+        let failure = WorkerFailure {
+            thread_id: 2,
+            source: FailureSource::of(&error),
+            connection: None,
+            parse_failure: None,
+        };
+        let report =
+            FailureReport::new(&error, vec![account(2, Some(failure))], &[2], &["web".into()]);
+        let dir = tempfile::tempdir().unwrap();
+        write_failure_report(&report, &dir.path().join("results.json"));
+        let files: Vec<_> =
+            std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(files, ["results.json.failed"]);
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("results.json.failed")).unwrap())
+                .unwrap();
+        assert_eq!(json["status"], "failed");
+        assert!(json.get("verdict").is_none(), "{json}");
+        assert_eq!(json["error"], format!("I/O error: {message}"));
+        assert_eq!(json["source"], "local");
+        assert_eq!(json["thread_id"], 2);
+        assert_eq!(json["connection"], serde_json::Value::Null);
+    }
+
     #[test]
     fn a_failure_at_no_worker_takes_its_source_from_the_error() {
         let error = xylem_core::Error::Config("Thread 9: cannot pin it".into());

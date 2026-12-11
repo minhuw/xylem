@@ -1946,6 +1946,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         self.group.nic_tx_packets()
     }
 
+    /// See [`ConnectionGroup::nic_rx_drops`].
+    pub fn nic_rx_drops(&self) -> Option<(String, Option<xylem_transport::NicRxDrops>)> {
+        self.group.nic_rx_drops()
+    }
+
     /// See [`ConnectionGroup::close_linger_timeouts`].
     pub(crate) fn close_linger_timeouts(&self) -> Option<u64> {
         self.group.close_linger_timeouts()
@@ -5048,6 +5053,11 @@ pub(crate) mod test_support {
         pub nic_tx_delay: Duration,
         /// Log of `nic_tx_packets` reads
         pub nic_tx_reads: Vec<NicTxRead>,
+        /// Report NIC receive drops counted over this scope, as the
+        /// function makes them of the fake at each read
+        pub nic_rx_drops: Option<(String, RxDrops)>,
+        /// Log of `nic_rx_drops` reads
+        pub nic_rx_reads: Vec<NicTxRead>,
         /// What `local_addr` (with the connection's ID added to its port),
         /// `peer_addr` and `endpoint` report
         pub local_addr: Option<SocketAddr>,
@@ -5057,7 +5067,10 @@ pub(crate) mod test_support {
         pub counters_logged: usize,
     }
 
-    /// What the fake looked like at a `nic_tx_packets` read
+    /// The NIC receive drops of the fake at a read; `None` if it failed
+    pub type RxDrops = fn(&FakeIo) -> Option<xylem_transport::NicRxDrops>;
+
+    /// What the fake looked like at a `nic_tx_packets` or `nic_rx_drops` read
     #[derive(Debug, Clone, Copy)]
     pub struct NicTxRead {
         /// When the read started and ended (`timing::time_ns`)
@@ -5111,6 +5124,8 @@ pub(crate) mod test_support {
                 nic_tx_port: None,
                 nic_tx_delay: Duration::ZERO,
                 nic_tx_reads: Vec::new(),
+                nic_rx_drops: None,
+                nic_rx_reads: Vec::new(),
                 local_addr: None,
                 peer_addr: None,
                 endpoint: None,
@@ -5412,6 +5427,22 @@ pub(crate) mod test_support {
             };
             io.nic_tx_reads.push(read);
             Some((port, Some(io.sent.len() as u64)))
+        }
+
+        fn nic_rx_drops(&self) -> Option<(String, Option<xylem_transport::NicRxDrops>)> {
+            let mut io = self.io.lock().unwrap();
+            let now_ns = crate::timing::time_ns();
+            let read = NicTxRead {
+                started_ns: now_ns,
+                ended_ns: now_ns,
+                sent: io.sent.len(),
+                responses: io.responses.len(),
+                tx_polls: io.tx_polls,
+            };
+            let (scope, drops) = io.nic_rx_drops.clone()?;
+            let reading = drops(&io);
+            io.nic_rx_reads.push(read);
+            Some((scope, reading))
         }
 
         fn len(&self) -> usize {

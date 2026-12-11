@@ -27,7 +27,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xylem_common::{ConnectionRole, FastHashMap, Outbox, Parsed, Protocol};
-use xylem_transport::{Closer, ConnectionGroup, NtcpCounters, TransportFactory};
+use xylem_transport::{Closer, ConnectionGroup, NicRxDrops, NtcpCounters, TransportFactory};
 
 fn unix_time_us() -> Option<u64> {
     SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_micros().try_into().ok()
@@ -104,6 +104,62 @@ impl PreloadBarrier {
             Self::Shared(ticket) => ticket.poll(),
         }
     }
+}
+
+/// What the NIC receive drops read at the window's start and at its end
+/// (see [`ConnectionGroup::nic_rx_drops`]) say of the window: `Ok(None)`
+/// for a group whose NIC counts none, `Ok(Some(scope))` if they did not
+/// rise, and the run's error if they rose or cannot show that they did not
+///
+/// A failed read fails, and so do counters that went down, which a read
+/// that failed as zeros or a reset leaves.
+fn nic_rx_drops_verdict(
+    start: Option<(String, Option<NicRxDrops>)>,
+    end: Option<(String, Option<NicRxDrops>)>,
+) -> std::result::Result<Option<String>, String> {
+    let unknown = "so the run cannot show that the instrument lost no received frames";
+    let (scope, start, end) = match (start, end) {
+        (None, None) => return Ok(None),
+        (Some((scope, start)), Some((_, end))) => (scope, start, end),
+        (Some((scope, _)), None) | (None, Some((scope, _))) => {
+            return Err(format!(
+                "the client NIC's receive drops on {scope} were read at only one edge of the \
+                 measurement window, {unknown}"
+            ))
+        }
+    };
+    let (start, end) = match (start, end) {
+        (Some(start), Some(end)) => (start, end),
+        (start, end) => {
+            let edges = match (start, end) {
+                (None, None) => "start and end",
+                (None, _) => "start",
+                _ => "end",
+            };
+            return Err(format!(
+                "cannot read the client NIC's receive drops (rx_missed, rx_nombuf) on {scope} \
+                 at the measurement window's {edges}, {unknown}"
+            ));
+        }
+    };
+    if end.rx_missed < start.rx_missed || end.rx_nombuf < start.rx_nombuf {
+        return Err(format!(
+            "the client NIC's receive drop counters on {scope} went down during the \
+             measurement window (rx_missed {} to {}, rx_nombuf {} to {}): a read failed or \
+             they were reset, {unknown}",
+            start.rx_missed, end.rx_missed, start.rx_nombuf, end.rx_nombuf
+        ));
+    }
+    let missed = end.rx_missed - start.rx_missed;
+    let nombuf = end.rx_nombuf - start.rx_nombuf;
+    if missed == 0 && nombuf == 0 {
+        return Ok(Some(scope));
+    }
+    Err(format!(
+        "client NIC dropped {missed} received frames (rx_missed) and found no receive buffer \
+         {nombuf} times (rx_nombuf) during the measurement window on {scope}: the instrument, \
+         not the server, lost them"
+    ))
 }
 
 fn prepared_start(mut ticket: PreloadTicket) -> Option<u64> {
@@ -293,6 +349,13 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     /// The NIC port's TX counter read before the window opened (see
     /// [`Self::read_nic_tx_start`]), until the read after the drain pairs it
     nic_tx_start: Option<(u16, Option<u64>)>,
+    /// The NIC's receive drops read with its TX counter before the window
+    /// opened, until the read after the drain checks them (see
+    /// [`Self::read_nic_rx_drops_end`])
+    nic_rx_start: Option<(String, Option<NicRxDrops>)>,
+    /// The run's error if the NIC's receive drops rose in the window, or
+    /// cannot show that they did not; returned once the connections closed
+    nic_rx_failure: Option<crate::Error>,
     /// How long after the last I/O polls do not wait, in nanoseconds; `None`
     /// (the default) lets every poll wait (see [`Self::set_busy_poll`])
     busy_poll_ns: Option<u64>,
@@ -446,6 +509,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             window_closed_ns: None,
             ntcp_window: None,
             nic_tx_start: None,
+            nic_rx_start: None,
+            nic_rx_failure: None,
             busy_poll_ns: None,
             last_io_ns: 0,
             setup_timeout: DEFAULT_SETUP_TIMEOUT,
@@ -651,6 +716,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let preload = self.has_preload().then_some(PreloadBarrier::Alone(None));
         if preload.is_none() && !self.warmup_rendezvous() {
             self.read_nic_tx_start();
+            self.read_nic_rx_drops_start();
         }
         self.run_at_with_clock(start_ns, preload, unix_time_us)
     }
@@ -689,6 +755,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         // preload barrier
         if !preload && !self.warmup_rendezvous() {
             self.read_nic_tx_start();
+            self.read_nic_rx_drops_start();
         }
         let mut wait = start.arrive_for_run(preload);
         let (start_ns, preload) = loop {
@@ -785,6 +852,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     self.config.duration,
                 );
                 self.read_nic_tx_start();
+                self.read_nic_rx_drops_start();
                 let Some(ns) = prepared_start(ticket) else {
                     self.pool.close_all()?;
                     return Ok(());
@@ -920,6 +988,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         }
         self.pool.poll_tx_timestamps()?;
         self.read_nic_tx_end();
+        self.read_nic_rx_drops_end();
         self.pool.give_up_deferred();
         self.record_deferred();
         self.check_setup_done()?;
@@ -930,7 +999,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         // Close all connections
         self.pool.close_all()?;
 
-        Ok(())
+        self.nic_rx_failure.take().map_or(Ok(()), Err)
     }
 
     /// Whether another thread of the run failed; one relaxed load
@@ -989,6 +1058,37 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         };
         start_counters.dpdk_port_tx = Some(start);
         end_counters.dpdk_port_tx = self.pool.nic_tx_packets();
+    }
+
+    /// Read the NIC's receive drops for the window's start, with its TX
+    /// counter (see [`Self::read_nic_tx_start`])
+    fn read_nic_rx_drops_start(&mut self) {
+        self.nic_rx_start = self.pool.nic_rx_drops();
+    }
+
+    /// Read the NIC's receive drops again with its TX counter, once the
+    /// window's responses are drained, and fail the run if they rose in the
+    /// window (see [`nic_rx_drops_verdict`]): the client lost frames the
+    /// server sent, whose retransmits would make the server look slow
+    ///
+    /// The run fails once the connections closed, as a completed run would
+    /// close them, and whether or not validity checks are enabled.
+    fn read_nic_rx_drops_end(&mut self) {
+        let end = self.pool.nic_rx_drops();
+        match nic_rx_drops_verdict(self.nic_rx_start.take(), end) {
+            Ok(None) => {}
+            Ok(Some(scope)) => tracing::info!(
+                thread_id = self.thread_id,
+                "The client NIC lost no received frames on {scope} during the measurement \
+                 window (rx_missed and rx_nombuf unchanged)"
+            ),
+            Err(message) => {
+                tracing::error!(thread_id = self.thread_id, "{message}");
+                let error = crate::Error::Io(std::io::Error::other(message));
+                self.nic_rx_failure =
+                    Some(error.context(format_args!("Thread {}", self.thread_id)));
+            }
+        }
     }
 
     fn bind_steady(&mut self) {
@@ -1121,6 +1221,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             if !arrived && self.preload_done() {
                 if !self.warmup_rendezvous() {
                     self.read_nic_tx_start();
+                    self.read_nic_rx_drops_start();
                 }
                 barrier.arrive();
                 arrived = true;
@@ -2533,7 +2634,7 @@ mod tests {
     use xylem_common::{ErrorReply, Parsed, Request, RequestMeta};
     use xylem_transport::TcpTransportFactory;
 
-    use crate::connection::test_support::{FakeFactory, FakeGroup, FakeIo, ReconnectMode};
+    use crate::connection::test_support::{FakeFactory, FakeGroup, FakeIo, ReconnectMode, RxDrops};
     use crate::scheduler::{PolicyScheduler, UniformPolicyScheduler};
     use crate::stats::SamplingPolicy;
 
@@ -6691,6 +6792,156 @@ mod tests {
                 };
             assert!(*start >= first.ended_ns + after, "{case}: {first:?}, start {start}");
         }
+    }
+
+    /// Run a closed-loop worker for 10 ms after `preload` requests, over a
+    /// fake whose NIC counts the receive drops `drops` makes of it at each
+    /// read, on DPDK port 3, or counts none; the window's last request gets
+    /// its reply in the drain
+    fn run_with_rx_drops(
+        preload: u64,
+        drops: Option<RxDrops>,
+    ) -> (Result<()>, Worker<FakeGroup, FakeProtocol>, FakeFactory) {
+        let factory = FakeFactory::default();
+        {
+            let mut io = factory.0.lock().unwrap();
+            io.nic_rx_drops = drops.map(|drops| ("DPDK port 3".to_string(), drops));
+            if preload > 0 {
+                io.responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
+            }
+        }
+        let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+        worker.protocols.get_mut(&0).unwrap().preload = preload;
+        worker.config.duration = Duration::from_millis(10);
+        worker.config.drain_timeout = Duration::from_secs(5);
+        let io = Arc::clone(&factory.0);
+        let hook = MeasurementHook::new(
+            1,
+            || Ok(()),
+            move || {
+                let mut io = io.lock().unwrap();
+                let reply = io.sent.last().unwrap()[..8].to_vec();
+                io.responses.push_back(Ok(reply));
+            },
+        );
+        worker.set_measurement_hook(Some(Arc::new(hook)));
+        let result = worker.run_at(timing::time_ns() + 5_000_000);
+        (result, worker, factory)
+    }
+
+    /// Receive drops of the first request sent: the preload's, before the
+    /// window, if there is one
+    fn first_send_drops(io: &FakeIo) -> Option<NicRxDrops> {
+        let sent = u64::from(!io.sent.is_empty());
+        Some(NicRxDrops {
+            rx_missed: 100 + 5 * sent,
+            rx_nombuf: 7 + 2 * sent,
+        })
+    }
+
+    #[test]
+    fn nic_rx_drops_before_the_window_opens_pass() {
+        let (result, _worker, factory) = run_with_rx_drops(1, Some(first_send_drops));
+        result.unwrap();
+        let io = factory.0.lock().unwrap();
+        let [first, last] = io.nic_rx_reads[..] else {
+            panic!("reads {:?}", io.nic_rx_reads);
+        };
+        // After the preload request, and after the window's drain
+        assert_eq!(first.sent, 1);
+        assert_eq!(last.responses, 0);
+        assert!(last.sent > first.sent, "{first:?} {last:?}");
+        assert!(io.closed);
+    }
+
+    /// The same drops in the window fail the run, once its connections
+    /// closed, naming the scope and both counts; the client failed
+    #[test]
+    fn nic_rx_drops_in_the_window_fail_the_run() {
+        let (result, worker, factory) = run_with_rx_drops(0, Some(first_send_drops));
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "I/O error: Thread 0: client NIC dropped 5 received frames (rx_missed) and found \
+             no receive buffer 2 times (rx_nombuf) during the measurement window on DPDK port \
+             3: the instrument, not the server, lost them"
+        );
+        let failure = worker.failure(&error);
+        assert_eq!((failure.source, failure.connection), (FailureSource::Local, None));
+        let io = factory.0.lock().unwrap();
+        let [first, last] = io.nic_rx_reads[..] else {
+            panic!("reads {:?}", io.nic_rx_reads);
+        };
+        assert_eq!((first.sent, last.responses), (0, 0));
+        assert!(io.closed, "the run failed before it closed its connections");
+    }
+
+    #[test]
+    fn an_unreadable_nic_rx_drop_counter_fails_the_run() {
+        let cases: [(RxDrops, &str); 2] = [
+            (|io| io.sent.is_empty().then_some(NicRxDrops::default()), "end"),
+            (|_| None, "start and end"),
+        ];
+        for (drops, edges) in cases {
+            let (result, _worker, factory) = run_with_rx_drops(0, Some(drops));
+            let error = result.unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "I/O error: Thread 0: cannot read the client NIC's receive drops \
+                     (rx_missed, rx_nombuf) on DPDK port 3 at the measurement window's {edges}, \
+                     so the run cannot show that the instrument lost no received frames"
+                )
+            );
+            assert_eq!(factory.0.lock().unwrap().nic_rx_reads.len(), 2, "{edges}");
+        }
+    }
+
+    #[test]
+    fn a_nic_without_rx_drop_counters_passes() {
+        let (result, _worker, factory) = run_with_rx_drops(0, None);
+        result.unwrap();
+        assert!(factory.0.lock().unwrap().nic_rx_reads.is_empty());
+    }
+
+    #[test]
+    fn nic_rx_drops_that_went_down_or_were_read_at_one_edge_fail() {
+        let scope = || "AF_XDP ifindex 4 queue 1".to_string();
+        let drops =
+            |rx_missed, rx_nombuf| Some((scope(), Some(NicRxDrops { rx_missed, rx_nombuf })));
+        assert_eq!(nic_rx_drops_verdict(None, None), Ok(None));
+        assert_eq!(nic_rx_drops_verdict(drops(3, 1), drops(3, 1)), Ok(Some(scope())));
+        // Each counter alone
+        let missed = nic_rx_drops_verdict(drops(3, 1), drops(4, 1)).unwrap_err();
+        assert!(
+            missed.starts_with(
+                "client NIC dropped 1 received frames (rx_missed) and found \
+             no receive buffer 0 times"
+            ),
+            "{missed}"
+        );
+        assert!(missed.contains("on AF_XDP ifindex 4 queue 1: "), "{missed}");
+        let nombuf = nic_rx_drops_verdict(drops(3, 1), drops(3, 2)).unwrap_err();
+        assert!(nombuf.contains("0 received frames (rx_missed)"), "{nombuf}");
+        assert!(nombuf.contains("no receive buffer 1 times (rx_nombuf)"), "{nombuf}");
+        // A read that failed as zeros
+        assert_eq!(
+            nic_rx_drops_verdict(drops(3, 1), drops(0, 0)),
+            Err("the client NIC's receive drop counters on AF_XDP ifindex 4 queue 1 went down \
+                 during the measurement window (rx_missed 3 to 0, rx_nombuf 1 to 0): a read \
+                 failed or they were reset, so the run cannot show that the instrument lost no \
+                 received frames"
+                .to_string())
+        );
+        assert!(nic_rx_drops_verdict(drops(3, 1), drops(5, 0))
+            .unwrap_err()
+            .contains("went down"));
+        for (start, end) in [(drops(3, 1), None), (None, drops(3, 1))] {
+            let error = nic_rx_drops_verdict(start, end).unwrap_err();
+            assert!(error.contains("were read at only one edge"), "{error}");
+        }
+        let unread = nic_rx_drops_verdict(Some((scope(), None)), drops(3, 1)).unwrap_err();
+        assert!(unread.contains("window's start, so"), "{unread}");
     }
 
     #[test]

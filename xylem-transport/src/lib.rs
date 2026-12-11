@@ -307,6 +307,19 @@ pub struct NtcpCounters {
     pub dpdk_port_tx: Option<(u16, Option<u64>)>,
 }
 
+/// Cumulative receive losses of a NIC's device counters: frames it received
+/// but never handed to the stack
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NicRxDrops {
+    /// Received frames the device dropped for want of a posted receive
+    /// buffer (DPDK `imissed`, an AF_XDP socket's `rx_dropped` plus
+    /// `rx_ring_full`)
+    pub rx_missed: u64,
+    /// Times the driver found no receive buffer to post (DPDK
+    /// `rx_nombuf`, an AF_XDP socket's `rx_fill_ring_empty_descs`)
+    pub rx_nombuf: u64,
+}
+
 /// Point-in-time transport diagnostics for one open connection, queried
 /// only on cold diagnostic paths (such as drain-timeout logging).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -519,6 +532,20 @@ pub trait ConnectionGroup {
     /// The read can block the thread for milliseconds (mlx5 queries its NIC
     /// firmware), so call it only while no request is due or in flight.
     fn nic_tx_packets(&self) -> Option<(u16, Option<u64>)> {
+        None
+    }
+
+    /// Cumulative receive drops of the NIC, and what they count over
+    /// (`"DPDK port 0"`), for the group that reads them: one group per
+    /// port where they are the port's totals, every group where they are
+    /// its own queue's; `None` for the others, and for groups whose device
+    /// counts none. A failed read keeps the scope and leaves the value
+    /// `None`.
+    ///
+    /// The read can block the thread for milliseconds (mlx5 serves
+    /// `imissed` with a system call), so call it only while no request is
+    /// due or in flight.
+    fn nic_rx_drops(&self) -> Option<(String, Option<NicRxDrops>)> {
         None
     }
 

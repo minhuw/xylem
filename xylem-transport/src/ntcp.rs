@@ -42,10 +42,10 @@
 
 use crate::{
     ClockCalibrationReport, Closer, ConnectionGroup, ConnectionTransportInfo, Error, KernelClock,
-    KernelTimestamp, NtcpCounters, RecvOutcome, Result, SendProgress, SendReceipt, Timestamp,
-    TransportFactory, TxRange, TxTimestampInfo,
+    KernelTimestamp, NicRxDrops, NtcpCounters, RecvOutcome, Result, SendProgress, SendReceipt,
+    Timestamp, TransportFactory, TxRange, TxTimestampInfo,
 };
-use ntcp_io::{ClockDescriptor, PacketIo};
+use ntcp_io::{ClockDescriptor, DeviceCounters, PacketIo};
 use ntcp_io_dpdk::{bracketed_reading, ClockCalibration};
 use ntcp_native::{
     BlockReason, CloseReason, ConnId, Counters, DriveReport, Event, FastPathExitReason,
@@ -160,6 +160,16 @@ pub trait NtcpBackend: PacketIo {
         None
     }
 
+    /// The receive drops of the backend's device counters, and what they
+    /// count over, for one member per port where they are the port's
+    /// ([`Self::RX_COUNTERS_PER_PORT`]: its queue 0) and for every member
+    /// where they are its own; `None` for the others, and for a backend
+    /// whose device counts none (TUN). A read error is distinct from a
+    /// successful zero.
+    fn nic_rx_drops(&self) -> Option<(String, io::Result<NicRxDrops>)> {
+        None
+    }
+
     /// Where the backend meets the network, for diagnostics (see
     /// [`ConnectionGroup::endpoint`]); `None` by default
     fn endpoint(&self) -> Option<String> {
@@ -183,6 +193,21 @@ pub trait NtcpBackend: PacketIo {
 impl NtcpBackend for ntcp_io_tun::Tun {
     fn wait_fd(&self) -> Option<RawFd> {
         Some(self.as_raw_fd())
+    }
+}
+
+/// The receive drops of a backend's device counters, for
+/// [`NtcpBackend::nic_rx_drops`]
+///
+/// At the pinned ntcp, `PacketIo::device_counters` reads a failed query
+/// (DPDK's rte_eth_stats_get, an AF_XDP socket's XDP_STATISTICS) as zeros.
+/// The window's check takes counters that went down for a failed read.
+impl From<DeviceCounters> for NicRxDrops {
+    fn from(counters: DeviceCounters) -> Self {
+        Self {
+            rx_missed: counters.rx_missed,
+            rx_nombuf: counters.rx_nombuf,
+        }
     }
 }
 
@@ -1866,6 +1891,16 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         })
     }
 
+    #[cold]
+    fn nic_rx_drops(&self) -> Option<(String, Option<NicRxDrops>)> {
+        self.network.backend().nic_rx_drops().map(|(scope, sample)| {
+            let drops = sample.inspect_err(|e| {
+                tracing::warn!("ntcp: reading the receive drops of {scope}: {e}");
+            });
+            (scope, drops.ok())
+        })
+    }
+
     fn close_linger_timeouts(&self) -> Option<u64> {
         Some(self.close_linger_timeouts)
     }
@@ -2291,6 +2326,41 @@ mod tests {
     impl NtcpBackend for BrokenWire {
         fn wait_fd(&self) -> Option<RawFd> {
             self.wire.wait_fd()
+        }
+    }
+
+    /// A link end whose device counts its own receive drops, as an AF_XDP
+    /// socket does, and whose reads of them fail once the test breaks it
+    struct DropsWire {
+        wire: Wire,
+        broken: Arc<AtomicBool>,
+    }
+
+    impl PacketIo for DropsWire {
+        fn layer(&self) -> PacketLayer {
+            PacketLayer::Ip
+        }
+        fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
+            self.wire.receive(out)
+        }
+        fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+            self.wire.transmit(packet)
+        }
+        fn device_counters(&self) -> DeviceCounters {
+            DeviceCounters { rx_nombuf: 2, rx_missed: 4, tx_nombuf: 1 }
+        }
+    }
+
+    impl NtcpBackend for DropsWire {
+        fn wait_fd(&self) -> Option<RawFd> {
+            self.wire.wait_fd()
+        }
+        fn nic_rx_drops(&self) -> Option<(String, io::Result<NicRxDrops>)> {
+            let drops = match self.broken.load(Ordering::Relaxed) {
+                true => Err(io::Error::other("the device went away")),
+                false => Ok(self.device_counters().into()),
+            };
+            Some(("AF_XDP ifindex 3 queue 1".to_string(), drops))
         }
     }
 
@@ -3837,6 +3907,25 @@ mod tests {
         assert_eq!(group.nic_tx_packets(), Some((7, Some(1234))));
         assert_eq!(nic_reads.load(Ordering::Relaxed), 1);
         group.close_all().unwrap();
+    }
+
+    #[test]
+    fn nic_rx_drops_keep_the_scope_of_a_failed_read_and_none_without_counters() {
+        // TUN's device counts no receive drops
+        let (a, _b) = link();
+        let group = NtcpConnectionGroup::new(network_config(CLIENT), a).unwrap();
+        assert_eq!(group.nic_rx_drops(), None);
+
+        let (a, _b) = link();
+        let broken = Arc::new(AtomicBool::new(false));
+        let wire = DropsWire { wire: a, broken: Arc::clone(&broken) };
+        let group = NtcpConnectionGroup::new(network_config(CLIENT), wire).unwrap();
+        let scope = "AF_XDP ifindex 3 queue 1".to_string();
+        let drops = NicRxDrops { rx_missed: 4, rx_nombuf: 2 };
+        assert_eq!(group.nic_rx_drops(), Some((scope.clone(), Some(drops))));
+        // A failed read is no zero
+        broken.store(true, Ordering::Relaxed);
+        assert_eq!(group.nic_rx_drops(), Some((scope, None)));
     }
 
     #[test]

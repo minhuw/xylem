@@ -38,13 +38,17 @@
 //! statistics once and checks the field layout before and after that read.
 //! Errors and unsupported PMDs, representors or missing fields leave the
 //! count unavailable. Other members skip the read entirely.
+//!
+//! Queue zero alone also reads the port's receive drops (rte_eth_stats
+//! `imissed` and `rx_nombuf`) at the window's edges, through ntcp, which
+//! serializes them with the other queues' reads.
 
 use super::{
     NtcpBackend, NtcpConnectionGroup, NIC_RX_TIMESTAMP_RANGES, NIC_TX_TIMESTAMP_SPARE,
     UNITS_PER_SECOND,
 };
-use crate::{Error, Result, TransportFactory};
-use ntcp_io::{ClockDescriptor, PacketIo};
+use crate::{Error, NicRxDrops, Result, TransportFactory};
+use ntcp_io::{ClockDescriptor, DeviceCounters, PacketIo};
 use ntcp_io_dpdk::{Eal, Flow, HostedQueue, Port, PortConfig, QueueHandle};
 use ntcp_native::{EthernetNextHop, Link, NetworkConfig, SharedNeighborLimits, SharedNeighbors};
 use std::ffi::{c_char, CString};
@@ -359,6 +363,17 @@ fn vport_tx_sample(
     })
 }
 
+/// The port's receive drops, read by its queue 0 member alone, as
+/// [`vport_tx_sample`] reads its TX packets: every queue reads the same
+/// port totals, and mlx5 serves `imissed` with a system call
+fn port_rx_drops_sample(
+    queue: u16,
+    port: u16,
+    read: impl FnOnce() -> DeviceCounters,
+) -> Option<(String, io::Result<NicRxDrops>)> {
+    (queue == 0).then(|| (format!("DPDK port {port}"), Ok(NicRxDrops::from(read()))))
+}
+
 impl NtcpBackend for HostedQueue {
     // rte_eth_stats' rx_nombuf and imissed count the whole port
     const RX_COUNTERS_PER_PORT: bool = true;
@@ -374,6 +389,12 @@ impl NtcpBackend for HostedQueue {
             // writable for the call. Reads use the kernel's ethtool interface.
             unsafe { xylem_mlx5_tx_packets(port, packets) }
         })
+    }
+
+    fn nic_rx_drops(&self) -> Option<(String, io::Result<NicRxDrops>)> {
+        // ntcp serializes the port's rte_eth_stats_get with the other
+        // queues' reads, which close_all makes
+        port_rx_drops_sample(self.queue(), self.port_id(), || self.device_counters())
     }
 
     fn endpoint(&self) -> Option<String> {
@@ -780,6 +801,19 @@ mod tests {
             assert_eq!(port, 7);
             assert_eq!(sample.unwrap_err().raw_os_error(), Some(errno));
         }
+    }
+
+    #[test]
+    fn only_queue_zero_reads_the_port_s_receive_drops() {
+        assert!(port_rx_drops_sample(1, 7, || panic!("queue 1 queried the port")).is_none());
+        let (scope, drops) = port_rx_drops_sample(0, 7, || DeviceCounters {
+            rx_nombuf: 2,
+            rx_missed: 1 << 40,
+            tx_nombuf: 9,
+        })
+        .unwrap();
+        assert_eq!(scope, "DPDK port 7");
+        assert_eq!(drops.unwrap(), NicRxDrops { rx_missed: 1 << 40, rx_nombuf: 2 });
     }
 
     /// ntcp's RX scatter test (`shim.c:1529` at f51c6a52)
