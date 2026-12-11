@@ -2741,17 +2741,21 @@ mod tests {
         }
     }
 
-    /// The TCP payload length of each IPv4 packet that carries data
+    /// The TCP payload length of each IPv4 packet that carries data, once
+    /// per sequence number: a retransmission (a loss probe or an RTO when
+    /// the test threads are descheduled) repeats one already counted
     fn tcp_payloads(packets: &[Vec<u8>]) -> Vec<usize> {
+        let mut seen = std::collections::HashSet::new();
         packets
             .iter()
             .filter(|p| p[0] >> 4 == 4 && p[9] == 6)
-            .map(|p| {
+            .filter_map(|p| {
                 let ip = usize::from(p[0] & 0xf) * 4;
                 let total = usize::from(u16::from_be_bytes([p[2], p[3]]));
-                total - ip - usize::from(p[ip + 12] >> 4) * 4
+                let len = total - ip - usize::from(p[ip + 12] >> 4) * 4;
+                let seq = u32::from_be_bytes([p[ip + 4], p[ip + 5], p[ip + 6], p[ip + 7]]);
+                (len > 0 && seen.insert(seq)).then_some(len)
             })
-            .filter(|&len| len > 0)
             .collect()
     }
 
