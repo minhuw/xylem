@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 use xylem_common::{VerificationMismatch, VerificationReport};
+use xylem_core::connection::ConnectionReport;
 use xylem_core::stats::{
     AggregatedStats, BreakdownClock, BreakdownSummary, PartSummary, RequestCounts, SendLagSummary,
     SplitMissCounts, TupleStatsCollector, WorkerSendLagSummary, LATE_SEND_THRESHOLD,
@@ -707,7 +708,7 @@ pub struct TrafficGroupResults {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_metadata: Option<JsonValue>,
     /// Every connection the group opened, by thread and connection ID (the
-    /// key of `records`), with its local socket address
+    /// key of `records`), with its local socket address and byte counts
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub connection_addrs: Vec<ConnectionAddr>,
     /// Payload verification summary when opt-in verification is enabled on this group
@@ -719,7 +720,9 @@ pub struct TrafficGroupResults {
     pub lost_connections: Option<LostConnections>,
 }
 
-/// The local socket address of one connection
+/// The local socket address of one connection, and the application bytes
+/// its transport accepted from xylem's writes (`sent`) and returned to its
+/// reads (`received`), summed over every socket it opened
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionAddr {
     pub thread_id: usize,
@@ -727,6 +730,14 @@ pub struct ConnectionAddr {
     /// `IP:port` the connection had once open; null without one (Unix
     /// sockets). An unconnected UDP socket reports its unspecified bound IP.
     pub local_addr: Option<SocketAddr>,
+    /// Bytes from its thread's measurement window start, after warmup, to
+    /// the window's end, before the drain
+    pub window_bytes_sent: u64,
+    pub window_bytes_received: u64,
+    /// Bytes from connect to close: setup, warmup, the drain and close
+    /// included
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
 }
 
 /// Per-group statistics
@@ -767,26 +778,40 @@ pub struct GroupStats {
 }
 
 impl DetailedExperimentResults {
-    /// Put each thread's `(group_id, connection_id, local_addr)` of its
-    /// connections in its group's `connection_addrs`, in thread and
-    /// connection order
+    /// Put each thread's connections in their groups' `connection_addrs`,
+    /// in thread and connection order
     ///
     /// A group that recorded no requests is not in the results (see
     /// [`Self::from_tuple_stats`]), and neither are its connections.
+    ///
+    /// # Panics
+    /// Panics if a connection has no window bytes: its thread's run ended
+    /// before its measurement window did, which fails the run.
     pub fn set_connection_addrs(
         &mut self,
-        threads: impl IntoIterator<Item = (usize, Vec<(usize, usize, Option<SocketAddr>)>)>,
+        threads: impl IntoIterator<Item = (usize, Vec<ConnectionReport>)>,
     ) {
         for (thread_id, connections) in threads {
-            for (group_id, connection_id, local_addr) in connections {
-                let Some(group) = self.traffic_groups.iter_mut().find(|group| group.id == group_id)
+            for report in connections {
+                let Some(group) =
+                    self.traffic_groups.iter_mut().find(|group| group.id == report.group_id)
                 else {
                     continue;
                 };
+                let window = report.window_bytes.unwrap_or_else(|| {
+                    panic!(
+                        "thread {thread_id}, connection {}: no measurement window",
+                        report.connection_id
+                    )
+                });
                 group.connection_addrs.push(ConnectionAddr {
                     thread_id,
-                    connection_id,
-                    local_addr,
+                    connection_id: report.connection_id,
+                    local_addr: report.local_addr,
+                    window_bytes_sent: window.sent,
+                    window_bytes_received: window.received,
+                    bytes_sent: report.bytes.sent,
+                    bytes_received: report.bytes.received,
                 });
             }
         }
@@ -2518,12 +2543,95 @@ mod raw_record_tests {
         let mut results = build_results(&collector, &groups, false);
         let ids: Vec<_> = results.traffic_groups.iter().map(|group| group.id).collect();
         assert_eq!(ids, [0]);
-        results.set_connection_addrs([(0, vec![(0, 0, None), (1, 1, None)])]);
+        results.set_connection_addrs([(
+            0,
+            vec![connection(0, 0, (16, 8), (16, 8)), connection(1, 1, (16, 8), (16, 8))],
+        )]);
         let json = serde_json::to_value(&results).unwrap();
         assert_eq!(json["traffic_groups"].as_array().unwrap().len(), 1);
         assert_eq!(
             json["traffic_groups"][0]["connection_addrs"],
-            serde_json::json!([{ "thread_id": 0, "connection_id": 0, "local_addr": null }])
+            serde_json::json!([{
+                "thread_id": 0,
+                "connection_id": 0,
+                "local_addr": null,
+                "window_bytes_sent": 16,
+                "window_bytes_received": 8,
+                "bytes_sent": 16,
+                "bytes_received": 8
+            }])
         );
+    }
+
+    /// Connection `connection_id` of group `group_id`, which moved `bytes`
+    /// in all and `window` in its measurement window, `(sent, received)`
+    fn connection(
+        group_id: usize,
+        connection_id: usize,
+        bytes: (u64, u64),
+        window: (u64, u64),
+    ) -> ConnectionReport {
+        use xylem_core::connection::ConnectionBytes;
+        ConnectionReport {
+            group_id,
+            connection_id,
+            local_addr: None,
+            bytes: ConnectionBytes { sent: bytes.0, received: bytes.1 },
+            window_bytes: Some(ConnectionBytes { sent: window.0, received: window.1 }),
+        }
+    }
+
+    #[test]
+    fn every_connection_reports_its_window_and_total_bytes_after_its_address() {
+        let groups = [group(0, SamplingPolicy::Unlimited)];
+        let mut collector =
+            TupleStatsCollector::new(SamplingPolicy::Unlimited, Duration::from_secs(3600));
+        collector.record_latency(0, 0, Duration::from_micros(7));
+        let mut results = build_results(&collector, &groups, false);
+        // Counts past 2^31 and 2^32 keep every bit
+        let mut first = connection(0, 0, (5 << 30, 3 << 30), (1 << 32, 1 << 31));
+        first.local_addr = Some("10.0.0.2:40112".parse().unwrap());
+        results.set_connection_addrs([
+            (1, vec![connection(0, 0, (300, 200), (100, 50))]),
+            (0, vec![first, connection(0, 1, (24, 16), (0, 0))]),
+        ]);
+        let entries: Vec<_> = results.traffic_groups[0]
+            .connection_addrs
+            .iter()
+            .map(|entry| serde_json::to_string(entry).unwrap())
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                r#"{"thread_id":0,"connection_id":0,"local_addr":"10.0.0.2:40112","#.to_owned()
+                    + r#""window_bytes_sent":4294967296,"window_bytes_received":2147483648,"#
+                    + r#""bytes_sent":5368709120,"bytes_received":3221225472}"#,
+                r#"{"thread_id":0,"connection_id":1,"local_addr":null,"#.to_owned()
+                    + r#""window_bytes_sent":0,"window_bytes_received":0,"#
+                    + r#""bytes_sent":24,"bytes_received":16}"#,
+                r#"{"thread_id":1,"connection_id":0,"local_addr":null,"#.to_owned()
+                    + r#""window_bytes_sent":100,"window_bytes_received":50,"#
+                    + r#""bytes_sent":300,"bytes_received":200}"#,
+            ]
+        );
+        let json = serde_json::to_value(&results).unwrap();
+        let decoded: DetailedExperimentResults = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            decoded.traffic_groups[0].connection_addrs,
+            results.traffic_groups[0].connection_addrs
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "thread 2, connection 1: no measurement window")]
+    fn a_connection_without_a_window_is_a_bug() {
+        let groups = [group(0, SamplingPolicy::Unlimited)];
+        let mut collector =
+            TupleStatsCollector::new(SamplingPolicy::Unlimited, Duration::from_secs(3600));
+        collector.record_latency(0, 0, Duration::from_micros(7));
+        let mut results = build_results(&collector, &groups, false);
+        let mut report = connection(0, 1, (0, 0), (0, 0));
+        report.window_bytes = None;
+        results.set_connection_addrs([(2, vec![report])]);
     }
 }

@@ -857,8 +857,55 @@ fn run_nvme_memif_case(
     assert_eq!(errors, 0, "{name}: expected errors == 0, got {requests}");
     assert_eq!(failed, 0, "{name}: expected failed == 0, got {requests}");
     assert_eq!(timed_out, 0, "{name}: expected timed_out == 0, got {requests}");
+    assert_connection_bytes(name, &json, connections_per_thread, block_size, read_percent);
     eprintln!(
         "{name}: verdict=pass completed={completed} errors={errors} (conns={connections_per_thread}, in_flight={max_pending_per_connection}, block={block_size}, read={read_percent}%)"
+    );
+}
+
+/// Check the byte counts of the run's connections, the I/O queues and their
+/// controller's admin queue: each one's totals hold its window, and every
+/// request moved its block, a read's data in and a write's out, in the
+/// connections' totals, and inside their windows if it completed in the
+/// window (`total_requests`; `requests.completed` adds the drain's)
+fn assert_connection_bytes(
+    name: &str,
+    json: &serde_json::Value,
+    connections_per_thread: usize,
+    block_size: u32,
+    read_percent: u8,
+) {
+    let group = &json["traffic_groups"][0];
+    let connections = group["connection_addrs"].as_array().expect("connection_addrs");
+    assert_eq!(connections.len(), connections_per_thread + 1, "{name}: {connections:?}");
+    let count = |connection: &serde_json::Value, key: &str| {
+        connection[key]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{name}: no {key} in {connection}"))
+    };
+    for connection in connections {
+        for direction in ["sent", "received"] {
+            let total = count(connection, &format!("bytes_{direction}"));
+            let window = count(connection, &format!("window_bytes_{direction}"));
+            assert!(total >= window, "{name}: {connection}");
+        }
+    }
+    let sum = |key: &str| connections.iter().map(|connection| count(connection, key)).sum::<u64>();
+    // A run of reads only moves its blocks in; a mixed one both ways
+    let moved = |prefix: &str| match read_percent {
+        100 => sum(&format!("{prefix}received")),
+        _ => sum(&format!("{prefix}sent")) + sum(&format!("{prefix}received")),
+    };
+    let block = u64::from(block_size);
+    let in_window = group["stats"]["total_requests"].as_u64().expect("total_requests");
+    let completed = group["stats"]["requests"]["completed"].as_u64().expect("completed");
+    assert!(in_window > 0 && completed >= in_window, "{name}: {group}");
+    let window = moved("window_bytes_");
+    assert!(window >= in_window * block, "{name}: {window} B for {in_window} blocks");
+    let total = moved("bytes_");
+    assert!(total >= completed * block, "{name}: {total} B for {completed} blocks");
+    eprintln!(
+        "{name}: window {window} B >= {in_window} x {block} B, total {total} B >= {completed} x {block} B"
     );
 }
 

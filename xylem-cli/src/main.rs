@@ -191,12 +191,11 @@ fn exit_on_failed_verdict(verdict: Verdict) {
 }
 
 /// What a worker thread reports besides its stats: its NIC clock
-/// calibration, if any, its thread ID with each connection's
-/// `(group_id, connection_id, local_addr)`, and any opt-in payload
-/// verification reports per group
+/// calibration, if any, its thread ID with each connection's local address
+/// and byte counts, and any opt-in payload verification reports per group
 type WorkerReport = (
     Option<output::NicClockCalibration>,
-    (usize, Vec<(usize, usize, Option<std::net::SocketAddr>)>),
+    (usize, Vec<xylem_core::connection::ConnectionReport>),
     Vec<(usize, xylem_common::VerificationReport)>,
 );
 
@@ -734,7 +733,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             let calibration = worker
                 .clock_calibration()
                 .map(|report| output::NicClockCalibration::new(thread_idx, &report));
-            let local_addrs = (thread_idx, worker.connection_local_addrs());
+            let local_addrs = (thread_idx, worker.connection_reports());
             let verification = worker.verification_reports();
             let diag = WorkerDiagnostics {
                 send_lag: worker.send_lag_summary().map(output::WorkerSendLag::from),

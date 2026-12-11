@@ -347,6 +347,45 @@ pub struct SentRequest {
     pub write_blocked: bool,
 }
 
+/// Application bytes a connection moved through its transport, over every
+/// socket it opened (a reconnect opens another)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectionBytes {
+    /// Bytes the transport accepted from the connection's writes: the sum
+    /// of what each write reports it took, not of what it was offered
+    pub sent: u64,
+    /// Bytes the transport's reads returned
+    pub received: u64,
+}
+
+impl ConnectionBytes {
+    /// The bytes moved since `earlier`, a reading of the same connection
+    fn since(self, earlier: Self) -> Self {
+        Self {
+            sent: self.sent - earlier.sent,
+            received: self.received - earlier.received,
+        }
+    }
+}
+
+/// One connection of the pool, as the results report it; see
+/// [`ConnectionPool::connection_reports`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionReport {
+    pub group_id: usize,
+    pub connection_id: usize,
+    /// Local socket address the connection had once open, if the transport
+    /// has one
+    pub local_addr: Option<SocketAddr>,
+    /// Bytes from the connection's connect to its close: setup, warmup, the
+    /// drain and close included
+    pub bytes: ConnectionBytes,
+    /// Bytes from the measurement window's start, after warmup, to its end,
+    /// before the drain (see [`crate::threading::Worker::run_at`]); `None`
+    /// unless the run reached both
+    pub window_bytes: Option<ConnectionBytes>,
+}
+
 /// Metadata for a request being queued onto a connection
 struct QueueMeta<ReqId> {
     req_id: ReqId,
@@ -559,6 +598,12 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     /// Bytes ever queued, and ever taken by the transport: stream offsets
     queued_bytes: u64,
     sent_bytes: u64,
+    /// Bytes the transport took and returned on every socket of the
+    /// connection: not reset on reconnect
+    bytes: ConnectionBytes,
+    /// `bytes` as the measurement window started and ended
+    window_start: Option<ConnectionBytes>,
+    window_end: Option<ConnectionBytes>,
     /// Number of queued requests with `expects_response == false`
     unsent_one_way: usize,
     /// On the pool's list of connections to write at its next flush
@@ -628,6 +673,9 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             out_head: 0,
             queued_bytes: 0,
             sent_bytes: 0,
+            bytes: ConnectionBytes::default(),
+            window_start: None,
+            window_end: None,
             unsent_one_way: 0,
             staged: false,
             write_blocked: false,
@@ -946,6 +994,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     fn on_progress(&mut self, progress: SendProgress, mut sent: impl FnMut(SentRequest)) {
         let before = self.sent_bytes;
         self.sent_bytes += progress.accepted as u64;
+        self.bytes.sent += progress.accepted as u64;
         self.out_head += progress.accepted;
         if self.out_head == self.out.len() {
             self.out.clear();
@@ -1428,6 +1477,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         // A read can finish a near-limit frame and contain subsequent frames.
         // Limit individual frames, not the sum of buffered and newly read bytes.
         self.recv_len += len;
+        self.bytes.received += len as u64;
         let mut cursor = 0;
         while cursor < self.recv_len {
             let available = self.recv_len - cursor;
@@ -1530,6 +1580,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         F: for<'a> FnMut(&'a [u8]) -> Result<Parsed<'a, ReqId>>,
     {
         debug_assert_eq!(self.recv_len, 0, "datagrams leave no unparsed bytes");
+        self.bytes.received += len as u64;
         let mut cursor = 0;
         while cursor < len {
             let available = len - cursor;
@@ -2633,6 +2684,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         let accepted = self.group.try_send(connection_id, data)?.accepted;
         state.queued_bytes += accepted as u64;
         state.sent_bytes += accepted as u64;
+        state.bytes.sent += accepted as u64;
         if accepted < data.len() {
             state.queue(&data[accepted..], None);
             state.write_blocked = true;
@@ -2797,7 +2849,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         }
         state.recv_len = 0;
         match self.group.recv(connection_id, state.recv_spare()) {
-            Ok(RecvOutcome::Data { .. } | RecvOutcome::WouldBlock) => Ok(()),
+            Ok(RecvOutcome::Data { len, .. }) => {
+                state.bytes.received += len as u64;
+                Ok(())
+            }
+            Ok(RecvOutcome::WouldBlock) => Ok(()),
             Ok(RecvOutcome::Eof)
             | Err(xylem_transport::Error::Connection(_) | xylem_transport::Error::Closed(..)) => {
                 let _ = self.close(connection_id);
@@ -3336,17 +3392,41 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             .collect()
     }
 
-    /// `(group_id, connection_id, local_addr)` of every connection, closed
-    /// ones included, by connection ID; the address is the one each had once
-    /// open, if the transport has one
-    pub fn connection_local_addrs(&self) -> Vec<(usize, usize, Option<SocketAddr>)> {
-        let mut addrs: Vec<_> = self
+    /// Every connection, closed ones included, by connection ID
+    pub fn connection_reports(&self) -> Vec<ConnectionReport> {
+        let mut reports: Vec<_> = self
             .connection_states
             .values()
-            .map(|state| (state.group_id, state.connection_id, state.local_addr))
+            .map(|state| ConnectionReport {
+                group_id: state.group_id,
+                connection_id: state.connection_id,
+                local_addr: state.local_addr,
+                bytes: state.bytes,
+                window_bytes: state
+                    .window_start
+                    .zip(state.window_end)
+                    .map(|(start, end)| end.since(start)),
+            })
             .collect();
-        addrs.sort_unstable_by_key(|&(_, connection_id, _)| connection_id);
-        addrs
+        reports.sort_unstable_by_key(|report| report.connection_id);
+        reports
+    }
+
+    /// Take every connection's byte counts as the measurement window starts,
+    /// closed ones included (see [`ConnectionReport::window_bytes`])
+    #[cold]
+    pub(crate) fn snapshot_window_start(&mut self) {
+        for state in self.connection_states.values_mut() {
+            state.window_start = Some(state.bytes);
+        }
+    }
+
+    /// Take every connection's byte counts as the measurement window ends
+    #[cold]
+    pub(crate) fn snapshot_window_end(&mut self) {
+        for state in self.connection_states.values_mut() {
+            state.window_end = Some(state.bytes);
+        }
     }
 
     /// Get connection count
@@ -3841,6 +3921,86 @@ mod tests {
             Err(crate::Error::Closed(Closer::Peer, _))
         ));
         assert!(matches!(pool.send(9, &[0], 4, false), Err(crate::Error::Connection(_))));
+    }
+
+    #[test]
+    fn connections_count_the_bytes_their_transport_took_and_returned() {
+        let factory = test_support::FakeFactory::default();
+        let io = factory.0.clone();
+        let mut pool = ConnectionPool::new(
+            &factory,
+            "127.0.0.1:1".parse().unwrap(),
+            2,
+            4,
+            Box::new(crate::scheduler::UniformPolicyScheduler::closed_loop()),
+            0,
+        )
+        .unwrap();
+        let bytes = |sent, received| ConnectionBytes { sent, received };
+        let totals = |pool: &ConnectionPool<test_support::FakeGroup, u64>| -> Vec<_> {
+            pool.connection_reports().iter().map(|report| report.bytes).collect()
+        };
+
+        // Before the window: a request and its reply on connection 0
+        pool.send(0, &[0; 16], 1, true).unwrap();
+        io.lock().unwrap().responses.push_back(Ok(frame(1, 12)));
+        pool.recv_responses(0, parse_frame).unwrap();
+        pool.snapshot_window_start();
+
+        // In it: the transport takes 10 bytes of connection 1's request,
+        // which count, not the 30 offered, and the rest once writable
+        io.lock().unwrap().accept_limit = Some(10);
+        pool.send(1, &[0; 30], 2, false).unwrap();
+        assert_eq!(totals(&pool), [bytes(16, 12), bytes(10, 0)]);
+        {
+            let mut io = io.lock().unwrap();
+            io.accept_limit = None;
+            io.writable = true;
+        }
+        pool.write_queued(1).unwrap();
+        // Protocol-driven bytes, and a reply in two reads
+        pool.send_driven(0, &[0; 5]).unwrap();
+        let reply = frame(2, 20);
+        io.lock().unwrap().responses.push_back(Ok(reply[..7].to_vec()));
+        pool.recv_responses(1, parse_frame).unwrap();
+        io.lock().unwrap().responses.push_back(Ok(reply[7..].to_vec()));
+        assert_eq!(pool.recv_responses(1, parse_frame).unwrap().len(), 1);
+        pool.snapshot_window_end();
+
+        // After it: a request and reply on a new socket of connection 0, and
+        // bytes discarded on connection 1, as in the idle hold
+        pool.close_for_reconnect(0).unwrap();
+        assert!(pool.start_reconnect(0, None).unwrap().is_some());
+        pool.send(0, &[0; 8], 3, false).unwrap();
+        io.lock().unwrap().responses.push_back(Ok(frame(3, 9)));
+        assert_eq!(pool.recv_responses(0, parse_frame).unwrap().len(), 1);
+        io.lock().unwrap().responses.push_back(Ok(vec![0; 4]));
+        pool.discard_inbound(1).unwrap();
+        pool.close_all().unwrap();
+
+        let reports: Vec<_> = pool
+            .connection_reports()
+            .iter()
+            .map(|report| (report.connection_id, report.bytes, report.window_bytes))
+            .collect();
+        assert_eq!(
+            reports,
+            [
+                (0, bytes(16 + 5 + 8, 12 + 9), Some(bytes(5, 0))),
+                (1, bytes(30, 20 + 4), Some(bytes(30, 20))),
+            ]
+        );
+
+        // A datagram counts whole, and without both snapshots there is no window
+        let (factory, mut pool) = fake_pool(true, 1);
+        pool.send(0, &[0; 8], 1, false).unwrap();
+        factory.0.lock().unwrap().responses.push_back(Ok(frame(1, 8)));
+        assert_eq!(pool.recv_responses(0, parse_frame).unwrap().len(), 1);
+        pool.snapshot_window_start();
+        let [report] = pool.connection_reports()[..] else {
+            unreachable!()
+        };
+        assert_eq!((report.bytes, report.window_bytes), (bytes(8, 8), None));
     }
 
     #[test]

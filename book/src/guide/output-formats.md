@@ -505,17 +505,36 @@ apart.
 
 Whatever `include_records` is, each entry of `traffic_groups` lists its
 connections in `connection_addrs`, by the same `thread_id` and
-`connection_id`, with the local socket address each had once open:
+`connection_id`, with the local socket address each had once open and the
+application bytes it moved:
 
 ```json
 "connection_addrs": [
-  { "thread_id": 0, "connection_id": 0, "local_addr": "10.0.0.2:40112" }
+  {
+    "thread_id": 0,
+    "connection_id": 0,
+    "local_addr": "10.0.0.2:40112",
+    "window_bytes_sent": 1048576,
+    "window_bytes_received": 268435456,
+    "bytes_sent": 1101824,
+    "bytes_received": 270532608
+  }
 ]
 ```
 
 `local_addr` is `null` on Unix sockets. A UDP socket is not connected, so its
 IP is the unspecified address it is bound to, `0.0.0.0` or `::`; its port is
 the source port the server sees.
+
+`bytes_sent` sums the bytes the transport accepted from the connection's
+writes (not the bytes offered to it), and `bytes_received` the bytes its reads
+returned, from connect to close: setup, warmup, the drain and the idle hold
+included. The `window_bytes_` fields count the same from the thread's
+measurement window start, once warmup is over, to its end, before the drain.
+They count every byte that moved then, including replies to warmup requests
+that arrived in the window. A connection that reconnected counts all its
+sockets. These are byte counts at the application, not TCP sequence numbers
+or wire bytes: they leave out headers, retransmissions and the SYN and FIN.
 
 An entry of `traffic_groups` whose peer ended any of its connections after
 setup has `lost_connections`: how many, and their distinct errors, the first 8,

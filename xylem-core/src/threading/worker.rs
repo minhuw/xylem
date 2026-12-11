@@ -8,7 +8,8 @@
 //! - Multiple connections with pipelining: High-throughput load testing
 
 use crate::connection::{
-    ConnectionPool, DeferredSample, ParseFailure, ReadBatch, SentRequest, TrafficGroupConfig,
+    ConnectionPool, ConnectionReport, DeferredSample, ParseFailure, ReadBatch, SentRequest,
+    TrafficGroupConfig,
 };
 use crate::request_dump::RequestDumper;
 use crate::stats::{ReceivedAt, StatsRecorder, TupleStatsCollector, UNSENT_WALK_CAP};
@@ -536,9 +537,10 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.pool.connection_targets()
     }
 
-    /// See [`ConnectionPool::connection_local_addrs`]
-    pub fn connection_local_addrs(&self) -> Vec<(usize, usize, Option<SocketAddr>)> {
-        self.pool.connection_local_addrs()
+    /// See [`ConnectionPool::connection_reports`]; each connection's window
+    /// bytes are those of [`Self::run_at`]'s load loop
+    pub fn connection_reports(&self) -> Vec<ConnectionReport> {
+        self.pool.connection_reports()
     }
 
     /// Set the request timeout of traffic group `group_id`; see
@@ -888,6 +890,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.cap_blocked_sends = 0;
         self.write_blocked_sends = 0;
         self.max_pending_depth = self.pool.max_current_pending_count();
+        // Where the stats' window starts: after warmup, before the first
+        // measured send
+        self.pool.snapshot_window_start();
 
         let end_ns = if self.unbounded_duration {
             u64::MAX
@@ -975,6 +980,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.stats.end_measurement(actual_end_ns);
         self.ntcp_window = ntcp_start.zip(self.pool.ntcp_counters());
         self.record_unsent(actual_end_ns);
+        // Where the stats' window ends: the load loop's end, before the drain
+        self.pool.snapshot_window_end();
 
         if let Some(ref hook) = self.measurement_hook {
             hook.notify_end();
@@ -5381,9 +5388,16 @@ mod tests {
         .unwrap();
         let peers = [listener.accept().unwrap().1, listener.accept().unwrap().1];
         let expected = vec![(0, 0, Some(peers[0])), (0, 1, Some(peers[1]))];
-        assert_eq!(worker.connection_local_addrs(), expected);
+        let addrs = |worker: &Worker<_, _>| -> Vec<_> {
+            worker
+                .connection_reports()
+                .iter()
+                .map(|report| (report.group_id, report.connection_id, report.local_addr))
+                .collect()
+        };
+        assert_eq!(addrs(&worker), expected);
         worker.pool.close_all().unwrap();
-        assert_eq!(worker.connection_local_addrs(), expected);
+        assert_eq!(addrs(&worker), expected);
     }
 
     #[test]
@@ -6715,6 +6729,75 @@ mod tests {
             assert_eq!(start.dpdk_port_tx, Some((3, Some(first.sent as u64))), "{case}");
             assert_eq!(end.dpdk_port_tx, Some((3, Some(last.sent as u64))), "{case}");
         }
+    }
+
+    /// Each connection counts the bytes its transport took and returned in
+    /// all, and from the window's start, after warmup, to its end, before
+    /// the drain
+    #[test]
+    fn connections_count_their_bytes_in_all_and_in_the_window() {
+        use crate::connection::ConnectionBytes;
+
+        /// Queue a reply to the last request on each of `connections`
+        fn reply(io: &std::sync::Mutex<FakeIo>, connections: &[usize]) {
+            let mut io = io.lock().unwrap();
+            for &connection in connections {
+                let last = io.sent_on.iter().rposition(|&id| id == connection).unwrap();
+                let reply = io.sent[last][..8].to_vec();
+                io.responses.push_back(Ok(reply));
+                io.response_ids.push(connection);
+            }
+        }
+
+        let factory = FakeFactory::default();
+        // Connection 0's first request is answered in warmup
+        factory.0.lock().unwrap().responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
+        let mut worker = two_connection_worker(&factory);
+        worker.protocols.get_mut(&0).unwrap().padding = 8;
+        worker.config.duration = Duration::from_millis(50);
+        worker.config.drain_timeout = Duration::from_secs(5);
+        worker.set_warmup(Duration::from_millis(50));
+        // Connection 0's warmup request left pending is answered in the
+        // window; the last request on each connection in the drain
+        let hook = MeasurementHook::new(
+            1,
+            {
+                let io = Arc::clone(&factory.0);
+                move || {
+                    reply(&io, &[0]);
+                    Ok(())
+                }
+            },
+            {
+                let io = Arc::clone(&factory.0);
+                move || reply(&io, &[0, 1])
+            },
+        );
+        worker.set_measurement_hook(Some(Arc::new(hook)));
+        worker.run_at(timing::time_ns() + 5_000_000).unwrap();
+
+        // Requests of 16 bytes, replies of 8: two requests and a reply on
+        // connection 0 and a request on connection 1 in warmup, then a reply
+        // and a request on connection 0 in the window
+        let io = factory.0.lock().unwrap();
+        assert_eq!(io.sent_on, [0, 1, 0, 0]);
+        assert!(io.sent.iter().all(|request| request.len() == 16));
+        assert!(io.responses.is_empty(), "the drain read every reply");
+        let bytes = |sent, received| ConnectionBytes { sent, received };
+        let reports: Vec<_> = worker
+            .connection_reports()
+            .iter()
+            .map(|report| (report.connection_id, report.bytes, report.window_bytes))
+            .collect();
+        assert_eq!(
+            reports,
+            [
+                (0, bytes(3 * 16, 3 * 8), Some(bytes(16, 8))),
+                (1, bytes(16, 8), Some(bytes(0, 0))),
+            ]
+        );
+        // The window's sends are its measured requests
+        assert_eq!(worker.stats.aggregate_global(Duration::from_secs(1)).tx_bytes, 16);
     }
 
     /// Run worker `id` of [`a_slow_nic_read_delays_no_window_start`] from

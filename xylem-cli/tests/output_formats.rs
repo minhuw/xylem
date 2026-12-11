@@ -450,7 +450,7 @@ fn summary_values(json_text: &str) -> Vec<String> {
 }
 
 /// JSON fields whose values are measured.
-const MEASURED_KEYS: [&str; 30] = [
+const MEASURED_KEYS: [&str; 34] = [
     "measured_duration_secs",
     "actual_load_loop_start_unix_us",
     "actual_load_loop_end_unix_us",
@@ -481,6 +481,10 @@ const MEASURED_KEYS: [&str; 30] = [
     "late_sends",
     "unsent",
     "max_pending_depth",
+    "window_bytes_sent",
+    "window_bytes_received",
+    "bytes_sent",
+    "bytes_received",
 ];
 
 /// Mask the numbers of measured fields in pretty-printed JSON as `#`.
@@ -688,7 +692,11 @@ const MASKED_JSON: &str = r#"{
         {
           "thread_id": CPU,
           "connection_id": 0,
-          "local_addr": "LOCAL_ADDR"
+          "local_addr": "LOCAL_ADDR",
+          "window_bytes_sent": #,
+          "window_bytes_received": #,
+          "bytes_sent": #,
+          "bytes_received": #
         }
       ]
     }
@@ -807,6 +815,21 @@ fn assert_json_results(
             "threads"
         ]
     );
+    // The connection's window holds the group's measured bytes, all of
+    // which went out and came back in it, and its totals hold its window
+    let connection = &groups[0]["connection_addrs"][0];
+    let count = |value: &serde_json::Value, key: &str| value[key].as_u64().unwrap();
+    for (window, measured) in
+        [("window_bytes_sent", "tx_bytes"), ("window_bytes_received", "rx_bytes")]
+    {
+        let total = &window["window_".len()..];
+        assert!(count(&groups[0]["stats"], measured) > 0, "{measured}");
+        assert!(
+            count(connection, window) >= count(&groups[0]["stats"], measured),
+            "{connection}"
+        );
+        assert!(count(connection, total) >= count(connection, window), "{connection}");
+    }
     for latency in [&json["global"]["latency"], &groups[0]["stats"]["latency"]] {
         // The default HDR histogram records every latency, so min and max
         // bracket the percentiles and the sample count is the request count.
