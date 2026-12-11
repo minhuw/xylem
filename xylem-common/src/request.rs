@@ -24,6 +24,10 @@ pub struct RequestMeta {
     /// the worker does not insert them into the pending response map or arm
     /// response timeouts.
     pub expects_response: bool,
+    /// Index of the request's operation in [`crate::Protocol::operations`],
+    /// by which its completion and latency are also counted; `None` for a
+    /// protocol without operations
+    pub operation: Option<u8>,
 }
 
 impl Default for RequestMeta {
@@ -41,6 +45,7 @@ impl RequestMeta {
             is_warmup: false,
             is_setup: false,
             expects_response: true,
+            operation: None,
         }
     }
 
@@ -51,6 +56,7 @@ impl RequestMeta {
             is_warmup: true,
             is_setup: false,
             expects_response: true,
+            operation: None,
         }
     }
 
@@ -62,6 +68,7 @@ impl RequestMeta {
             is_warmup: true,
             is_setup: true,
             expects_response: true,
+            operation: None,
         }
     }
 
@@ -72,6 +79,7 @@ impl RequestMeta {
             is_warmup: false,
             is_setup: false,
             expects_response: false,
+            operation: None,
         }
     }
 
@@ -82,7 +90,15 @@ impl RequestMeta {
             is_warmup: true,
             is_setup: false,
             expects_response: false,
+            operation: None,
         }
+    }
+
+    /// The same metadata for a request of operation `index` (see
+    /// [`Self::operation`])
+    #[inline]
+    pub fn with_operation(self, index: u8) -> Self {
+        Self { operation: Some(index), ..self }
     }
 }
 
@@ -149,5 +165,11 @@ impl<ReqId> Request<ReqId> {
             request_id,
             metadata: RequestMeta::one_way_warmup(),
         }
+    }
+
+    /// The same request, of operation `index` (see [`RequestMeta::operation`])
+    pub fn with_operation(mut self, index: u8) -> Self {
+        self.metadata = self.metadata.with_operation(index);
+        self
     }
 }

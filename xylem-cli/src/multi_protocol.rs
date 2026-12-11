@@ -308,6 +308,22 @@ impl Protocol for MultiProtocol {
         }
     }
 
+    fn operations(&self) -> &'static [&'static str] {
+        match self {
+            MultiProtocol::Redis(p) => p.operations(),
+            MultiProtocol::MemcachedBinary(p) => p.operations(),
+            MultiProtocol::MemcachedAscii(p) => p.operations(),
+            MultiProtocol::Http(p) => p.operations(),
+            MultiProtocol::XylemEcho(p) => p.operations(),
+            MultiProtocol::Masstree(p) => p.operations(),
+            MultiProtocol::Dns(p) => p.operations(),
+            MultiProtocol::NvmeTcp(p) => p.operations(),
+            MultiProtocol::Http2(p) | MultiProtocol::Grpc(p) => p.operations(),
+            MultiProtocol::ClickHouse(p) => p.operations(),
+            MultiProtocol::Stream(p) => p.operations(),
+        }
+    }
+
     fn verification_report(&self) -> Option<VerificationReport> {
         match self {
             MultiProtocol::Redis(p) => p.verification_report(),

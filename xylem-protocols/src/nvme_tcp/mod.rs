@@ -27,6 +27,10 @@
 //! are; one with the SUCCESS flag completes its read, else a CapsuleResp
 //! does. A failed command is an error reply named after its status.
 //! Header and data digests are off; a target that enables them fails the run.
+//!
+//! The results report reads and writes apart as the operations `read` and
+//! `write` ([`Protocol::operations`]): each command carries the one the mix
+//! drew for it.
 
 pub mod config;
 mod pdu;
@@ -78,6 +82,19 @@ const WRITE_DATA_COMPONENT: &str = "nvme_tcp_write_data";
 enum IoOp {
     Read,
     Write,
+}
+
+/// The operations of [`Protocol::operations`], each at its [`IoOp::index`]
+const OPERATIONS: &[&str] = &["read", "write"];
+
+impl IoOp {
+    /// Index of the operation in [`OPERATIONS`]
+    fn index(self) -> u8 {
+        match self {
+            Self::Read => 0,
+            Self::Write => 1,
+        }
+    }
 }
 
 /// A connection's next connection setup step
@@ -324,18 +341,19 @@ impl NvmeTcpProtocol {
     /// The next read or write on the I/O queue `conn_id`
     fn io_request(&mut self, conn_id: usize) -> Request<NvmeRequestId> {
         let layout = self.layout.expect("I/O queues send once the namespace is known");
-        let (write, block, prefill) = match &mut self.prefill {
+        let (op, block, prefill) = match &mut self.prefill {
             Some(prefill) => {
                 prefill.next += 1;
                 prefill.outstanding += 1;
-                (true, (prefill.next - 1) % layout.blocks, true)
+                (IoOp::Write, (prefill.next - 1) % layout.blocks, true)
             }
             None => {
-                let write = self.mix.next_command() == IoOp::Write;
+                let op = self.mix.next_command();
                 let blocks = self.blocks.as_mut().expect("created with the layout");
-                (write, blocks.next_key(), false)
+                (op, blocks.next_key(), false)
             }
         };
+        let write = op == IoOp::Write;
         let slba = self.config.lba_start + block * u64::from(layout.nlb);
         let len = self.config.block_size;
         let nsid = self.config.nsid;
@@ -374,11 +392,12 @@ impl NvmeTcpProtocol {
                 .capsule(&[])
         };
         let id = (conn_id, u32::from(cid));
-        if prefill {
-            Request::new(data, id, RequestMeta::warmup())
+        let metadata = if prefill {
+            RequestMeta::warmup()
         } else {
-            Request::measurement(data, id)
-        }
+            RequestMeta::measurement()
+        };
+        Request::new(data, id, metadata.with_operation(op.index()))
     }
 
     /// Answer an R2T with H2CData PDUs of the asked range
@@ -959,6 +978,10 @@ impl Protocol for NvmeTcpProtocol {
             }
         }
         outbox.wake.append(&mut self.wake);
+    }
+
+    fn operations(&self) -> &'static [&'static str] {
+        OPERATIONS
     }
 
     fn name(&self) -> &'static str {

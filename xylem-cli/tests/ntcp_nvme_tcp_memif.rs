@@ -858,6 +858,7 @@ fn run_nvme_memif_case(
     assert_eq!(failed, 0, "{name}: expected failed == 0, got {requests}");
     assert_eq!(timed_out, 0, "{name}: expected timed_out == 0, got {requests}");
     assert_connection_bytes(name, &json, connections_per_thread, block_size, read_percent);
+    assert_operations(name, &json, read_percent);
     eprintln!(
         "{name}: verdict=pass completed={completed} errors={errors} (conns={connections_per_thread}, in_flight={max_pending_per_connection}, block={block_size}, read={read_percent}%)"
     );
@@ -907,6 +908,53 @@ fn assert_connection_bytes(
     eprintln!(
         "{name}: window {window} B >= {in_window} x {block} B, total {total} B >= {completed} x {block} B"
     );
+}
+
+/// Check the group's reads and writes: they partition its requests, each
+/// that ran has latency percentiles, and a mixed run ran both
+fn assert_operations(name: &str, json: &serde_json::Value, read_percent: u8) {
+    let group = &json["traffic_groups"][0];
+    let operations = group["operations"].as_array().expect("operations");
+    let names: Vec<_> = operations.iter().map(|operation| &operation["name"]).collect();
+    assert_eq!(names, ["read", "write"], "{name}: {operations:?}");
+    // One group: every group's operations are its operations
+    assert_eq!(json["global"]["operations"], group["operations"], "{name}");
+    let count = |value: &serde_json::Value, key: &str| {
+        value[key].as_u64().unwrap_or_else(|| panic!("{name}: no {key} in {value}"))
+    };
+    let sum = |key: &str| operations.iter().map(|operation| count(operation, key)).sum::<u64>();
+    assert_eq!(sum("completed"), count(&group["stats"]["requests"], "completed"), "{name}");
+    assert_eq!(sum("total_requests"), count(&group["stats"], "total_requests"), "{name}");
+    let samples = operations.iter().map(|operation| count(&operation["latency"], "sample_count"));
+    assert_eq!(
+        samples.sum::<u64>(),
+        count(&group["stats"]["latency"], "sample_count"),
+        "{name}"
+    );
+    let (reads, writes) = (count(&operations[0], "completed"), count(&operations[1], "completed"));
+    match read_percent {
+        100 => assert_eq!(writes, 0, "{name}: {operations:?}"),
+        _ => assert!(reads > 0 && writes > 0, "{name}: {operations:?}"),
+    }
+    for operation in operations.iter().filter(|operation| count(operation, "completed") > 0) {
+        let latency = &operation["latency"];
+        assert!(count(latency, "sample_count") > 0, "{name}: {operation}");
+        assert!(count(latency, "percentile_sample_count") > 0, "{name}: {operation}");
+        let us = |key: &str| latency[key].as_f64().unwrap_or_else(|| panic!("{name}: {key}"));
+        assert!(0.0 < us("p50_us") && us("p50_us") <= us("p99_us"), "{name}: {operation}");
+        // An HDR percentile is its bin's highest value, which may pass the max
+        assert!(us("p99_us") <= us("p999_us"), "{name}: {operation}");
+        assert!(us("p999_us") <= us("max_us") * 1.001, "{name}: {operation}");
+        assert!(operation["throughput_rps"].as_f64().unwrap() > 0.0, "{name}: {operation}");
+        eprintln!(
+            "{name}: {} completed={} p50={:.1}us p99={:.1}us",
+            operation["name"],
+            count(operation, "completed"),
+            us("p50_us"),
+            us("p99_us")
+        );
+    }
+    eprintln!("{name}: operations {}", group["operations"]);
 }
 
 /// memif takes frames of at most 1518 bytes (DPDK 26.03's memif reports

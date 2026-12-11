@@ -90,6 +90,11 @@ every byte on the wire both ways, PDU headers included (a 4 KiB read is a
 72-byte capsule out and a 4120-byte C2HData PDU in), so payload MiB/s is
 `throughput_rps × block_size / 2^20`.
 
+The results also report reads and writes apart, as the group's
+[operations](../output-formats.md#operations) `read` and `write`: the
+requests completed, IOPS (`throughput_rps`) and latency percentiles of each.
+Each command counts in the operation the `read_percent` mix drew for it.
+
 ## Readback-compare mode
 
 With `verify = true` every write carries a pattern fixed by its LBA alone,

@@ -90,6 +90,9 @@ fn utf8_prefix(bytes: &[u8]) -> &str {
     }
 }
 
+/// Most operations a protocol may declare; see [`Protocol::operations`]
+pub const MAX_OPERATIONS: usize = 16;
+
 /// Role of a connection the worker opens for a traffic group; see
 /// [`Protocol::connection_roles`]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,6 +341,24 @@ pub trait Protocol: Send {
     ///
     /// Default implementation leaves `outbox` empty.
     fn drain_outbox(&mut self, _conn_id: usize, _outbox: &mut Outbox) {}
+
+    /// Names of the operations whose requests the results also report apart,
+    /// such as `["read", "write"]`: the requests completed, the throughput
+    /// and the latency of each, as fio reports a mixed job
+    ///
+    /// The list is fixed for the protocol's lifetime, and holds at most
+    /// [`MAX_OPERATIONS`] distinct names. A protocol that declares
+    /// operations sets [`crate::RequestMeta::operation`] to its index in
+    /// this list on every measurement request, so that the operations'
+    /// requests partition the group's; a measurement request without one
+    /// fails the run's results. It completes no request otherwise: no
+    /// unsolicited response ([`Self::accepts_unsolicited_responses`]) and no
+    /// error reply on a closed connection ([`Self::on_connection_closed`]).
+    ///
+    /// Default implementation declares none.
+    fn operations(&self) -> &'static [&'static str] {
+        &[]
+    }
 
     /// Payload verification summary if opt-in verification is enabled on this protocol
     fn verification_report(&self) -> Option<VerificationReport> {

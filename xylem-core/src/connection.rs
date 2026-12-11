@@ -183,6 +183,9 @@ pub struct Completion<ReqId> {
     /// protocol where [`Protocol::accepts_unsolicited_responses`] is true and
     /// no matching request was in `pending`.
     pub unsolicited: bool,
+    /// The request's operation ([`xylem_common::RequestMeta::operation`]);
+    /// `None` for an unsolicited response
+    pub operation: Option<u8>,
 }
 
 /// A read usually finishes one response. Extra coalesced completions reuse
@@ -236,6 +239,8 @@ pub struct DeferredSample {
     /// Kernel split with the TX timestamp, or the cycles without one
     /// ([`crate::stats::SplitMiss::Tx`])
     pub breakdown: LatencyBreakdown,
+    /// The request's operation, like [`Completion::operation`]
+    pub operation: Option<u8>,
 }
 
 /// A completed measurement request waiting for its kernel TX timestamp
@@ -247,6 +252,7 @@ struct DeferredResponse {
     bytes: usize,
     received_ns: u64,
     connect_start_ts: Option<Timestamp>,
+    operation: Option<u8>,
 }
 
 impl DeferredResponse {
@@ -272,6 +278,7 @@ impl DeferredResponse {
             bytes: self.bytes,
             latency: self.send_lag + breakdown.service,
             breakdown,
+            operation: self.operation,
         }
     }
 }
@@ -394,6 +401,7 @@ struct QueueMeta<ReqId> {
     is_setup: bool,
     expects_response: bool,
     connect_start_ts: Option<Timestamp>,
+    operation: Option<u8>,
 }
 
 /// A request queued on a connection whose last byte the transport has not
@@ -410,6 +418,7 @@ struct QueuedRequest<ReqId> {
     expects_response: bool,
     connect_start_ts: Option<Timestamp>,
     write_blocked: bool,
+    operation: Option<u8>,
 }
 
 /// Pending request tracking
@@ -428,6 +437,8 @@ struct PendingRequest {
     tx_seq: Option<u64>,
     /// Cycles read when the reconnect handshake started for this request
     connect_start_ts: Option<Timestamp>,
+    /// [`xylem_common::RequestMeta::operation`] of the request
+    operation: Option<u8>,
 }
 
 /// Connection lifecycle state for `max_requests_per_connection` reconnects
@@ -915,6 +926,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 expects_response: meta.expects_response,
                 connect_start_ts: meta.connect_start_ts,
                 write_blocked: self.write_blocked,
+                operation: meta.operation,
             });
         }
     }
@@ -1029,6 +1041,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                     request.is_warmup,
                     request.is_setup,
                     request.connect_start_ts,
+                    request.operation,
                 );
             }
             sent(SentRequest {
@@ -1056,7 +1069,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         tx: Option<TxRange>,
         is_warmup: bool,
     ) {
-        self.record_request(req_id, send_ts, send_lag, tx, is_warmup, false, None);
+        self.record_request(req_id, send_ts, send_lag, tx, is_warmup, false, None, None);
     }
 
     /// Record a sent request, marking connection setup requests
@@ -1070,6 +1083,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         is_warmup: bool,
         is_setup: bool,
         connect_start_ts: Option<Timestamp>,
+        operation: Option<u8>,
     ) {
         let tx_seq = tx.map(|tx| {
             // Queue for TX timestamp correlation (ends increase monotonically)
@@ -1099,6 +1113,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 tx_kernel_ts: None,
                 tx_seq,
                 connect_start_ts,
+                operation,
             },
         );
     }
@@ -1344,6 +1359,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                     breakdown: LatencyBreakdown::between(&recv_ts, &recv_ts),
                     deferred: false,
                     unsolicited: true,
+                    operation: None,
                 }));
             }
             if datagram {
@@ -1376,6 +1392,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                             bytes: self.absorbed_bytes,
                             received_ns,
                             connect_start_ts: pending.connect_start_ts,
+                            operation: pending.operation,
                         },
                     );
                     self.newly_deferred.push((seq, received_ns));
@@ -1407,6 +1424,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             breakdown,
             deferred,
             unsolicited: false,
+            operation: pending.operation,
         }))
     }
 
@@ -2576,11 +2594,22 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         is_warmup: bool,
         intended_ns: Option<u64>,
     ) -> Result<()> {
-        self.queue_request_with_connect(connection_id, data, req_id, is_warmup, intended_ns, None)
+        self.queue_request_with_connect(
+            connection_id,
+            data,
+            req_id,
+            is_warmup,
+            intended_ns,
+            None,
+            None,
+        )
     }
 
     /// Like [`Self::queue_request`], attaching the `connect_start_ts` of the
-    /// reconnect handshake that preceded this request
+    /// reconnect handshake that preceded this request, and its `operation`
+    /// ([`xylem_common::RequestMeta::operation`]), which its completion
+    /// carries ([`Completion::operation`])
+    #[allow(clippy::too_many_arguments)]
     pub fn queue_request_with_connect(
         &mut self,
         connection_id: usize,
@@ -2589,6 +2618,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         is_warmup: bool,
         intended_ns: Option<u64>,
         connect_start_ts: Option<Timestamp>,
+        operation: Option<u8>,
     ) -> Result<()> {
         self.queue(
             connection_id,
@@ -2600,13 +2630,20 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                 is_setup: false,
                 expects_response: true,
                 connect_start_ts,
+                operation,
             }),
         )
     }
 
     /// The pick reserved this slot's sole credit. Move the generated frame
     /// into its normal byte queue so retries use the same bytes and tag.
-    pub(crate) fn queue_steady(&mut self, id: usize, frame: Vec<u8>, req_id: ReqId) -> Result<()> {
+    pub(crate) fn queue_steady(
+        &mut self,
+        id: usize,
+        frame: Vec<u8>,
+        req_id: ReqId,
+        operation: Option<u8>,
+    ) -> Result<()> {
         let state = self.connection_states.at_mut(id);
         debug_assert!(!state.staged && state.out.is_empty() && state.can_send());
         let len = frame.len();
@@ -2620,6 +2657,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                 is_setup: false,
                 expects_response: true,
                 connect_start_ts: None,
+                operation,
             }),
         );
         if len >= WRITE_BATCH_BYTES {
@@ -2655,6 +2693,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                 is_setup: false,
                 expects_response: false,
                 connect_start_ts,
+                operation: None,
             }),
         )
     }
@@ -2712,6 +2751,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                 is_setup: true,
                 expects_response: true,
                 connect_start_ts: None,
+                operation: None,
             }),
         )?;
         if let Some(state) = self.connection_states.get_mut(&connection_id) {
@@ -3870,6 +3910,7 @@ mod tests {
                 breakdown,
                 deferred: false,
                 unsolicited: false,
+                operation: None,
             }]
         );
         assert_eq!(pool.get_state(0).unwrap().pending_count(), 0);
@@ -4521,6 +4562,7 @@ mod tests {
                 is_setup: false,
                 expects_response: true,
                 connect_start_ts: None,
+                operation: None,
             }),
         );
         state.queue(
@@ -4532,6 +4574,7 @@ mod tests {
                 is_setup: false,
                 expects_response: true,
                 connect_start_ts: None,
+                operation: None,
             }),
         );
         let tx = Some(TxRange { start: 100, end: 108 });
@@ -4628,6 +4671,7 @@ mod tests {
                     expects_response: true,
                     intended_ns: None,
                     connect_start_ts: None,
+                    operation: None,
                 }),
             );
             let mut recorded = Vec::new();

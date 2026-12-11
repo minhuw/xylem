@@ -71,6 +71,7 @@ fn html_report_preserves_data_and_escapes_profile_text() {
             send_lag: Default::default(),
             latency_breakdown: Default::default(),
         },
+        operations: Vec::new(),
         protocol_metadata: None,
         connection_addrs: Vec::new(),
         verification: None,

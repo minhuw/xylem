@@ -19,5 +19,6 @@ pub use distributions::{
 pub use hash::FastHashMap;
 pub use protocol::{
     ConnectionRole, ErrorReply, Outbox, Parsed, Protocol, VerificationMismatch, VerificationReport,
+    MAX_OPERATIONS,
 };
 pub use request::{Request, RequestMeta};

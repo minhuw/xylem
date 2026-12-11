@@ -17,8 +17,9 @@ use std::time::Duration;
 use xylem_common::{VerificationMismatch, VerificationReport};
 use xylem_core::connection::ConnectionReport;
 use xylem_core::stats::{
-    AggregatedStats, BreakdownClock, BreakdownSummary, PartSummary, RequestCounts, SendLagSummary,
-    SplitMissCounts, TupleStatsCollector, WorkerSendLagSummary, LATE_SEND_THRESHOLD,
+    AggregatedStats, BreakdownClock, BreakdownSummary, OperationStats, PartSummary, RequestCounts,
+    SendLagSummary, SplitMissCounts, TupleStatsCollector, WorkerSendLagSummary,
+    LATE_SEND_THRESHOLD,
 };
 use xylem_core::threading::LostConnections;
 use xylem_core::traffic_group::Dispatch;
@@ -637,6 +638,47 @@ pub struct GlobalStats {
     /// Where the latency went, apart from the send lag
     #[serde(default)]
     pub latency_breakdown: LatencyBreakdownStats,
+    /// The requests of each operation of every group together, as
+    /// [`TrafficGroupResults::operations`] has them, latencies under the
+    /// global sampling policy; empty unless every group whose protocol
+    /// declares operations declares the same ones
+    #[serde(default)]
+    pub operations: Vec<OperationResults>,
+}
+
+/// The requests of one operation of a traffic group's protocol, such as
+/// NVMe/TCP's `read` or `write` (see `Protocol::operations`), apart from
+/// the others, as fio reports a mixed job
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperationResults {
+    pub name: String,
+    /// Requests completed, successful or by an error reply, in the
+    /// measurement window or the drain; the operations' add up to the
+    /// group's `requests.completed`
+    pub completed: u64,
+    /// Of those, the requests completed inside the measurement window,
+    /// which throughput counts; the operations' add up to the group's
+    pub total_requests: u64,
+    pub throughput_rps: f64,
+    /// Latencies of its successful responses, including those completed
+    /// during the drain, kept as the group's are; the operations' latencies
+    /// are the group's
+    pub latency: LatencyStats,
+}
+
+impl OperationResults {
+    fn list(operations: &[OperationStats]) -> Vec<Self> {
+        operations
+            .iter()
+            .map(|operation| Self {
+                name: operation.name.to_string(),
+                completed: operation.completed,
+                total_requests: operation.stats.total_requests,
+                throughput_rps: operation.stats.throughput_rps,
+                latency: DetailedExperimentResults::latency_stats(&operation.stats),
+            })
+            .collect()
+    }
 }
 
 /// First payload verification mismatch recorded in a traffic group
@@ -705,6 +747,11 @@ pub struct TrafficGroupResults {
     #[serde(default)]
     pub dispatch: Dispatch,
     pub stats: GroupStats,
+    /// The requests of each operation the group's protocol declares, in its
+    /// order, such as NVMe/TCP's `read` and `write`; empty for a protocol
+    /// without operations
+    #[serde(default)]
+    pub operations: Vec<OperationResults>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_metadata: Option<JsonValue>,
     /// Every connection the group opened, by thread and connection ID (the
@@ -876,21 +923,22 @@ impl DetailedExperimentResults {
                 .map(|(key, entry)| {
                     let width_secs = tuple_stats.bucket_width(key.time_bucket).as_secs_f64();
                     let total_bytes = (entry.tx_bytes + entry.rx_bytes) as f64;
-                    let latency_percentiles = entry.latency.percentiles(&[0.5, 0.99, 0.999]);
+                    let latency = entry.all_latency();
+                    let latency_percentiles = latency.percentiles(&[0.5, 0.99, 0.999]);
                     StatsRecord {
                         time_secs: key.time_bucket as f64 * bucket_duration_secs,
                         group_id: key.group_id,
                         thread_id: key.thread_id,
                         connection_id: key.connection_id,
                         request_count: entry.request_count,
-                        latency_sample_count: Some(entry.latency.count()),
-                        percentile_sample_count: Some(entry.latency.percentile_sample_count()),
+                        latency_sample_count: Some(latency.count()),
+                        percentile_sample_count: Some(latency.percentile_sample_count()),
                         throughput_rps: entry.request_count as f64 / width_secs,
                         throughput_mbps: (total_bytes * 8.0) / (width_secs * 1_000_000.0),
                         latency_p50_us: latency_percentiles[0] as f64 / 1000.0,
                         latency_p99_us: latency_percentiles[1] as f64 / 1000.0,
                         latency_p999_us: latency_percentiles[2] as f64 / 1000.0,
-                        latency_mean_us: entry.latency.mean() as f64 / 1000.0,
+                        latency_mean_us: latency.mean() as f64 / 1000.0,
                     }
                 })
                 .collect()
@@ -925,6 +973,7 @@ impl DetailedExperimentResults {
                 &tuple_stats.latency_breakdown_global(),
                 traffic_group_configs.iter().any(|group| group.timestamps.is_kernel()),
             ),
+            operations: OperationResults::list(&tuple_stats.aggregate_operations_global(measured)),
         };
 
         // Build per-group results
@@ -961,6 +1010,9 @@ impl DetailedExperimentResults {
                             config.timestamps.is_kernel(),
                         ),
                     },
+                    operations: OperationResults::list(
+                        &tuple_stats.aggregate_operations(group_id, measured),
+                    ),
                     protocol_metadata: None,
                     connection_addrs: Vec::new(),
                     verification: None,
@@ -1053,6 +1105,41 @@ impl DetailedExperimentResults {
                 format!("{indent}{label:<width$}{value}\n")
             })
             .collect()
+    }
+
+    /// Format one row per operation with `indent` before each label: its
+    /// completed requests, throughput and latency in columns, then an empty
+    /// line; nothing without operations
+    fn format_operations(operations: &[OperationResults], indent: &str) -> String {
+        if operations.is_empty() {
+            return String::new();
+        }
+        let width = 17 - indent.len();
+        let row = |label: &str, columns: [String; 7]| {
+            let width = width.max(label.len() + 1);
+            let columns: String = columns.iter().map(|column| format!("{column:<12}")).collect();
+            format!("{indent}{label:<width$}{}\n", columns.trim_end())
+        };
+        let header = ["Completed", "Req/s", "Mean", "p50", "p99", "p99.9", "Max"];
+        let mut text = format!("{indent}Operations (latency in μs):\n");
+        text += &row("", header.map(str::to_string));
+        for operation in operations {
+            let latency = &operation.latency;
+            let percentile = |value| format_optional(latency.percentile_for_display(value));
+            text += &row(
+                &format!("  {}:", operation.name),
+                [
+                    operation.completed.to_string(),
+                    format!("{:.2}", operation.throughput_rps),
+                    format_optional(latency.mean_for_display()),
+                    percentile(latency.p50_us),
+                    percentile(latency.p99_us),
+                    percentile(latency.p999_us),
+                    format_optional(latency.range_for_display(latency.max_us)),
+                ],
+            );
+        }
+        text + "\n"
     }
 
     /// Format the error latency summary with request-count-style indentation.
@@ -1269,6 +1356,7 @@ impl DetailedExperimentResults {
         println!("Latency (μs):");
         print!("{}", Self::format_latency(&self.global.latency, "  "));
         println!();
+        print!("{}", Self::format_operations(&self.global.operations, ""));
         Self::print_requests(
             &self.global.requests,
             &self.global.error_latency,
@@ -1313,6 +1401,7 @@ impl DetailedExperimentResults {
             println!("  Latency (μs):");
             print!("{}", Self::format_latency(&group.stats.latency, "    "));
             println!();
+            print!("{}", Self::format_operations(&group.operations, "  "));
             Self::print_requests(
                 &group.stats.requests,
                 &group.stats.error_latency,

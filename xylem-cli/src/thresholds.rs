@@ -468,6 +468,8 @@ fn probe_stats() -> (Value, Value) {
         requests: requests.clone(),
         send_lag: send_lag.clone(),
         latency_breakdown: latency_breakdown.clone(),
+        // A list, whose entries are no metrics
+        operations: Vec::new(),
     };
     let group = GroupStats {
         total_requests: 0,

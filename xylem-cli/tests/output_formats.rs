@@ -601,7 +601,8 @@ const MASKED_JSON: &str = r#"{
       "host_stack_us": null,
       "network_server_us": null,
       "user_round_trip_us": null
-    }
+    },
+    "operations": []
   },
   "traffic_groups": [
     {
@@ -688,6 +689,7 @@ const MASKED_JSON: &str = r#"{
           "user_round_trip_us": null
         }
       },
+      "operations": [],
       "connection_addrs": [
         {
           "thread_id": CPU,
@@ -808,6 +810,7 @@ fn assert_json_results(
             "dispatch",
             "id",
             "name",
+            "operations",
             "policy",
             "protocol",
             "stats",

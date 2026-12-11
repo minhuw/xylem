@@ -310,6 +310,9 @@ impl Harness {
         assert!(self.protocol.can_send(conn), "connection {conn} may send");
         let request = self.protocol.next_request(conn);
         assert_eq!(request.request_id.0, conn);
+        if request.metadata.is_setup {
+            assert_eq!(request.metadata.operation, None, "setup is no read or write");
+        }
         if !request.metadata.is_warmup {
             self.measured_sent += 1;
         }
@@ -515,6 +518,32 @@ fn corrupted_readback_fails_with_the_lba() {
     harness.target.corrupt = true;
     let error = harness.round(1).unwrap_err().to_string();
     assert!(error.contains("verify: LBA") && error.contains("byte 100"), "{error}");
+}
+
+#[test]
+fn a_mixed_workload_tags_each_command_with_the_operation_its_draw_picked() {
+    // 64 KiB: reads come back in C2HData, writes wait for R2Ts
+    let config = config(serde_json::json!({ "read_percent": 50, "block_size": 65536 }));
+    let mut harness = Harness::new(config, 1, FakeTarget::default(), 1);
+    assert_eq!(harness.protocol.operations(), ["read", "write"]);
+    harness.set_up().unwrap();
+    let mut counts = [0; 2];
+    for _ in 0..200 {
+        let logged = harness.target.log.len();
+        let request = harness.send(11);
+        assert!(!request.metadata.is_warmup);
+        let operation = request.metadata.operation.expect("a measured command has one");
+        assert_eq!(harness.deliver(11).unwrap(), [(request.request_id, None)]);
+        // What the target saw of this command alone
+        let commands: Vec<&str> = harness.target.log[logged..]
+            .iter()
+            .filter_map(|entry| entry.split(' ').next())
+            .filter(|kind| matches!(*kind, "read" | "write"))
+            .collect();
+        assert_eq!(commands, [OPERATIONS[usize::from(operation)]]);
+        counts[usize::from(operation)] += 1;
+    }
+    assert!(counts.iter().all(|&count| count > 60), "{counts:?} reads and writes");
 }
 
 #[test]

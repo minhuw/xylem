@@ -23,8 +23,8 @@ pub use requests::{
     LATE_SEND_THRESHOLD, MAX_ERROR_KINDS, MAX_ERROR_KIND_LEN, OTHER_ERROR_KIND, UNSENT_WALK_CAP,
 };
 pub use tuple_collector::{
-    ConnectionStats, LatencyStorage, StatsEntry, StatsKey, TimeSeriesPoint, TupleStatsCollector,
-    MAX_PREALLOC_SAMPLES,
+    ConnectionStats, LatencyStorage, OperationEntry, OperationStats, StatsEntry, StatsKey,
+    TimeSeriesPoint, TupleStatsCollector, MAX_PREALLOC_SAMPLES,
 };
 
 /// When a response recorded some time after its receive was received; see
@@ -61,7 +61,14 @@ pub trait StatsRecorder: Send {
     /// * `latency` - Measured latency
     fn record_latency(&mut self, group_id: usize, connection_id: usize, latency: Duration);
 
-    /// Record a measurement request completed by an error reply of `kind`
+    /// Name the operations of a traffic group's protocol
+    /// ([`xylem_common::Protocol::operations`]), by index; the worker calls
+    /// it once per group, before the run
+    fn register_operations(&mut self, _group_id: usize, _names: &'static [&'static str]) {}
+
+    /// Record a measurement request of `operation` (see
+    /// [`xylem_common::RequestMeta::operation`]) completed by an error reply
+    /// of `kind`
     ///
     /// It counts as completed and toward throughput like a successful
     /// response, and in the errors by kind. Its latency is kept apart from
@@ -70,6 +77,7 @@ pub trait StatsRecorder: Send {
         &mut self,
         _group_id: usize,
         _connection_id: usize,
+        _operation: Option<u8>,
         _kind: &str,
         _latency: Duration,
     ) {
@@ -87,13 +95,16 @@ pub trait StatsRecorder: Send {
     ) {
     }
 
-    /// Record a request completed by a successful response of `bytes`
-    /// bytes: [`Self::record_rx_bytes`], [`Self::record_latency`] and
-    /// [`Self::record_breakdown`] of it in one call
+    /// Record a request of `operation` (see
+    /// [`xylem_common::RequestMeta::operation`]) completed by a successful
+    /// response of `bytes` bytes: [`Self::record_rx_bytes`],
+    /// [`Self::record_latency`] and [`Self::record_breakdown`] of it in one
+    /// call, its latency also counted in its operation's
     fn record_response(
         &mut self,
         group_id: usize,
         connection_id: usize,
+        _operation: Option<u8>,
         bytes: usize,
         latency: Duration,
         breakdown: &LatencyBreakdown,
@@ -110,10 +121,12 @@ pub trait StatsRecorder: Send {
     /// as a response recorded at its receive would: in its receive's time
     /// bucket, and toward throughput unless `received.drained`, even when
     /// recorded after [`Self::end_measurement`].
+    #[allow(clippy::too_many_arguments)]
     fn record_response_at(
         &mut self,
         group_id: usize,
         connection_id: usize,
+        operation: Option<u8>,
         bytes: usize,
         latency: Duration,
         breakdown: &LatencyBreakdown,
@@ -185,14 +198,26 @@ impl StatsRecorder for TupleStatsCollector {
         TupleStatsCollector::record_latency(self, group_id, connection_id, latency);
     }
 
+    fn register_operations(&mut self, group_id: usize, names: &'static [&'static str]) {
+        TupleStatsCollector::register_operations(self, group_id, names);
+    }
+
     fn record_error_reply(
         &mut self,
         group_id: usize,
         connection_id: usize,
+        operation: Option<u8>,
         kind: &str,
         latency: Duration,
     ) {
-        TupleStatsCollector::record_error_reply(self, group_id, connection_id, kind, latency);
+        TupleStatsCollector::record_operation_error_reply(
+            self,
+            group_id,
+            connection_id,
+            operation,
+            kind,
+            latency,
+        );
     }
 
     fn record_breakdown(
@@ -208,14 +233,16 @@ impl StatsRecorder for TupleStatsCollector {
         &mut self,
         group_id: usize,
         connection_id: usize,
+        operation: Option<u8>,
         bytes: usize,
         latency: Duration,
         breakdown: &LatencyBreakdown,
     ) {
-        TupleStatsCollector::record_response(
+        TupleStatsCollector::record_operation_response(
             self,
             group_id,
             connection_id,
+            operation,
             bytes,
             latency,
             breakdown,
@@ -226,15 +253,17 @@ impl StatsRecorder for TupleStatsCollector {
         &mut self,
         group_id: usize,
         connection_id: usize,
+        operation: Option<u8>,
         bytes: usize,
         latency: Duration,
         breakdown: &LatencyBreakdown,
         received: ReceivedAt,
     ) {
-        TupleStatsCollector::record_response_at(
+        TupleStatsCollector::record_operation_response_at(
             self,
             group_id,
             connection_id,
+            operation,
             bytes,
             latency,
             breakdown,

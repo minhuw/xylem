@@ -472,16 +472,18 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     }
 
     /// Create a worker around an already built connection pool, telling each
-    /// group's protocol the connections it got
+    /// group's protocol the connections it got, and `stats` each group's
+    /// operations
     fn from_pool(
         mut pool: ConnectionPool<G, P::RequestId>,
         protocols: HashMap<usize, P>,
-        stats: S,
+        mut stats: S,
         config: WorkerConfig,
     ) -> Self {
         let mut bound = crate::slots::Slots::with_capacity(protocols.len());
         let protocols: FastHashMap<usize, P> = protocols.into_iter().collect();
         for (group_id, mut protocol) in protocols {
+            stats.register_operations(group_id, protocol.operations());
             let ids = pool.group_connection_ids(group_id);
             protocol.bind_connections(&ids);
             for id in ids {
@@ -1483,7 +1485,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 && !request.metadata.is_setup
                 && !request.metadata.is_warmup
             {
-                self.pool.queue_steady(connection_id, request.data, request.request_id)?;
+                self.pool.queue_steady(
+                    connection_id,
+                    request.data,
+                    request.request_id,
+                    request.metadata.operation,
+                )?;
                 self.max_pending_depth = 1;
                 return Ok((false, false, true));
             }
@@ -1542,6 +1549,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     is_warmup,
                     intended_ns,
                     connect_start_ts,
+                    request.metadata.operation,
                 )?;
             }
             if !preloading && !self.in_warmup {
@@ -1931,6 +1939,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     self.stats.record_error_reply(
                         group_id,
                         connection_id,
+                        None,
                         self.pool.error_kind(connection_id, kind),
                         Duration::ZERO,
                     );
@@ -1949,6 +1958,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 None => self.stats.record_response(
                     group_id,
                     connection_id,
+                    response.operation,
                     response.bytes_consumed,
                     response.latency,
                     &response.breakdown,
@@ -1956,7 +1966,13 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 Some(kind) => {
                     self.stats.record_rx_bytes(group_id, connection_id, response.bytes_consumed);
                     let kind = self.pool.error_kind(connection_id, kind);
-                    self.stats.record_error_reply(group_id, connection_id, kind, response.latency);
+                    self.stats.record_error_reply(
+                        group_id,
+                        connection_id,
+                        response.operation,
+                        kind,
+                        response.latency,
+                    );
                 }
             }
         }
@@ -2051,6 +2067,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             self.stats.record_response_at(
                 sample.group_id,
                 sample.connection_id,
+                sample.operation,
                 sample.bytes,
                 sample.latency,
                 &sample.breakdown,
@@ -2162,6 +2179,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             self.stats.record_error_reply(
                 group_id,
                 connection_id,
+                None,
                 error_reply.kind,
                 Duration::ZERO,
             );

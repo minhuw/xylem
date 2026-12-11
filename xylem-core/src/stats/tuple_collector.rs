@@ -124,6 +124,7 @@ impl Moments {
 ///
 /// `seen` counts every latency offered after the rate filter; `samples` is a
 /// uniform sample of those, so it holds `min(seen, capacity)` values.
+#[derive(Clone)]
 struct Reservoir {
     samples: Vec<u64>,
     capacity: usize,
@@ -401,6 +402,7 @@ impl HdrBins {
 }
 
 /// How a storage keeps latencies for percentiles.
+#[derive(Clone)]
 enum Quantiles {
     /// Latency sampling disabled
     None,
@@ -425,6 +427,7 @@ enum Quantiles {
 /// Percentiles come from the policy's structure (samples or a sketch). Mean,
 /// min, max and standard deviation are computed exactly from every recorded
 /// latency, for every policy except `None`.
+#[derive(Clone)]
 pub struct LatencyStorage {
     quantiles: Quantiles,
     moments: Moments,
@@ -474,6 +477,19 @@ impl LatencyStorage {
                 moments: Moments::default(),
             },
             _ => Self::from_policy(policy),
+        }
+    }
+
+    /// The preallocated sample buffer of unlimited storage that has recorded
+    /// nothing yet, leaving it without one
+    fn take_unused_samples(&mut self) -> Option<Vec<u64>> {
+        match &mut self.quantiles {
+            Quantiles::Samples(reservoir)
+                if reservoir.seen == 0 && reservoir.samples.capacity() > 0 =>
+            {
+                Some(std::mem::take(&mut reservoir.samples))
+            }
+            _ => None,
         }
     }
 
@@ -725,6 +741,32 @@ fn tdigest_with_pending(digest: &TDigest, pending: &[f64]) -> TDigest {
     digest.merge_unsorted(pending.to_vec())
 }
 
+/// Requests of one operation ([`xylem_common::RequestMeta::operation`]) in
+/// a [`StatsEntry`]
+#[derive(Clone)]
+pub struct OperationEntry {
+    /// Requests completed, successful or by an error reply, in the
+    /// measurement window or the drain
+    pub completed: u64,
+    /// Of those, the requests completed inside the measurement window, which
+    /// throughput counts
+    pub request_count: u64,
+    /// Latencies of its successful responses
+    pub latency: LatencyStorage,
+}
+
+impl OperationEntry {
+    fn new(latency: LatencyStorage) -> Self {
+        Self { completed: 0, request_count: 0, latency }
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.completed += other.completed;
+        self.request_count += other.request_count;
+        self.latency.merge_ref(&other.latency);
+    }
+}
+
 /// Statistics entry for a single (time, group, connection) tuple
 pub struct StatsEntry {
     /// Total request count in this bucket
@@ -733,51 +775,137 @@ pub struct StatsEntry {
     pub tx_bytes: u64,
     /// Total received bytes
     pub rx_bytes: u64,
-    /// Latency storage
+    /// Latencies of the requests without an operation: every request's, for
+    /// a protocol that declares no operations. A request of an operation
+    /// records its latency in [`Self::operations`] instead, so
+    /// [`Self::all_latency`] holds every latency.
     pub latency: LatencyStorage,
+    /// The requests of each operation, by index; empty for a protocol
+    /// without operations. They partition the entry's requests with an
+    /// operation.
+    operations: Vec<OperationEntry>,
 }
 
 impl StatsEntry {
     /// Create a new stats entry with the given sampling policy
     pub fn new(policy: &SamplingPolicy) -> Self {
-        Self {
-            request_count: 0,
-            tx_bytes: 0,
-            rx_bytes: 0,
-            latency: LatencyStorage::from_policy(policy),
-        }
+        Self::with_latency(LatencyStorage::from_policy(policy))
     }
 
     fn new_with_samples(policy: &SamplingPolicy, samples: Option<Vec<u64>>) -> Self {
-        Self {
-            request_count: 0,
-            tx_bytes: 0,
-            rx_bytes: 0,
-            latency: LatencyStorage::from_policy_with_samples(policy, samples),
-        }
+        Self::with_latency(LatencyStorage::from_policy_with_samples(policy, samples))
     }
 
     /// A new entry whose latency storage is
     /// [`LatencyStorage::compact_from_policy`]'s
     pub fn compact(policy: &SamplingPolicy) -> Self {
+        Self::with_latency(LatencyStorage::compact_from_policy(policy))
+    }
+
+    fn with_latency(latency: LatencyStorage) -> Self {
         Self {
             request_count: 0,
             tx_bytes: 0,
             rx_bytes: 0,
-            latency: LatencyStorage::compact_from_policy(policy),
+            latency,
+            operations: Vec::new(),
         }
     }
 
     /// Record a latency sample
     pub fn record_latency(&mut self, latency: Duration) {
-        self.request_count += 1;
-        self.latency.record(latency);
+        self.record_response(None, latency, false);
     }
 
     /// Record the latency of a request completed after the measurement
     /// window, which throughput does not count
     pub fn record_drain_latency(&mut self, latency: Duration) {
-        self.latency.record(latency);
+        self.record_response(None, latency, true);
+    }
+
+    /// Record a request of `operation` completed by a successful response,
+    /// during the drain if `drained`: into the operation's storage, which
+    /// [`Self::ensure_operation`] made
+    #[inline]
+    fn record_response(&mut self, operation: Option<u8>, latency: Duration, drained: bool) {
+        self.request_count += u64::from(!drained);
+        match operation {
+            None => self.latency.record(latency),
+            Some(index) => {
+                let entry = &mut self.operations[usize::from(index)];
+                entry.completed += 1;
+                entry.request_count += u64::from(!drained);
+                entry.latency.record(latency);
+            }
+        }
+    }
+
+    /// Record a request of `operation` completed by an error reply, during
+    /// the drain if `drained`; its latency is kept elsewhere
+    fn record_error_reply(&mut self, operation: Option<u8>, drained: bool) {
+        self.request_count += u64::from(!drained);
+        if let Some(index) = operation {
+            let entry = &mut self.operations[usize::from(index)];
+            entry.completed += 1;
+            entry.request_count += u64::from(!drained);
+        }
+    }
+
+    /// Make the storage of operations up to `index` with `storage`, which
+    /// gets the preallocated samples of [`Self::latency`] if it recorded
+    /// nothing yet
+    #[inline]
+    fn ensure_operation(
+        &mut self,
+        index: u8,
+        mut storage: impl FnMut(Option<Vec<u64>>) -> LatencyStorage,
+    ) {
+        while self.operations.len() <= usize::from(index) {
+            let samples = self.latency.take_unused_samples();
+            self.operations.push(OperationEntry::new(storage(samples)));
+        }
+    }
+
+    /// The requests of each operation, by index; see [`Self::latency`]
+    pub fn operations(&self) -> &[OperationEntry] {
+        &self.operations
+    }
+
+    /// Latencies of every successful response, whatever its operation
+    pub fn all_latency(&self) -> std::borrow::Cow<'_, LatencyStorage> {
+        if self.operations.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.latency);
+        }
+        let mut latency = self.latency.clone();
+        self.merge_operation_latencies_into(&mut latency);
+        std::borrow::Cow::Owned(latency)
+    }
+
+    /// Merge the latencies of every operation's successful responses into
+    /// `target`, besides [`Self::latency`]
+    fn merge_all_latency_into(&self, target: &mut LatencyStorage) {
+        target.merge_ref(&self.latency);
+        self.merge_operation_latencies_into(target);
+    }
+
+    /// Merge the latencies of every operation's successful responses into
+    /// `target`
+    fn merge_operation_latencies_into(&self, target: &mut LatencyStorage) {
+        for operation in &self.operations {
+            target.merge_ref(&operation.latency);
+        }
+    }
+
+    /// Number of latencies of the samples kept by unlimited storage, of every operation
+    fn unlimited_samples(&self) -> Option<usize> {
+        let unlimited_len = |latency: &LatencyStorage| match &latency.quantiles {
+            Quantiles::Samples(reservoir) if reservoir.capacity == usize::MAX => {
+                Some(reservoir.samples.len())
+            }
+            _ => None,
+        };
+        let operations = self.operations.iter().map(|operation| &operation.latency);
+        std::iter::once(&self.latency).chain(operations).map(unlimited_len).sum()
     }
 
     /// Record transmitted bytes
@@ -792,10 +920,7 @@ impl StatsEntry {
 
     /// Merge another entry into this one
     pub fn merge(&mut self, other: Self) {
-        self.request_count += other.request_count;
-        self.tx_bytes += other.tx_bytes;
-        self.rx_bytes += other.rx_bytes;
-        self.latency.merge(other.latency);
+        self.merge_from(&other);
     }
 }
 
@@ -818,6 +943,23 @@ pub struct TimeSeriesPoint {
     pub latency_p999_ns: u64,
     /// Mean latency in nanoseconds
     pub latency_mean_ns: u64,
+}
+
+/// The requests of one operation ([`xylem_common::Protocol::operations`])
+/// of a traffic group, or of every group; see
+/// [`TupleStatsCollector::aggregate_operations`]
+#[derive(Debug, Clone)]
+pub struct OperationStats {
+    /// The operation's name
+    pub name: &'static str,
+    /// Requests completed, successful or by an error reply, in the
+    /// measurement window or the drain
+    pub completed: u64,
+    /// Latencies of its successful responses, as the group's are kept, and
+    /// its throughput: `total_requests` counts its requests completed inside
+    /// the measurement window. Bytes are not split by operation; they are
+    /// zero here.
+    pub stats: AggregatedStats,
 }
 
 /// Per-connection statistics summary
@@ -954,6 +1096,9 @@ pub struct TupleStatsCollector {
     /// Latency breakdowns of measurement requests completed by successful
     /// responses per group; error replies are left out as from the entries
     breakdowns: FastHashMap<usize, BreakdownStats>,
+    /// Names of each group's operations, by index; see
+    /// [`Self::register_operations`]
+    operation_names: FastHashMap<usize, &'static [&'static str]>,
 }
 
 // Keep observer state off the recorder's hot cache lines, including after
@@ -1001,6 +1146,7 @@ impl TupleStatsCollector {
             error_latencies: FastHashMap::default(),
             global_error_latency,
             breakdowns: FastHashMap::default(),
+            operation_names: FastHashMap::default(),
         }
     }
 
@@ -1099,8 +1245,9 @@ impl TupleStatsCollector {
             return;
         }
         let id = log.group;
+        let logged = log.len() != 0;
         let (global, breakdown) = log.into_entry();
-        if global.latency.count() != 0 {
+        if logged {
             self.breakdowns.insert(id, breakdown);
         }
         let mut group = StatsEntry::new(&SamplingPolicy::Unlimited);
@@ -1175,6 +1322,33 @@ impl TupleStatsCollector {
         self.group_sampling_policies.insert(group_id, policy);
     }
 
+    /// Name the operations of a group's protocol, by index (see
+    /// [`xylem_common::Protocol::operations`]), for
+    /// [`Self::aggregate_operations`]
+    ///
+    /// # Panics
+    /// Panics if the group has other names already, or more than
+    /// [`xylem_common::MAX_OPERATIONS`].
+    pub fn register_operations(&mut self, group_id: usize, names: &'static [&'static str]) {
+        assert!(
+            names.len() <= xylem_common::MAX_OPERATIONS,
+            "traffic group {group_id} declares {} operations, more than {}",
+            names.len(),
+            xylem_common::MAX_OPERATIONS
+        );
+        let existing = *self.operation_names.entry(group_id).or_insert(names);
+        assert_eq!(existing, names, "traffic group {group_id} has other operations already");
+        let log = self.ordered.as_mut().filter(|log| log.group == group_id);
+        if let Some(log) = log.filter(|log| !names.is_empty() && !log.is_tagged()) {
+            if log.len() == 0 {
+                log.tag_operations();
+            } else {
+                // Its words have no operations; record the rest eagerly
+                self.materialize_ordered();
+            }
+        }
+    }
+
     pub(super) fn has_unlimited_totals(&self, group: usize) -> bool {
         !self.keep_records
             && matches!(self.sampling_policy, SamplingPolicy::Unlimited)
@@ -1238,12 +1412,7 @@ impl TupleStatsCollector {
         reserved_global: usize,
         reserved_groups: &[(usize, usize)],
     ) -> Vec<(Option<usize>, usize, usize)> {
-        let unlimited_len = |entry: &StatsEntry| match &entry.latency.quantiles {
-            Quantiles::Samples(reservoir) if reservoir.capacity == usize::MAX => {
-                Some(reservoir.samples.len())
-            }
-            _ => None,
-        };
+        let unlimited_len = StatsEntry::unlimited_samples;
         let mut overflows = Vec::new();
         if reserved_global > 0 {
             if let Some(recorded) = self.global_total.as_ref().and_then(unlimited_len) {
@@ -1271,16 +1440,18 @@ impl TupleStatsCollector {
         group_id: usize,
         connection_id: usize,
     ) -> (&mut StatsEntry, &mut StatsEntry) {
-        self.recording_entries_at(group_id, connection_id, None)
+        self.recording_entries_at(group_id, connection_id, None, None)
     }
 
     /// The entries of an event at `at`, or now if `None`: an event after the
-    /// measurement window (drained) belongs to the window's last bucket
+    /// measurement window (drained) belongs to the window's last bucket.
+    /// Both have the storage of `operation`, if any.
     fn recording_entries_at(
         &mut self,
         group_id: usize,
         connection_id: usize,
         at: Option<ReceivedAt>,
+        operation: Option<u8>,
     ) -> (&mut StatsEntry, &mut StatsEntry) {
         let Self {
             buckets,
@@ -1351,6 +1522,10 @@ impl TupleStatsCollector {
                 .expect("the bucket holds the global storage")
                 .get_or_insert_with(|| StatsEntry::compact(sampling_policy))
         };
+        if let Some(index) = operation {
+            entry.ensure_operation(index, operation_storage(policy, group_in_total));
+            global.ensure_operation(index, operation_storage(sampling_policy, global_in_total));
+        }
         (entry, global)
     }
 
@@ -1392,15 +1567,10 @@ impl TupleStatsCollector {
     /// but it does not count toward that bucket's requests or throughput.
     pub fn record_latency(&mut self, group_id: usize, connection_id: usize, latency: Duration) {
         self.request_counts_mut(group_id).completed += 1;
-        let draining = self.measurement_end_ns.is_some();
+        let drained = self.measurement_end_ns.is_some();
         let (entry, global) = self.recording_entries(group_id, connection_id);
-        if draining {
-            entry.record_drain_latency(latency);
-            global.record_drain_latency(latency);
-        } else {
-            entry.record_latency(latency);
-            global.record_latency(latency);
-        }
+        entry.record_response(None, latency, drained);
+        global.record_response(None, latency, drained);
     }
 
     /// Record a request completed by a successful response of `bytes`
@@ -1414,13 +1584,32 @@ impl TupleStatsCollector {
         latency: Duration,
         breakdown: &LatencyBreakdown,
     ) {
+        self.record_operation_response(group_id, connection_id, None, bytes, latency, breakdown);
+    }
+
+    /// Record a request of `operation` completed by a successful response
+    /// as [`Self::record_response`] does, its latency in its operation's
+    /// storage (see [`StatsEntry::latency`])
+    pub fn record_operation_response(
+        &mut self,
+        group_id: usize,
+        connection_id: usize,
+        operation: Option<u8>,
+        bytes: usize,
+        latency: Duration,
+        breakdown: &LatencyBreakdown,
+    ) {
         if let Some(log) = &mut self.ordered {
-            if log.group == group_id && breakdown.is_plain_service(latency) {
+            let ns = latency.as_nanos().min(u64::MAX as u128) as u64;
+            if log.group == group_id
+                && breakdown.is_plain_service(latency)
+                && log.holds(ns, operation)
+            {
                 self.first_record_ns
                     .get_or_insert_with(|| first_event_ns(self.measurement_end_ns));
-                log.push(latency.as_nanos().min(u64::MAX as u128) as u64);
+                log.push(ns, operation);
                 if self.measurement_end_ns.is_some() {
-                    log.drained += 1;
+                    log.record_drained(operation);
                 } else {
                     log.rx_bytes += bytes as u64;
                 }
@@ -1429,17 +1618,14 @@ impl TupleStatsCollector {
         }
 
         self.request_counts_mut(group_id).completed += 1;
-        let draining = self.measurement_end_ns.is_some();
-        let (entry, global) = self.recording_entries(group_id, connection_id);
-        if draining {
-            entry.record_drain_latency(latency);
-            global.record_drain_latency(latency);
-        } else {
+        let drained = self.measurement_end_ns.is_some();
+        let (entry, global) = self.recording_entries_at(group_id, connection_id, None, operation);
+        if !drained {
             entry.record_rx_bytes(bytes);
             global.record_rx_bytes(bytes);
-            entry.record_latency(latency);
-            global.record_latency(latency);
         }
+        entry.record_response(operation, latency, drained);
+        global.record_response(operation, latency, drained);
         self.record_breakdown(group_id, breakdown);
     }
 
@@ -1456,20 +1642,43 @@ impl TupleStatsCollector {
         breakdown: &LatencyBreakdown,
         received: ReceivedAt,
     ) {
+        self.record_operation_response_at(
+            group_id,
+            connection_id,
+            None,
+            bytes,
+            latency,
+            breakdown,
+            received,
+        );
+    }
+
+    /// Record a request of `operation` completed by a successful response
+    /// as [`Self::record_response_at`] does, its latency in its operation's
+    /// storage (see [`StatsEntry::latency`])
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_operation_response_at(
+        &mut self,
+        group_id: usize,
+        connection_id: usize,
+        operation: Option<u8>,
+        bytes: usize,
+        latency: Duration,
+        breakdown: &LatencyBreakdown,
+        received: ReceivedAt,
+    ) {
         if self.ordered.is_some() {
             self.materialize_ordered();
         }
         self.request_counts_mut(group_id).completed += 1;
-        let (entry, global) = self.recording_entries_at(group_id, connection_id, Some(received));
-        if received.drained {
-            entry.record_drain_latency(latency);
-            global.record_drain_latency(latency);
-        } else {
+        let (entry, global) =
+            self.recording_entries_at(group_id, connection_id, Some(received), operation);
+        if !received.drained {
             entry.record_rx_bytes(bytes);
             global.record_rx_bytes(bytes);
-            entry.record_latency(latency);
-            global.record_latency(latency);
         }
+        entry.record_response(operation, latency, received.drained);
+        global.record_response(operation, latency, received.drained);
         self.record_breakdown(group_id, breakdown);
     }
 
@@ -1487,6 +1696,20 @@ impl TupleStatsCollector {
         kind: &str,
         latency: Duration,
     ) {
+        self.record_operation_error_reply(group_id, connection_id, None, kind, latency);
+    }
+
+    /// Record a measurement request of `operation` completed by an error
+    /// reply as [`Self::record_error_reply`] does, also counted in its
+    /// operation's completed requests
+    pub fn record_operation_error_reply(
+        &mut self,
+        group_id: usize,
+        connection_id: usize,
+        operation: Option<u8>,
+        kind: &str,
+        latency: Duration,
+    ) {
         let counts = self.request_counts_mut(group_id);
         counts.completed += 1;
         counts.errors += 1;
@@ -1497,12 +1720,10 @@ impl TupleStatsCollector {
             .or_insert_with(|| LatencyStorage::from_policy(policy))
             .record(latency);
         self.global_error_latency.record(latency);
-        let draining = self.measurement_end_ns.is_some();
-        let (entry, global) = self.recording_entries(group_id, connection_id);
-        if !draining {
-            entry.request_count += 1;
-            global.request_count += 1;
-        }
+        let drained = self.measurement_end_ns.is_some();
+        let (entry, global) = self.recording_entries_at(group_id, connection_id, None, operation);
+        entry.record_error_reply(operation, drained);
+        global.record_error_reply(operation, drained);
     }
 
     /// Latency summary of a group's error replies
@@ -1747,7 +1968,7 @@ impl TupleStatsCollector {
 
             // Only merge latency if global policy is not None
             if !matches!(self.sampling_policy, SamplingPolicy::None) {
-                merged_latency.merge_ref(&entry.latency);
+                entry.merge_all_latency_into(&mut merged_latency);
             }
         }
 
@@ -1787,7 +2008,7 @@ impl TupleStatsCollector {
             total.2 += entry.rx_bytes;
             // Only merge latency if this group's policy is not None
             if !matches!(group_policy, SamplingPolicy::None) {
-                total.3.merge_ref(&entry.latency);
+                entry.merge_all_latency_into(&mut total.3);
             }
         }
 
@@ -1797,6 +2018,123 @@ impl TupleStatsCollector {
                 let stats =
                     self.compute_aggregated_stats(&latency, requests, tx_bytes, rx_bytes, duration);
                 (group_id, stats)
+            })
+            .collect()
+    }
+
+    /// The requests of each of a group's operations, in the order its
+    /// protocol declares them (see [`Self::register_operations`]); empty for
+    /// a protocol without operations. The operations' completed requests
+    /// add up to the group's, and their latencies are the group's.
+    ///
+    /// # Panics
+    /// Panics if a request of the group was of an operation its protocol
+    /// does not declare, or if its protocol declares operations and a
+    /// request completed without one: either breaks the partition.
+    pub fn aggregate_operations(&self, group_id: usize, duration: Duration) -> Vec<OperationStats> {
+        let names = self.operation_names.get(&group_id).copied().unwrap_or_default();
+        let policy = self.get_group_policy(group_id);
+        let operations = match &self.ordered {
+            Some(log) if log.group == group_id => log.aggregate_operations(duration),
+            _ => {
+                let entries = self.sorted_entries().filter(|(key, _)| key.group_id == group_id);
+                let entries =
+                    self.group_totals.get(&group_id).into_iter().chain(entries.map(|e| e.1));
+                self.aggregate_operation_entries(entries, policy, duration)
+            }
+        };
+        let completed: u64 = operations.iter().map(|(completed, _)| completed).sum();
+        let group_completed = self.request_counts(group_id).completed;
+        assert!(
+            names.is_empty() || completed == group_completed,
+            "traffic group {group_id}: {} of its {group_completed} completed requests had no \
+             operation, which its protocol declares",
+            group_completed.saturating_sub(completed)
+        );
+        self.name_operations(group_id, names, operations, policy, duration)
+    }
+
+    /// The requests of each operation of every group together, as
+    /// [`Self::aggregate_operations`] gives them, under the global sampling
+    /// policy; empty unless every group that declares operations declares
+    /// the same ones
+    pub fn aggregate_operations_global(&self, duration: Duration) -> Vec<OperationStats> {
+        let mut declared = self.operation_names.values().copied().filter(|names| !names.is_empty());
+        let Some(names) = declared.next() else {
+            return Vec::new();
+        };
+        if declared.any(|other| other != names) {
+            return Vec::new();
+        }
+        let operations = match &self.ordered {
+            Some(log) => log.aggregate_operations(duration),
+            None => {
+                let bucket_globals = self.buckets.values().filter_map(|b| b.global.as_ref());
+                let entries = self.global_total.iter().chain(bucket_globals);
+                self.aggregate_operation_entries(entries, &self.sampling_policy, duration)
+            }
+        };
+        let policy = &self.sampling_policy;
+        self.name_operations(usize::MAX, names, operations, policy, duration)
+    }
+
+    /// (Completed requests, summary) of each operation of `entries`, by
+    /// index, up to the last one recorded
+    fn aggregate_operation_entries<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a StatsEntry>,
+        policy: &SamplingPolicy,
+        duration: Duration,
+    ) -> Vec<(u64, AggregatedStats)> {
+        let mut totals: Vec<(u64, u64, LatencyStorage)> = Vec::new();
+        for entry in entries {
+            for (index, operation) in entry.operations().iter().enumerate() {
+                if totals.len() == index {
+                    totals.push((0, 0, LatencyStorage::from_policy(policy)));
+                }
+                let total = &mut totals[index];
+                total.0 += operation.completed;
+                total.1 += operation.request_count;
+                // Only merge latency if the policy is not None
+                if !matches!(policy, SamplingPolicy::None) {
+                    total.2.merge_ref(&operation.latency);
+                }
+            }
+        }
+        totals
+            .into_iter()
+            .map(|(completed, requests, latency)| {
+                (completed, self.compute_aggregated_stats(&latency, requests, 0, 0, duration))
+            })
+            .collect()
+    }
+
+    /// Give each operation its name; one that recorded nothing gets empty
+    /// stats under `policy`. `group_id` is `usize::MAX` for every group.
+    fn name_operations(
+        &self,
+        group_id: usize,
+        names: &'static [&'static str],
+        operations: Vec<(u64, AggregatedStats)>,
+        policy: &SamplingPolicy,
+        duration: Duration,
+    ) -> Vec<OperationStats> {
+        assert!(
+            operations.len() <= names.len(),
+            "traffic group {group_id}: a request of operation {}, but its protocol declares {} \
+             operations",
+            operations.len().saturating_sub(1),
+            names.len()
+        );
+        let mut operations = operations.into_iter();
+        names
+            .iter()
+            .map(|&name| {
+                let (completed, stats) = operations.next().unwrap_or_else(|| {
+                    let empty = LatencyStorage::from_policy(policy);
+                    (0, self.compute_aggregated_stats(&empty, 0, 0, 0, duration))
+                });
+                OperationStats { name, completed, stats }
             })
             .collect()
     }
@@ -1819,7 +2157,7 @@ impl TupleStatsCollector {
             total.0 += entry.request_count;
             total.1 += entry.tx_bytes;
             total.2 += entry.rx_bytes;
-            total.3.merge_ref(&entry.latency);
+            entry.merge_all_latency_into(&mut total.3);
         }
 
         totals
@@ -1878,7 +2216,7 @@ impl TupleStatsCollector {
                     time_bucket,
                     entry.request_count,
                     bytes,
-                    &entry.latency,
+                    &entry.all_latency(),
                 ))
             })
             .collect()
@@ -1897,7 +2235,7 @@ impl TupleStatsCollector {
             });
             data.0 += entry.request_count;
             data.1 += entry.tx_bytes + entry.rx_bytes;
-            data.2.merge_ref(&entry.latency);
+            entry.merge_all_latency_into(&mut data.2);
         }
 
         bucket_data
@@ -1928,7 +2266,7 @@ impl TupleStatsCollector {
                     time_bucket,
                     entry.request_count,
                     bytes,
-                    &entry.latency,
+                    &entry.all_latency(),
                 ))
             })
             .collect()
@@ -1971,6 +2309,7 @@ impl TupleStatsCollector {
             error_latencies: FastHashMap::default(),
             global_error_latency: LatencyStorage::from_policy(&first.sampling_policy),
             breakdowns: FastHashMap::default(),
+            operation_names: FastHashMap::default(),
         };
 
         // Validate policies before merging any entries.
@@ -1989,6 +2328,10 @@ impl TupleStatsCollector {
                 } else {
                     merged.group_sampling_policies.insert(group_id, policy.clone());
                 }
+            }
+            for (&group_id, &names) in &collector.operation_names {
+                let existing = *merged.operation_names.entry(group_id).or_insert(names);
+                assert_eq!(existing, names, "Group operations differ");
             }
         }
         for collector in &collectors {
@@ -2243,6 +2586,19 @@ fn aggregate(
     }
 }
 
+/// How an entry of `policy` makes its operations' storage: like its own,
+/// a total's ([`StatsEntry::new_with_samples`]) if `in_total`, else
+/// compact ([`StatsEntry::compact`])
+fn operation_storage(
+    policy: &SamplingPolicy,
+    in_total: bool,
+) -> impl FnMut(Option<Vec<u64>>) -> LatencyStorage + '_ {
+    move |samples| match in_total {
+        true => LatencyStorage::from_policy_with_samples(policy, samples),
+        false => LatencyStorage::compact_from_policy(policy),
+    }
+}
+
 fn first_event_ns(end: Option<u64>) -> u64 {
     let now = crate::timing::time_ns();
     end.map_or(now, |ns| now.min(ns.saturating_sub(1)))
@@ -2264,6 +2620,12 @@ impl StatsEntry {
         self.tx_bytes += other.tx_bytes;
         self.rx_bytes += other.rx_bytes;
         self.latency.merge_ref(&other.latency);
+        for (index, operation) in other.operations.iter().enumerate() {
+            match self.operations.get_mut(index) {
+                Some(mine) => mine.merge_from(operation),
+                None => self.operations.push(operation.clone()),
+            }
+        }
     }
 }
 
@@ -3463,6 +3825,7 @@ mod tests {
                 &mut self,
                 _: usize,
                 _: usize,
+                _: Option<u8>,
                 _: usize,
                 _: Duration,
                 _: &LatencyBreakdown,
@@ -4778,5 +5141,331 @@ mod tests {
         let capped = preallocate_sample_buffer(MAX_PREALLOC_SAMPLES + 1_024);
         assert!(capped.is_empty());
         assert_eq!(capped.capacity(), MAX_PREALLOC_SAMPLES);
+    }
+
+    /// NVMe/TCP's operations
+    const READ_WRITE: &[&str] = &["read", "write"];
+
+    /// Record a read/write mix on group 0 of `c`, which knows its operations:
+    /// in the window, 40 reads of 100..140 ns, 20 writes of 10_000..10_020
+    /// ns and a write's error reply; after the window, 3 reads, 2 writes and
+    /// a write's error reply. Reads and writes are interleaved over four
+    /// connections, so every entry holds both.
+    fn record_read_write(c: &mut TupleStatsCollector) {
+        use crate::stats::StatsRecorder;
+        let respond = |c: &mut TupleStatsCollector, i: u64, op: u8, base: u64| {
+            let d = Duration::from_nanos(base + i);
+            c.record_sent(0, None);
+            StatsRecorder::record_response(
+                c,
+                0,
+                i as usize % 4,
+                Some(op),
+                64,
+                d,
+                &LatencyBreakdown::user_space(d),
+            );
+        };
+        for i in 0..60 {
+            match i % 3 {
+                2 => respond(c, i / 3, 1, 10_000),
+                _ => respond(c, i - i / 3, 0, 100),
+            }
+        }
+        c.record_operation_error_reply(0, 1, Some(1), "ERR", Duration::from_micros(7));
+        c.end_measurement(crate::timing::time_ns());
+        for i in 0..3 {
+            respond(c, 200 + i, 0, 100);
+        }
+        for i in 0..2 {
+            respond(c, 200 + i, 1, 10_000);
+        }
+        c.record_operation_error_reply(0, 2, Some(1), "ERR", Duration::from_micros(7));
+    }
+
+    /// The operations' requests and latencies partition the group's
+    fn assert_partition(c: &TupleStatsCollector, policy: &SamplingPolicy) {
+        let group = c.aggregate_by_group(BUCKET)[&0].clone();
+        let operations = c.aggregate_operations(0, BUCKET);
+        let names: Vec<_> = operations.iter().map(|op| op.name).collect();
+        assert_eq!(names, READ_WRITE, "{policy:?}");
+        let sum = |field: fn(&OperationStats) -> u64| operations.iter().map(field).sum::<u64>();
+        assert_eq!(sum(|op| op.completed), c.request_counts(0).completed, "{policy:?}");
+        assert_eq!(sum(|op| op.stats.total_requests), group.total_requests, "{policy:?}");
+        let samples = sum(|op| op.stats.latency_sample_count);
+        assert_eq!(samples, group.latency_sample_count, "{policy:?}");
+        let (read, write) = (&operations[0], &operations[1]);
+        // The drain and error replies count as completed; only the window,
+        // error replies included, toward throughput
+        assert_eq!((read.completed, write.completed), (43, 24), "{policy:?}");
+        let window = (read.stats.total_requests, write.stats.total_requests);
+        assert_eq!(window, (40, 21), "{policy:?}");
+        let rate = |op: &OperationStats| op.stats.total_requests as f64 / BUCKET.as_secs_f64();
+        assert_eq!(read.stats.throughput_rps, rate(read), "{policy:?}");
+        assert_eq!(write.stats.throughput_rps, rate(write), "{policy:?}");
+        if matches!(policy, SamplingPolicy::None) {
+            assert_eq!(samples, 0);
+            return;
+        }
+        // Successful responses only, the drain's included; exact moments
+        // tell the two apart
+        let counts = (read.stats.latency_sample_count, write.stats.latency_sample_count);
+        assert_eq!(counts, (43, 22), "{policy:?}");
+        let ns = |d: Option<Duration>| d.unwrap().as_nanos() as u64;
+        assert_eq!(ns(read.stats.min_latency), 100, "{policy:?}");
+        assert_eq!(ns(read.stats.max_latency), 302, "{policy:?}");
+        assert_eq!(ns(write.stats.min_latency), 10_000, "{policy:?}");
+        assert_eq!(ns(write.stats.max_latency), 10_201, "{policy:?}");
+        assert_eq!(group.min_latency, read.stats.min_latency, "{policy:?}");
+        assert_eq!(group.max_latency, write.stats.max_latency, "{policy:?}");
+        assert!(read.stats.latency_p99 < write.stats.latency_p50, "{policy:?}");
+        // Bytes are not split by operation
+        assert_eq!((read.stats.rx_bytes, write.stats.tx_bytes), (0, 0));
+    }
+
+    #[test]
+    fn operations_partition_the_group_under_every_policy() {
+        for policy in equivalence_policies() {
+            for records in [true, false] {
+                let mut c = TupleStatsCollector::new(policy.clone(), BUCKET);
+                c.set_keep_records(records);
+                c.register_group_policy(0, policy.clone());
+                c.register_operations(0, READ_WRITE);
+                record_read_write(&mut c);
+                assert_partition(&c, &policy);
+                // One group: every group's operations are its operations.
+                // Sketches merge in another grouping there, so only their
+                // counts and exact moments must agree.
+                let exact = |ops: Vec<OperationStats>| -> Vec<String> {
+                    ops.iter()
+                        .map(|op| match merges_exactly(&policy) {
+                            true => format!("{op:?}"),
+                            false => format!(
+                                "{} {} {} {:?} {:?} {:?}",
+                                op.name,
+                                op.completed,
+                                op.stats.total_requests,
+                                op.stats.min_latency,
+                                op.stats.max_latency,
+                                op.stats.mean_latency
+                            ),
+                        })
+                        .collect()
+                };
+                let global = exact(c.aggregate_operations_global(BUCKET));
+                assert_eq!(global, exact(c.aggregate_operations(0, BUCKET)), "{policy:?}");
+                // Merged with another thread's, they still partition it
+                let mut other = TupleStatsCollector::new(policy.clone(), BUCKET);
+                other.set_keep_records(records);
+                other.set_thread_id(1);
+                other.register_group_policy(0, policy.clone());
+                other.register_operations(0, READ_WRITE);
+                record_read_write(&mut other);
+                let merged = TupleStatsCollector::merge(vec![c, other]);
+                let operations = merged.aggregate_operations(0, BUCKET);
+                let completed: u64 = operations.iter().map(|op| op.completed).sum();
+                assert_eq!(completed, merged.request_counts(0).completed, "{policy:?}");
+                assert_eq!(completed, 2 * (43 + 24), "{policy:?}");
+                if !records || matches!(policy, SamplingPolicy::None) {
+                    continue;
+                }
+                // Per-connection views hold every operation's latencies
+                let group = merged.aggregate_by_group(BUCKET)[&0].clone();
+                let connections = merged.aggregate_by_connection(0, BUCKET);
+                let samples = connections.values().map(|c| c.latency.latency_sample_count);
+                assert_eq!(samples.sum::<u64>(), group.latency_sample_count, "{policy:?}");
+                let entries = merged.entries().map(|(_, entry)| entry.all_latency().count());
+                assert_eq!(entries.sum::<u64>(), group.latency_sample_count, "{policy:?}");
+                assert!(merged.entries().all(|(_, entry)| entry.latency.count() == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_sample_counts_in_its_operation_where_its_receive_falls() {
+        use crate::stats::StatsRecorder;
+        let mut c = TupleStatsCollector::new(SamplingPolicy::Unlimited, BUCKET);
+        c.register_operations(0, READ_WRITE);
+        let d = Duration::from_micros(3);
+        let breakdown = LatencyBreakdown::user_space(d);
+        let at = |drained| ReceivedAt { ns: crate::timing::time_ns(), drained };
+        c.record_operation_response_at(0, 0, Some(1), 8, d, &breakdown, at(false));
+        c.end_measurement(crate::timing::time_ns());
+        // Recorded after the window, received in it: throughput counts it
+        StatsRecorder::record_response_at(&mut c, 0, 0, Some(1), 8, d, &breakdown, at(false));
+        StatsRecorder::record_response_at(&mut c, 0, 0, Some(0), 8, d, &breakdown, at(true));
+        let operations = c.aggregate_operations(0, BUCKET);
+        let summary = |op: &OperationStats| {
+            (op.completed, op.stats.total_requests, op.stats.latency_sample_count)
+        };
+        assert_eq!(summary(&operations[0]), (1, 0, 1));
+        assert_eq!(summary(&operations[1]), (2, 2, 2));
+        assert_eq!(c.aggregate_by_group(BUCKET)[&0].total_requests, 2);
+    }
+
+    /// A recordless unlimited collector of thread `thread`, with an ordered
+    /// log of `limit` if `ordered`, that recorded 60 reads and 30 writes,
+    /// the last 10 of them after the window. No error reply, which would
+    /// materialize the log.
+    fn read_write_log(ordered: bool, limit: usize, thread: usize) -> TupleStatsCollector {
+        use crate::stats::StatsRecorder;
+        let mut c = TupleStatsCollector::new(SamplingPolicy::Unlimited, BUCKET);
+        c.set_keep_records(false);
+        c.set_thread_id(thread);
+        c.register_group_policy(0, SamplingPolicy::Unlimited);
+        if ordered {
+            assert!(c.use_ordered_samples(0, limit));
+        }
+        c.register_operations(0, READ_WRITE);
+        for i in 0..90u64 {
+            let (op, d) = match i % 3 {
+                2 => (1, Duration::from_nanos(5_000 + i * 7 % 50)),
+                _ => (0, Duration::from_nanos(50 + i * 13 % 70)),
+            };
+            if i == 80 {
+                c.end_measurement(crate::timing::time_ns());
+            }
+            let breakdown = LatencyBreakdown::user_space(d);
+            StatsRecorder::record_response(&mut c, 0, 1, Some(op), 32, d, &breakdown);
+        }
+        assert_eq!(c.ordered.is_some(), ordered);
+        c
+    }
+
+    #[test]
+    fn ordered_and_eager_operations_agree() {
+        // An ordered log under memory pressure (limit 0) selects ranks
+        // without sorting a copy
+        for limit in [0, 1 << 20] {
+            let run = |ordered, thread| read_write_log(ordered, limit, thread);
+            let summary = |c: &TupleStatsCollector| {
+                format!(
+                    "{:?}{:?}{:?}",
+                    c.aggregate_operations(0, BUCKET),
+                    c.aggregate_operations_global(BUCKET),
+                    c.aggregate_by_group(BUCKET)[&0]
+                )
+            };
+            let (ordered, eager) = (run(true, 0), run(false, 0));
+            assert_eq!(summary(&ordered), summary(&eager), "limit {limit}");
+            let ops = ordered.aggregate_operations(0, BUCKET);
+            // Responses 80..90 are drained: 6 reads and 4 writes
+            assert_eq!((ops[0].completed, ops[0].stats.total_requests), (60, 54));
+            assert_eq!((ops[1].completed, ops[1].stats.total_requests), (30, 26));
+            // Merged logs and merged totals
+            let ordered = TupleStatsCollector::merge(vec![ordered, run(true, 1)]);
+            let eager = TupleStatsCollector::merge(vec![eager, run(false, 1)]);
+            assert!(ordered.ordered.is_some());
+            assert_eq!(summary(&ordered), summary(&eager), "limit {limit}");
+            // A materialized log, then an event of both kinds
+            let (mut ordered, mut eager) = (ordered, eager);
+            for c in [&mut ordered, &mut eager] {
+                c.record_operation_error_reply(0, 1, Some(1), "ERR", Duration::from_nanos(9));
+                c.record_operation_response(0, 1, Some(0), 8, Duration::from_nanos(77), &{
+                    LatencyBreakdown::user_space(Duration::from_nanos(77))
+                });
+            }
+            assert!(ordered.ordered.is_none());
+            assert_eq!(summary(&ordered), summary(&eager), "limit {limit}");
+            let ops = ordered.aggregate_operations(0, BUCKET);
+            assert_eq!((ops[0].completed, ops[1].completed), (121, 61));
+        }
+    }
+
+    #[test]
+    fn a_latency_beyond_a_tagged_word_is_recorded_eagerly() {
+        // Over two years: more than a tagged word holds. A log without
+        // operations holds it (see the CLI's
+        // ordered_latency_reports_match_eager_reports_byte_for_byte).
+        let huge = Duration::from_nanos(u64::MAX);
+        let run = |ordered| {
+            let mut c = read_write_log(ordered, 1 << 20, 0);
+            let breakdown = LatencyBreakdown::user_space(huge);
+            c.record_operation_response(0, 1, Some(1), 8, huge, &breakdown);
+            assert!(c.ordered.is_none());
+            let operations = c.aggregate_operations(0, BUCKET);
+            assert_eq!(operations[1].stats.max_latency, Some(huge));
+            format!("{operations:?}{:?}", c.aggregate_by_group(BUCKET)[&0])
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn only_operations_registered_before_logging_tag_the_log() {
+        use crate::stats::StatsRecorder;
+        let d = Duration::from_micros(2);
+        let breakdown = LatencyBreakdown::user_space(d);
+        let logged = || {
+            let mut c = TupleStatsCollector::new(SamplingPolicy::Unlimited, BUCKET);
+            c.set_keep_records(false);
+            c.register_group_policy(0, SamplingPolicy::Unlimited);
+            assert!(c.use_ordered_samples(0, 1 << 20));
+            StatsRecorder::record_response(&mut c, 0, 0, None, 1, d, &breakdown);
+            c
+        };
+        let mut c = logged();
+        c.register_operations(0, &[]);
+        c.register_operations(1, READ_WRITE);
+        assert!(c.ordered.is_some(), "no operations of its group: its words stay plain");
+        // Its plain words are no tagged ones: they move to the eager totals
+        let mut c = logged();
+        c.register_operations(0, READ_WRITE);
+        assert!(c.ordered.is_none());
+        StatsRecorder::record_response(&mut c, 0, 0, Some(1), 1, d, &breakdown);
+        assert_eq!(c.request_counts(0).completed, 2);
+        assert_eq!(c.aggregate_by_group(BUCKET)[&0].latency_sample_count, 2);
+        // A tagged log stays tagged when its operations are named again
+        let mut c = read_write_log(true, 1 << 20, 0);
+        c.register_operations(0, READ_WRITE);
+        assert!(c.ordered.is_some());
+    }
+
+    #[test]
+    fn global_operations_need_the_same_operations_in_every_group() {
+        use crate::stats::StatsRecorder;
+        let d = Duration::from_micros(1);
+        let breakdown = LatencyBreakdown::user_space(d);
+        let mut c = TupleStatsCollector::new(SamplingPolicy::Unlimited, BUCKET);
+        for group in 0..3 {
+            c.register_group_policy(group, SamplingPolicy::Unlimited);
+        }
+        c.register_operations(0, READ_WRITE);
+        c.register_operations(1, READ_WRITE);
+        // Group 2's protocol declares none
+        c.register_operations(2, &[]);
+        for (group, op) in [(0, Some(0)), (1, Some(1)), (1, Some(1)), (2, None)] {
+            StatsRecorder::record_response(&mut c, group, 0, op, 1, d, &breakdown);
+        }
+        let completed = |ops: Vec<OperationStats>| -> Vec<_> {
+            ops.iter().map(|op| (op.name, op.completed)).collect()
+        };
+        assert_eq!(completed(c.aggregate_operations(0, BUCKET)), [("read", 1), ("write", 0)]);
+        assert_eq!(completed(c.aggregate_operations(1, BUCKET)), [("read", 0), ("write", 2)]);
+        assert!(c.aggregate_operations(2, BUCKET).is_empty());
+        let global = c.aggregate_operations_global(BUCKET);
+        assert_eq!(completed(global), [("read", 1), ("write", 2)]);
+        c.register_operations(3, &["get", "put"]);
+        assert!(c.aggregate_operations_global(BUCKET).is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "1 of its 2 completed requests had no operation")]
+    fn a_request_without_an_operation_fails_a_group_with_operations() {
+        let mut c = TupleStatsCollector::new(SamplingPolicy::Unlimited, BUCKET);
+        c.register_operations(0, READ_WRITE);
+        let d = Duration::from_micros(1);
+        c.record_operation_response(0, 0, Some(1), 1, d, &LatencyBreakdown::user_space(d));
+        c.record_response(0, 0, 1, d, &LatencyBreakdown::user_space(d));
+        c.aggregate_operations(0, BUCKET);
+    }
+
+    #[test]
+    #[should_panic(expected = "a request of operation 2, but its protocol declares 2 operations")]
+    fn an_undeclared_operation_fails_its_group() {
+        let mut c = TupleStatsCollector::new(SamplingPolicy::Unlimited, BUCKET);
+        c.register_operations(0, READ_WRITE);
+        let d = Duration::from_micros(1);
+        c.record_operation_response(0, 0, Some(2), 1, d, &LatencyBreakdown::user_space(d));
+        c.aggregate_operations(0, BUCKET);
     }
 }

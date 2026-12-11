@@ -224,6 +224,59 @@ reply, and no results are written. Malformed responses and failed connection
 setup (a rejected Redis AUTH, a failed Masstree handshake) fail the run
 either way.
 
+## Operations
+
+A protocol whose requests are of a few kinds with different data paths
+reports each kind, its operation, apart from the others, as fio reports the
+reads and writes of a mixed job. NVMe/TCP declares `read` and `write`, and
+each command counts in the one the read/write mix drew for it. Each entry of
+`traffic_groups` lists its protocol's operations in `operations`, in the
+protocol's order; the list is empty for a protocol without operations (every
+other protocol today).
+
+```json
+"operations": [
+  {
+    "name": "read",
+    "completed": 50112,
+    "total_requests": 50104,
+    "throughput_rps": 5010.4,
+    "latency": { "mean_us": 198.3, "p50_us": 191.0, "p99_us": 402.0, "sample_count": 50112, ... }
+  },
+  {
+    "name": "write",
+    "completed": 49876,
+    "total_requests": 49868,
+    "throughput_rps": 4986.8,
+    "latency": { "mean_us": 241.7, "p50_us": 233.0, "p99_us": 517.0, "sample_count": 49876, ... }
+  }
+]
+```
+
+- `completed`: like the group's `requests.completed`, the operation's
+  requests completed in the window or the drain, successful or an error
+  reply. The operations' add up to the group's.
+- `total_requests`, `throughput_rps`: its requests completed inside the
+  measurement window, and their rate over it, like the group's
+  `total_requests` and `throughput_rps`; the operations' add up to the
+  group's.
+- `latency`: the latencies of its successful responses, the drain's
+  included, with the fields of the group's `latency` (see
+  [latency fields](#latency-fields)), under the group's sampling policy. Each
+  latency is recorded once, in its operation's distribution, so the
+  operations' latencies are exactly the group's: their `sample_count`s add
+  up to the group's. Error replies stay in the group's `error_latency`.
+
+Warmup and setup requests are excluded, as from every count. Bytes are not
+split by operation: a read's data comes in and a write's goes out, so the
+group's `tx_mbps` and `rx_mbps` already tell them apart.
+
+`global.operations` holds every group's operations together, latencies under
+the global sampling policy, when every group whose protocol declares
+operations declares the same ones; otherwise it is empty. The console prints
+one row per operation under each latency summary; the HTML report does not
+show them.
+
 ## Send lag
 
 With a rate-driven traffic policy, every request has an intended send time

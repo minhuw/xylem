@@ -690,6 +690,7 @@ mod optional_latency_display_tests {
                 send_lag: Default::default(),
                 latency_breakdown: Default::default(),
             },
+            operations: Vec::new(),
             protocol_metadata: None,
             connection_addrs: Vec::new(),
             verification: None,
