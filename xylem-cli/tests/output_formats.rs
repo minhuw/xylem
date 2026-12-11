@@ -757,6 +757,8 @@ fn assert_json_results(
         (threads.as_array().unwrap().len(), &threads[0]["thread_id"]),
         (1, &common::cpu().into())
     );
+    // Only a DPDK queue has an RX ring to report
+    assert!(threads[0].get("dpdk_rx_desc").is_none(), "{threads}");
     let nodes = serde_json::to_string_pretty(nodes).unwrap().replace('\n', "\n      ");
     let mut expected = MASKED_JSON
         .replace("TARGET", target)

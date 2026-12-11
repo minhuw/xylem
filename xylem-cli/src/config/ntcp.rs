@@ -121,6 +121,13 @@ pub struct NtcpDpdk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub mbufs_per_queue: Option<u32>,
+    /// RX descriptors of each queue (ntcp's default when unset: 1024), to
+    /// size the ring the NIC receives into, e.g. small enough to overflow
+    /// on purpose. The PMD may round or clamp it: the results report each
+    /// queue's configured and effective count
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub rx_desc: Option<u16>,
 }
 
 /// The network interface of backend "af_xdp"
@@ -317,6 +324,9 @@ fn validate_dpdk(config: &NtcpConfig, threads: &[usize]) -> Result<()> {
              got 0; leave it out for ntcp's default"
         );
     }
+    if dpdk.rx_desc == Some(0) {
+        bail!("ntcp.dpdk.rx_desc must be at least 1, got 0; leave it out for ntcp's default");
+    }
     validate_addresses("dpdk", &dpdk.local_ips, dpdk.prefix_len, dpdk.gateway, threads)
 }
 
@@ -502,6 +512,32 @@ prefix_len = 24
         let sized = DPDK.replace("prefix_len = 24", "prefix_len = 24\nmbufs_per_queue = 4095");
         let dpdk = profile(&[("tcp", "[0]")], &sized).ntcp.unwrap().dpdk.unwrap();
         assert_eq!(dpdk.mbufs_per_queue, Some(4095));
+    }
+
+    #[test]
+    fn dpdk_rx_desc_is_ntcp_s_default_unless_set() {
+        let tcp = [("tcp", "[0]")];
+        let mut config = profile(&tcp, DPDK);
+        config.validate().unwrap();
+        assert_eq!(config.ntcp.unwrap().dpdk.unwrap().rx_desc, None);
+        for rx_desc in [1, 256, 4096, u16::MAX] {
+            let set =
+                DPDK.replace("prefix_len = 24", &format!("prefix_len = 24\nrx_desc = {rx_desc}"));
+            let mut config = profile(&tcp, &set);
+            config.validate().unwrap();
+            assert_eq!(config.ntcp.unwrap().dpdk.unwrap().rx_desc, Some(rx_desc));
+        }
+        // Validation refuses 0 before the port starts; parsing what no
+        // descriptor count can be
+        let message = error(&tcp, &DPDK.replace("prefix_len = 24", "prefix_len = 24\nrx_desc = 0"));
+        assert!(message.contains("ntcp.dpdk.rx_desc must be at least 1, got 0"), "{message}");
+        for rx_desc in ["65536", "-1", "\"256\""] {
+            let section = "backend = \"dpdk\"\n[dpdk]\ndevice = \"d\"\nlocal_ips = []\n\
+                           prefix_len = 24\n";
+            let section = format!("{section}rx_desc = {rx_desc}\n");
+            let error = toml::from_str::<super::NtcpConfig>(&section).unwrap_err().to_string();
+            assert!(error.contains("rx_desc"), "{rx_desc}: {error}");
+        }
     }
 
     const AF_XDP: &str = r#"

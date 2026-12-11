@@ -682,6 +682,7 @@ fn client_profile(
     max_pending_per_connection: usize,
     block_size: u32,
     read_percent: u8,
+    rx_desc: Option<u16>,
     results: &std::path::Path,
 ) -> String {
     format!(
@@ -698,7 +699,7 @@ device = "net_memif,role=client,socket={sock}"
 eal_args = ["--no-huge", "-m", "512", "--no-pci", "--lcores=0@{client_cpu}", "--file-prefix", "{cli_prefix}"]
 local_ips = ["{client_ip}"]
 prefix_len = 24
-
+{rx_desc}
 [[traffic_groups]]
 name = "nvme"
 protocol = "nvme-tcp"
@@ -719,6 +720,7 @@ file = "{results}"
         server_ip = SERVER_IP,
         server_port = SERVER_PORT,
         subnqn = SUBNQN,
+        rx_desc = rx_desc.map_or_else(String::new, |n| format!("rx_desc = {n}\n")),
         results = results.display(),
     )
 }
@@ -729,6 +731,7 @@ fn run_nvme_memif_case(
     max_pending_per_connection: usize,
     block_size: u32,
     read_percent: u8,
+    rx_desc: Option<u16>,
 ) {
     if env::var(HELPER_ENV).is_ok() {
         return;
@@ -789,6 +792,7 @@ fn run_nvme_memif_case(
         max_pending_per_connection,
         block_size,
         read_percent,
+        rx_desc,
         &results_path,
     );
     std::fs::write(&profile_path, &profile_toml).expect("write profile.toml");
@@ -797,6 +801,7 @@ fn run_nvme_memif_case(
         .arg("-P")
         .arg(&profile_path)
         .env_remove("XYLEM_NTCP_COUNTERS")
+        .env("RUST_LOG", "info")
         .env("XDG_RUNTIME_DIR", tmp_dir.path())
         .output()
         .expect("run xylem binary");
@@ -859,9 +864,37 @@ fn run_nvme_memif_case(
     assert_eq!(timed_out, 0, "{name}: expected timed_out == 0, got {requests}");
     assert_connection_bytes(name, &json, connections_per_thread, block_size, read_percent);
     assert_operations(name, &json, read_percent);
+    assert_rx_desc(name, worker, &stdout, rx_desc);
     eprintln!(
         "{name}: verdict=pass completed={completed} errors={errors} (conns={connections_per_thread}, in_flight={max_pending_per_connection}, block={block_size}, read={read_percent}%)"
     );
+}
+
+/// Check the worker's RX ring report: the configured count, null for
+/// ntcp's default, and no effective one, since DPDK 26.03's memif has no
+/// rx_queue_info_get. memif ignores the count it is given
+/// (memif_rx_queue_setup's nb_rx_desc is unused): its ring holds
+/// 2^rsize descriptors, 1024 by default, whatever rx_desc asks for. The
+/// port's start line logs both, and a configured count warns that the
+/// ring it got is unknown.
+fn assert_rx_desc(name: &str, worker: &serde_json::Value, log: &str, rx_desc: Option<u16>) {
+    assert_eq!(
+        worker["dpdk_rx_desc"],
+        serde_json::json!({ "configured": rx_desc, "effective": null }),
+        "{name}: {worker}"
+    );
+    let configured = rx_desc.map_or_else(|| "default(1024)".to_string(), |n| n.to_string());
+    let start = format!("rx_desc={configured} effective_rx_desc=unreported");
+    assert!(log.contains(&start), "{name}: no {start:?} in the log:\n{log}");
+    let warning = "but its PMD reports no RX queue's descriptors";
+    match rx_desc {
+        Some(n) => {
+            let warning = format!("has ntcp.dpdk.rx_desc = {n}, {warning}");
+            assert!(log.contains(&warning), "{name}: no {warning:?} in the log:\n{log}");
+        }
+        None => assert!(!log.contains(warning), "{name}: {log}"),
+    }
+    eprintln!("{name}: dpdk_rx_desc {}", worker["dpdk_rx_desc"]);
 }
 
 /// Check the byte counts of the run's connections, the I/O queues and their
@@ -985,6 +1018,7 @@ fn memif_refuses_mtu_9000_before_starting_the_port() {
         8,
         65536,
         0,
+        None,
         &results_path,
     );
     std::fs::write(&profile_path, &profile_toml).expect("write profile.toml");
@@ -1007,32 +1041,84 @@ fn memif_refuses_mtu_9000_before_starting_the_port() {
     assert!(!results_path.exists());
 }
 
+/// A port that refuses its rx_desc fails the run naming it: memif takes any
+/// count (its ring is 2^rsize), but ntcp's `Port::start` refuses 65535
+/// descriptors, which leave the default pool of 16383 mbufs none, after
+/// configuring the port and before it sets up a queue
+#[test]
+fn memif_names_rx_desc_when_the_port_refuses_it() {
+    if env::var(HELPER_ENV).is_ok() {
+        return;
+    }
+
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cpus = allowed_cpus();
+    let client_cpu = cpus[cpus.len().saturating_sub(2)];
+    let tmp_dir = short_tempdir();
+    let sock_path = tmp_dir.path().join("m.sock");
+    let results_path = tmp_dir.path().join("results.json");
+    let profile_path = tmp_dir.path().join("profile.toml");
+    let profile_toml = client_profile(
+        "nvme-rx-desc-refused",
+        1500,
+        &sock_path,
+        client_cpu,
+        &format!("xnm-c-{}-{seq}", std::process::id()),
+        1,
+        8,
+        4096,
+        100,
+        Some(u16::MAX),
+        &results_path,
+    );
+    std::fs::write(&profile_path, &profile_toml).expect("write profile.toml");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
+        .arg("-P")
+        .arg(&profile_path)
+        .env("XDG_RUNTIME_DIR", tmp_dir.path())
+        .output()
+        .expect("run xylem binary");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr:\n{stderr}");
+    let refusal = format!(
+        "start DPDK port net_memif,role=client,socket={} with ntcp.dpdk.rx_desc = 65535: \
+         mbufs_per_queue 16383 must exceed rx_desc 65535 + tx_desc 1024",
+        sock_path.display()
+    );
+    assert!(stderr.contains(&refusal), "no {refusal:?} in stderr:\n{stderr}");
+    assert!(!results_path.exists());
+}
+
 #[test]
 fn memif_nvme_tcp_1conn_8inflight_4k_read() {
-    run_nvme_memif_case("nvme-1c-8q-4k-r100", 1, 8, 4096, 100);
+    run_nvme_memif_case("nvme-1c-8q-4k-r100", 1, 8, 4096, 100, None);
 }
 
 #[test]
 fn memif_nvme_tcp_1conn_8inflight_128k_read() {
-    run_nvme_memif_case("nvme-1c-8q-128k-r100", 1, 8, 131072, 100);
+    run_nvme_memif_case("nvme-1c-8q-128k-r100", 1, 8, 131072, 100, None);
 }
 
 #[test]
 fn memif_nvme_tcp_2conn_16inflight_4k_read() {
-    run_nvme_memif_case("nvme-2c-16q-4k-r100", 2, 16, 4096, 100);
+    run_nvme_memif_case("nvme-2c-16q-4k-r100", 2, 16, 4096, 100, None);
 }
 
 #[test]
 fn memif_nvme_tcp_2conn_16inflight_128k_read() {
-    run_nvme_memif_case("nvme-2c-16q-128k-r100", 2, 16, 131072, 100);
+    run_nvme_memif_case("nvme-2c-16q-128k-r100", 2, 16, 131072, 100, None);
 }
 
 #[test]
 fn memif_nvme_tcp_2conn_16inflight_4k_rw50() {
-    run_nvme_memif_case("nvme-2c-16q-4k-r50", 2, 16, 4096, 50);
+    run_nvme_memif_case("nvme-2c-16q-4k-r50", 2, 16, 4096, 50, None);
 }
 
+/// With ntcp.dpdk.rx_desc = 256, which memif ignores (see
+/// [`assert_rx_desc`])
 #[test]
 fn memif_nvme_tcp_1conn_8inflight_128k_rw50() {
-    run_nvme_memif_case("nvme-1c-8q-128k-r50", 1, 8, 131072, 50);
+    run_nvme_memif_case("nvme-1c-8q-128k-r50", 1, 8, 131072, 50, Some(256));
 }

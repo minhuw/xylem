@@ -61,7 +61,7 @@ Each mbuf holds a whole frame, so that ntcp never receives with RX scatter: its 
 
 - its mbuf pool, allocated whole when the port starts: `dpdk.mbufs_per_queue` mbufs, packed into pages so that none crosses one, plus 1.19 MB for the pool's header, its 128 lcore caches and its ring;
 - 4.2 MB of TX chunks: ntcp copies written data into 64 KiB chunks until the peer acknowledges it, and keeps up to 64 of them. Writes beyond 4 MiB in flight take more chunks as they need them, and wait like writes to a full socket when none is left;
-- 1 MiB for the PMD's descriptor rings, an allowance (mlx5's take about 0.4 MB).
+- 512 bytes a descriptor for the PMD's descriptor rings, an allowance, each ring's count rounded up to a power of two: 1 MiB with the default 1024 RX and 1024 TX descriptors (mlx5's take about 0.4 MB).
 
 With ntcp's default of 16383 mbufs on 2 MiB pages:
 
@@ -167,6 +167,7 @@ prefix_len = 24
 | `dpdk.prefix_len` | Prefix length of the on-link network of `local_ips`, 1 to 32. |
 | `dpdk.gateway` | Router for targets outside that network (optional): another address on it. |
 | `dpdk.mbufs_per_queue` | Mbufs in each queue's pool (optional; ntcp's default, 16383, when left out). It must be more than the queue's RX and TX descriptors together (1024 each by default): xylem refuses 0, and the port refuses to start with fewer. A power of two less one (4095, 16383) fills the pool's ring exactly. Each mbuf takes 2368 bytes of hugepage memory at MTU 1500 and 9536 at MTU 9000 (4096 and 12288 with `--no-huge`), see [hugepage memory](#hugepage-memory), and the pool sets how many received mbufs ntcp may hold, see [DPDK setup](#dpdk-setup). |
+| `dpdk.rx_desc` | RX descriptors of each queue (optional; ntcp's default, 1024, when left out). It sizes the ring the NIC receives into, so that a diagnostic run can overflow it on purpose and move the NIC's drop counter (`rx_missed`, DPDK `imissed`), which a small `mbufs_per_queue` does not (that runs the pool dry: `rx_nombuf`). xylem refuses 0, and a run whose port refuses the count fails naming it. ethdev clamps the count to the device's limits and the PMD may round it (mlx5 rounds up to a power of two), so xylem reads each queue's count back when the port starts, logs it with the configured one, warns if a configured count was not set up, and reports both under `worker_threads[].dpdk_rx_desc`. memif ignores the count (its ring holds 2^`rsize` descriptors) and reports none. |
 | `af_xdp.ifname` | AF_XDP: the network interface. |
 | `af_xdp.mode` | `"native"` (default) or `"generic"` XDP. |
 | `af_xdp.local_ips`, `af_xdp.prefix_len`, `af_xdp.gateway` | As for DPDK: one address per ntcp thread, the on-link prefix and an optional router. |

@@ -2540,6 +2540,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         })
     }
 
+    /// The receive ring of the worker's NIC queue, as its port read it at
+    /// start (see [`ConnectionGroup::rx_descriptors`])
+    pub fn rx_descriptors(&self) -> Option<xylem_transport::RxDescriptors> {
+        self.pool.rx_descriptors()
+    }
+
     /// Number of connections whose close linger expired, read after the run.
     pub fn close_linger_timeouts(&self) -> Option<u64> {
         self.pool.close_linger_timeouts()
@@ -6816,6 +6822,18 @@ mod tests {
         );
         // The window's sends are its measured requests
         assert_eq!(worker.stats.aggregate_global(Duration::from_secs(1)).tx_bytes, 16);
+    }
+
+    /// A worker reports its group's NIC receive ring as the group has it,
+    /// and none for a group without one
+    #[test]
+    fn a_worker_reports_its_group_s_rx_descriptors() {
+        let factory = FakeFactory::default();
+        let worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+        assert_eq!(worker.rx_descriptors(), None);
+        let rx = xylem_transport::RxDescriptors { configured: Some(256), effective: None };
+        factory.0.lock().unwrap().rx_descriptors = Some(rx);
+        assert_eq!(worker.rx_descriptors(), Some(rx));
     }
 
     /// Run worker `id` of [`a_slow_nic_read_delays_no_window_start`] from

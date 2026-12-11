@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use xylem_transport::{
     time_ns, ConnectionGroup, NtcpDpdkConfig, NtcpDpdkMember, NtcpDpdkPort, RecvOutcome,
-    TransportFactory,
+    RxDescriptors, TransportFactory,
 };
 
 const HELPER_ENV: &str = "XYLEM_MEMIF_HELPER";
@@ -310,6 +310,7 @@ fn memif_client_helper() {
         prefix_len: 24,
         gateway: None,
         mbufs_per_queue: None,
+        rx_desc: None,
         members: vec![NtcpDpdkMember {
             local_ip: CLIENT_IP,
             max_connections: 4,
@@ -324,6 +325,11 @@ fn memif_client_helper() {
         group.network().backend().rx_frame_budget(),
         Some(12_895),
         "unexpected rx_frame_budget for default mbufs_per_queue=16383 on single queue"
+    );
+    // memif has no rx_queue_info_get: its ring (rsize) goes unreported
+    assert_eq!(
+        group.rx_descriptors(),
+        Some(RxDescriptors { configured: None, effective: None })
     );
 
     let target = SocketAddr::new(IpAddr::V4(SERVER_IP), tcp_port);
@@ -396,6 +402,7 @@ fn memif_multi_queue_helper() {
         prefix_len: 24,
         gateway: None,
         mbufs_per_queue: None,
+        rx_desc: None,
         members: vec![
             NtcpDpdkMember {
                 local_ip: Ipv4Addr::new(10, 77, 0, 2),

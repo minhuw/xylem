@@ -2020,6 +2020,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         self.group.nic_rx_drops()
     }
 
+    /// See [`ConnectionGroup::rx_descriptors`].
+    pub fn rx_descriptors(&self) -> Option<xylem_transport::RxDescriptors> {
+        self.group.rx_descriptors()
+    }
+
     /// See [`ConnectionGroup::close_linger_timeouts`].
     pub(crate) fn close_linger_timeouts(&self) -> Option<u64> {
         self.group.close_linger_timeouts()
@@ -5267,6 +5272,8 @@ pub(crate) mod test_support {
         pub local_addr: Option<SocketAddr>,
         pub peer_addr: Option<SocketAddr>,
         pub endpoint: Option<String>,
+        /// What `rx_descriptors` reports
+        pub rx_descriptors: Option<xylem_transport::RxDescriptors>,
         /// Calls of `log_counters`
         pub counters_logged: usize,
     }
@@ -5333,6 +5340,7 @@ pub(crate) mod test_support {
                 local_addr: None,
                 peer_addr: None,
                 endpoint: None,
+                rx_descriptors: None,
                 counters_logged: 0,
             }
         }
@@ -5615,6 +5623,10 @@ pub(crate) mod test_support {
 
         fn endpoint(&self) -> Option<String> {
             self.io.lock().unwrap().endpoint.clone()
+        }
+
+        fn rx_descriptors(&self) -> Option<xylem_transport::RxDescriptors> {
+            self.io.lock().unwrap().rx_descriptors
         }
 
         fn nic_tx_packets(&self) -> Option<(u16, Option<u64>)> {

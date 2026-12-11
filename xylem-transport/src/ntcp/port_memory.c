@@ -108,3 +108,20 @@ int xylem_dpdk_rx_scatter(uint16_t port, uint16_t queues)
     }
     return 0;
 }
+
+// The RX descriptors the PMD set up for RX queue `queue` of a port whose
+// queues are set up, which it may have rounded or clamped from the count it
+// was given (mlx5 rounds up to a power of two). -ENOTSUP if it reports none:
+// it has no rx_queue_info_get (memif) or leaves nb_desc 0; else a negative
+// errno on failure.
+int xylem_dpdk_rx_descriptors(uint16_t port, uint16_t queue, uint16_t *descriptors)
+{
+    struct rte_eth_rxq_info info;
+    int rc = rte_eth_rx_queue_info_get(port, queue, &info);
+    if (rc != 0)
+        return rc;
+    if (info.nb_desc == 0)
+        return -ENOTSUP;
+    *descriptors = info.nb_desc;
+    return 0;
+}
