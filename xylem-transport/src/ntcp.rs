@@ -42,8 +42,8 @@
 
 use crate::{
     ClockCalibrationReport, Closer, ConnectionGroup, ConnectionTransportInfo, Error, KernelClock,
-    KernelTimestamp, NicRxDrops, NtcpCounters, RecvOutcome, Result, RxDescriptors, SendProgress,
-    SendReceipt, Timestamp, TransportFactory, TxRange, TxTimestampInfo,
+    KernelTimestamp, NicRxDrops, NtcpCounters, RecvOutcome, Result, SendProgress, SendReceipt,
+    Timestamp, TransportFactory, TxRange, TxTimestampInfo,
 };
 use ntcp_io::{ClockDescriptor, DeviceCounters, PacketIo};
 use ntcp_io_dpdk::{bracketed_reading, ClockCalibration};
@@ -621,9 +621,6 @@ pub struct NtcpConnectionGroup<P: NtcpBackend> {
     tx_stamps: Vec<TxTimestampInfo>,
     /// Present once NIC timestamps are enabled
     nic: Option<NicClock>,
-    /// The receive ring of the backend's NIC queue, for a backend whose
-    /// port xylem started (DPDK)
-    rx_descriptors: Option<RxDescriptors>,
     /// A push since the last drive left work for a drive (`more_work`)
     push_work: bool,
     /// The last drive left a frame waiting for backend room
@@ -709,7 +706,6 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             stamp_records: Vec::new(),
             tx_stamps: Vec::new(),
             nic: None,
-            rx_descriptors: None,
             push_work: false,
             tx_blocked: false,
             last_tick: now,
@@ -773,13 +769,6 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         nic.next_sample = self.now().saturating_add(CALIBRATION_PERIOD);
         self.nic = Some(nic);
         Ok(())
-    }
-
-    /// Report `rx` as the backend's receive ring
-    /// ([`ConnectionGroup::rx_descriptors`]), as its port read it at start
-    #[cfg(any(test, feature = "ntcp-dpdk"))]
-    pub(crate) fn set_rx_descriptors(&mut self, rx: RxDescriptors) {
-        self.rx_descriptors = Some(rx);
     }
 
     /// Set how long `add_connection` waits for the handshake
@@ -1920,10 +1909,6 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
             });
             (scope, drops.ok())
         })
-    }
-
-    fn rx_descriptors(&self) -> Option<RxDescriptors> {
-        self.rx_descriptors
     }
 
     fn close_linger_timeouts(&self) -> Option<u64> {
@@ -3980,22 +3965,6 @@ mod tests {
         // A failed read is no zero
         broken.store(true, Ordering::Relaxed);
         assert_eq!(group.nic_rx_drops(), Some((scope, None)));
-    }
-
-    #[test]
-    fn rx_descriptors_are_none_unless_the_port_reported_them() {
-        // TUN has no receive ring xylem sizes
-        let (a, _b) = link();
-        let mut group = NtcpConnectionGroup::new(network_config(CLIENT), a).unwrap();
-        assert_eq!(group.rx_descriptors(), None);
-        // A DPDK port reports what it read at start, whatever was configured
-        for rx in [
-            RxDescriptors { configured: None, effective: Some(1024) },
-            RxDescriptors { configured: Some(256), effective: None },
-        ] {
-            group.set_rx_descriptors(rx);
-            assert_eq!(group.rx_descriptors(), Some(rx));
-        }
     }
 
     #[test]

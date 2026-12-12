@@ -42,19 +42,12 @@
 //! Queue zero alone also reads the port's receive drops (rte_eth_stats
 //! `imissed` and `rx_nombuf`) at the window's edges, through ntcp, which
 //! serializes them with the other queues' reads.
-//!
-//! Once the port has started, `start` reads each RX queue's descriptors
-//! back from the PMD (rte_eth_rx_queue_info_get), which may have rounded
-//! or clamped the configured count, logs them with it, and warns if they
-//! differ from a configured count. Each member's group reports its queue's
-//! ([`crate::ConnectionGroup::rx_descriptors`]). A PMD without the query
-//! (memif) reports none.
 
 use super::{
     NtcpBackend, NtcpConnectionGroup, NIC_RX_TIMESTAMP_RANGES, NIC_TX_TIMESTAMP_SPARE,
     UNITS_PER_SECOND,
 };
-use crate::{Error, NicRxDrops, Result, RxDescriptors, TransportFactory};
+use crate::{Error, NicRxDrops, Result, TransportFactory};
 use ntcp_io::{ClockDescriptor, DeviceCounters, PacketIo};
 use ntcp_io_dpdk::{Eal, Flow, HostedQueue, Port, PortConfig, QueueHandle};
 use ntcp_native::{EthernetNextHop, Link, NetworkConfig, SharedNeighborLimits, SharedNeighbors};
@@ -96,7 +89,6 @@ unsafe extern "C" {
     fn xylem_mlx5_tx_packets(port: u16, packets: *mut u64) -> libc::c_int;
     fn xylem_dpdk_port_facts(devargs: *const c_char, facts: *mut PortFacts) -> libc::c_int;
     fn xylem_dpdk_rx_scatter(port: u16, queues: u16) -> libc::c_int;
-    fn xylem_dpdk_rx_descriptors(port: u16, queue: u16, descriptors: *mut u16) -> libc::c_int;
 }
 
 /// The facts of the one probed port that `devargs` names
@@ -162,8 +154,7 @@ struct PortMemory {
     /// rte_malloc chunks, freed or recycled once acknowledged, and keeps up
     /// to [`TX_CHUNKS`] of them
     chunks: u64,
-    /// Each queue pair's descriptor rings, an allowance by their
-    /// descriptors
+    /// Each queue pair's descriptor rings, an allowance
     rings: u64,
 }
 
@@ -177,11 +168,9 @@ const TX_CHUNKS: u64 = 64;
 /// element header
 const TX_CHUNK_BYTES: u64 = (64 << 10) + 64 + 128;
 
-/// The PMD's RX and TX descriptor rings, an allowance per descriptor, each
-/// ring's count rounded up to a power of two as mlx5 rounds it: 1 MiB a
-/// queue pair with ntcp's 1024 descriptors each, where mlx5's take about
-/// 0.4 MB
-const RING_BYTES_PER_DESCRIPTOR: u64 = 512;
+/// The PMD's RX and TX descriptor rings of a queue pair, an allowance:
+/// mlx5's take about 0.4 MB with ntcp's 1024 descriptors each
+const RING_BYTES: u64 = 1 << 20;
 
 /// struct rte_mempool (192 bytes), RTE_MAX_LCORE (128) rte_mempool_cache
 /// (8256 bytes each) and the pktmbuf pool's private area, a cache line
@@ -199,14 +188,7 @@ fn gcd(a: u64, b: u64) -> u64 {
 }
 
 impl PortMemory {
-    fn new(
-        queues: u16,
-        mbufs: u32,
-        data_size: u16,
-        page_size: u64,
-        rx_desc: u16,
-        tx_desc: u16,
-    ) -> Self {
+    fn new(queues: u16, mbufs: u32, data_size: u16, page_size: u64) -> Self {
         let (queues, mbufs) = (u64::from(queues), u64::from(mbufs));
         // rte_mbuf (128) and RTE_PKTMBUF_HEADROOM (128) before the data,
         // 8-byte aligned, after the cache-aligned object header (64); then
@@ -234,8 +216,7 @@ impl PortMemory {
             mbuf,
             pool: objects + MEMPOOL_HEADER_BYTES + ring,
             chunks: TX_CHUNKS * TX_CHUNK_BYTES,
-            rings: RING_BYTES_PER_DESCRIPTOR
-                * (u64::from(rx_desc).next_power_of_two() + u64::from(tx_desc).next_power_of_two()),
+            rings: RING_BYTES,
         }
     }
 
@@ -365,68 +346,6 @@ fn check_rx_scatter(port: &Port, device: &str) -> Result<()> {
     }
 }
 
-/// The RX descriptors the PMD set up for `queue` of a started port, `None`
-/// for a PMD that reports none
-fn rx_queue_descriptors(port: &Port, queue: u16, device: &str) -> Result<Option<u16>> {
-    let mut descriptors = 0;
-    // SAFETY: the port is started with the queue set up and stays so for
-    // the call; descriptors is writable for it
-    match unsafe { xylem_dpdk_rx_descriptors(port.port_id(), queue, &mut descriptors) } {
-        0 => Ok(Some(descriptors)),
-        rc if rc == -libc::ENOTSUP => Ok(None),
-        rc => Err(io_error(
-            &format!("read RX queue {queue} of DPDK port {device}"),
-            io::Error::from_raw_os_error(-rc),
-        )),
-    }
-}
-
-/// The queues' RX descriptors for a log line: one count if all queues have
-/// it, else each queue's; "unreported" where the PMD reports none
-fn show_rx_descriptors(effective: &[Option<u16>]) -> String {
-    let show = |e: &Option<u16>| e.map_or_else(|| "unreported".to_string(), |n| n.to_string());
-    match effective {
-        [first, rest @ ..] if rest.iter().all(|e| e == first) => show(first),
-        _ => effective.iter().map(show).collect::<Vec<_>>().join(","),
-    }
-}
-
-/// What to warn about a port whose RX queues may not have the configured
-/// `rx_desc`: the PMD set up others, or reports none; `None` if it is
-/// unset or every queue has it
-fn rx_descriptors_warning(
-    device: &str,
-    configured: Option<u16>,
-    effective: &[Option<u16>],
-) -> Option<String> {
-    let configured = configured?;
-    if effective.iter().all(|&e| e == Some(configured)) {
-        return None;
-    }
-    Some(if effective.iter().all(Option::is_none) {
-        format!(
-            "ntcp DPDK: port {device} has ntcp.dpdk.rx_desc = {configured}, but its PMD reports \
-             no RX queue's descriptors (rte_eth_rx_queue_info_get), so the ring it set up is \
-             unknown: it may have changed the count or ignored it"
-        )
-    } else {
-        format!(
-            "ntcp DPDK: port {device} has ntcp.dpdk.rx_desc = {configured}, but its PMD set up \
-             RX queues of {} descriptors",
-            show_rx_descriptors(effective)
-        )
-    })
-}
-
-/// What a failed `Port::start` was doing: the PMD may refuse a configured
-/// `rx_desc` at configuration or queue setup
-fn port_start_context(device: &str, rx_desc: Option<u16>) -> String {
-    match rx_desc {
-        Some(rx_desc) => format!("start DPDK port {device} with ntcp.dpdk.rx_desc = {rx_desc}"),
-        None => format!("start DPDK port {device}"),
-    }
-}
-
 /// Select the single publisher for a port. mlx5's generic ethdev `opackets`
 /// comes from optional software TX queue counters.
 fn vport_tx_sample(
@@ -528,11 +447,6 @@ pub struct NtcpDpdkConfig {
     /// ([`PortConfig::mbufs_per_queue`]); `Port::start` refuses a number not
     /// above the queue's RX and TX descriptors
     pub mbufs_per_queue: Option<u32>,
-    /// RX descriptors of each queue, or ntcp's default
-    /// ([`PortConfig::rx_desc`]); `Port::start` refuses 0, ethdev clamps
-    /// the count to the device's limits and the PMD may round it: `start`
-    /// reads back what each queue got
-    pub rx_desc: Option<u16>,
     /// Queue `i` belongs to member `i`
     pub members: Vec<NtcpDpdkMember>,
 }
@@ -549,8 +463,6 @@ pub struct NtcpDpdkPort {
     queues: Vec<Mutex<Option<QueueHandle>>>,
     /// Mbufs in each queue's pool, the configured number or ntcp's default
     mbufs_per_queue: u32,
-    /// Each queue's receive ring, as the PMD reported it at start
-    rx_descriptors: Vec<RxDescriptors>,
     /// Destroyed when the port is dropped, after the workers' groups
     _flows: Mutex<Vec<Flow>>,
 }
@@ -661,11 +573,7 @@ impl NtcpDpdkPort {
         if let Some(mbufs) = config.mbufs_per_queue {
             port_config.mbufs_per_queue = mbufs;
         }
-        if let Some(rx_desc) = config.rx_desc {
-            port_config.rx_desc = rx_desc;
-        }
         let mbufs = port_config.mbufs_per_queue;
-        let rx_desc = port_config.rx_desc;
         let facts = port_facts(&config.device)?;
         port_config.mbuf_data_size =
             mbuf_data_size(config.mtu, facts.l2_overhead, port_config.mbuf_data_size)?;
@@ -677,14 +585,8 @@ impl NtcpDpdkPort {
                 config.mtu, config.device, facts.max_frame
             )));
         }
-        let need = PortMemory::new(
-            port_config.queues,
-            mbufs,
-            port_config.mbuf_data_size,
-            facts.page_size,
-            rx_desc,
-            port_config.tx_desc,
-        );
+        let need =
+            PortMemory::new(port_config.queues, mbufs, port_config.mbuf_data_size, facts.page_size);
         let node = u32::try_from(facts.socket).ok();
         // Without hugepages, or with all of them mapped at init, DPDK has
         // only what is free in its heap
@@ -720,37 +622,24 @@ impl NtcpDpdkPort {
         check_memory(&config.device, &need, &available)?;
         let mbuf_data_size = port_config.mbuf_data_size;
         let port = Port::start(eal, port_config)
-            .map_err(|e| io_error(&port_start_context(&config.device, config.rx_desc), e))?;
+            .map_err(|e| io_error(&format!("start DPDK port {}", config.device), e))?;
         check_rx_scatter(&port, &config.device)?;
-        let effective = (0..port.queues())
-            .map(|queue| rx_queue_descriptors(&port, queue, &config.device))
-            .collect::<Result<Vec<_>>>()?;
         let mac = port.mac_address().map_err(|e| io_error("read the port's MAC address", e))?;
         tracing::info!(
             "ntcp DPDK: port {} ({}) mac={} queues={} mbufs_per_queue={} mbuf_data_size={} \
-             rx_desc={} effective_rx_desc={} rx_timestamps={} rx_checksum={} tx_checksum={} \
-             shim_build={}",
+             rx_timestamps={} rx_checksum={} tx_checksum={} shim_build={}",
             port.port_id(),
             config.device,
             mac.map(|o| format!("{o:02x}")).join(":"),
             port.queues(),
             mbufs,
             mbuf_data_size,
-            config.rx_desc.map_or_else(|| format!("default({rx_desc})"), |n| n.to_string()),
-            show_rx_descriptors(&effective),
             port.clock().is_some(),
             port.rx_checksum(),
             port.tx_checksum(),
             // What shim.c's compiler predefined (optimization, ISA), not the flags asked for
             ntcp_io_dpdk::shim_build_info().unwrap_or("unavailable")
         );
-        if let Some(warning) = rx_descriptors_warning(&config.device, config.rx_desc, &effective) {
-            tracing::warn!("{warning}");
-        }
-        let rx_descriptors = effective
-            .into_iter()
-            .map(|effective| RxDescriptors { configured: config.rx_desc, effective })
-            .collect();
 
         let neighbors = SharedNeighbors::new(
             mac,
@@ -794,7 +683,6 @@ impl NtcpDpdkPort {
             neighbors,
             queues,
             mbufs_per_queue: mbufs,
-            rx_descriptors,
             _flows: Mutex::new(flows),
         }))
     }
@@ -875,7 +763,6 @@ impl TransportFactory for NtcpDpdkFactory {
         }
         let mut group =
             NtcpConnectionGroup::with_shared_neighbors(config, queue, &self.port.neighbors)?;
-        group.set_rx_descriptors(self.port.rx_descriptors[self.member]);
         if member.nic_timestamps {
             group.enable_nic_timestamps()?;
         }
@@ -895,7 +782,6 @@ mod tests {
             prefix_len: 24,
             gateway: None,
             mbufs_per_queue: None,
-            rx_desc: None,
             members: Vec::new(),
         }
     }
@@ -993,93 +879,33 @@ mod tests {
         const MIB_2: u64 = 2 << 20;
         // ntcp's documented geometry: 2368-byte mbufs, 40.01 MB a queue of
         // 16383 on 2 MiB pages and 10.80 MB at 4095
-        let mtu_1500 = PortMemory::new(16, 16383, 2048, MIB_2, 1024, 1024);
+        let mtu_1500 = PortMemory::new(16, 16383, 2048, MIB_2);
         assert_eq!(mtu_1500.mbuf, 2368);
         assert_eq!(mtu_1500.pool, 40_012_287);
-        assert_eq!(PortMemory::new(1, 4095, 2048, MIB_2, 1024, 1024).pool, 10_795_391);
+        assert_eq!(PortMemory::new(1, 4095, 2048, MIB_2).pool, 10_795_391);
         assert_eq!(mtu_1500.chunks, 64 * 65_728);
         assert_eq!(mtu_1500.total(), 16 * (40_012_287 + 64 * 65_728 + (1 << 20)));
         assert_eq!(mtu_1500.total(), 724_279_280);
         // Padding to a line count prime to the 4 channels: 146 lines take
         // 147 (9018 to 9088 bytes of data), 148 take 149
         for data_size in [9018, 9022, 9088] {
-            assert_eq!(
-                PortMemory::new(16, 16383, data_size, MIB_2, 1024, 1024).mbuf,
-                9408,
-                "{data_size}"
-            );
+            assert_eq!(PortMemory::new(16, 16383, data_size, MIB_2).mbuf, 9408, "{data_size}");
         }
-        assert_eq!(PortMemory::new(1, 16383, 9089, MIB_2, 1024, 1024).mbuf, 9536);
+        assert_eq!(PortMemory::new(1, 16383, 9089, MIB_2).mbuf, 9536);
         // MTU 9000's 9216-byte data room: 128 + 128 + 9216 after a 64-byte
         // header, 149 lines, 219 a 2 MiB page
-        let mtu_9000 = PortMemory::new(16, 16383, 9216, MIB_2, 1024, 1024);
+        let mtu_9000 = PortMemory::new(16, 16383, 9216, MIB_2);
         assert_eq!(mtu_9000.mbuf, 9536);
         assert_eq!(mtu_9000.pool, 156_886_655 + 1_057_024 + 131_456);
         assert_eq!(mtu_9000.total(), 16 * (158_075_135 + 64 * 65_728 + (1 << 20)));
         assert_eq!(mtu_9000.total(), 2_613_284_848);
         // 4 KiB pages (--no-huge): no object crosses a page, so each
         // takes whole pages
-        let no_huge = PortMemory::new(1, 16383, 9216, 4096, 1024, 1024);
+        let no_huge = PortMemory::new(1, 16383, 9216, 4096);
         assert_eq!(no_huge.pool, 12_288 * 16383 + 1_057_024 + 131_456);
         // 1 GiB pages hold the objects in one
-        let gib = PortMemory::new(1, 16383, 9216, 1 << 30, 1024, 1024);
+        let gib = PortMemory::new(1, 16383, 9216, 1 << 30);
         assert_eq!(gib.pool, 9536 * 16383 + 9535 + 1_057_024 + 131_456);
-    }
-
-    #[test]
-    fn ring_allowance_follows_the_rx_descriptors() {
-        let rings = |rx_desc| PortMemory::new(1, 16383, 2048, 2 << 20, rx_desc, 1024).rings;
-        // ntcp's default rings, 1024 each: 1 MiB
-        assert_eq!(rings(1024), 1 << 20);
-        // Each count rounded up to a power of two, as mlx5 rounds it
-        assert_eq!(rings(256), 512 * (256 + 1024));
-        assert_eq!(rings(1000), 1 << 20);
-        assert_eq!(rings(4096), 512 * (4096 + 1024));
-        assert_eq!(rings(u16::MAX), 512 * ((1 << 16) + 1024));
-        // The pool and chunks do not change
-        let (small, large) = (
-            PortMemory::new(4, 4095, 2048, 2 << 20, 256, 1024),
-            PortMemory::new(4, 4095, 2048, 2 << 20, 8192, 1024),
-        );
-        assert_eq!((small.pool, small.chunks), (large.pool, large.chunks));
-        assert_eq!(large.total() - small.total(), 4 * 512 * (8192 - 256));
-    }
-
-    #[test]
-    fn rx_descriptors_are_logged_together_and_a_configured_count_not_set_up_warns() {
-        assert_eq!(show_rx_descriptors(&[Some(1024)]), "1024");
-        assert_eq!(show_rx_descriptors(&[Some(512), Some(512)]), "512");
-        assert_eq!(show_rx_descriptors(&[None, None]), "unreported");
-        assert_eq!(show_rx_descriptors(&[Some(512), Some(1024)]), "512,1024");
-        assert_eq!(show_rx_descriptors(&[Some(512), None]), "512,unreported");
-
-        // Unset: whatever the PMD set up, nothing to warn about
-        for effective in [[Some(1024)], [Some(4096)], [None]] {
-            assert_eq!(rx_descriptors_warning("d", None, &effective), None);
-        }
-        assert_eq!(rx_descriptors_warning("d", Some(256), &[Some(256), Some(256)]), None);
-        // mlx5 rounds up to a power of two
-        let warning = rx_descriptors_warning("0000:05:00.0", Some(1000), &[Some(1024)]).unwrap();
-        assert_eq!(
-            warning,
-            "ntcp DPDK: port 0000:05:00.0 has ntcp.dpdk.rx_desc = 1000, but its PMD set up RX \
-             queues of 1024 descriptors"
-        );
-        let warning = rx_descriptors_warning("d", Some(256), &[Some(256), Some(512)]).unwrap();
-        assert!(warning.ends_with("RX queues of 256,512 descriptors"), "{warning}");
-        // memif reports none
-        let warning = rx_descriptors_warning("net_memif", Some(256), &[None]).unwrap();
-        assert!(warning.contains("ntcp.dpdk.rx_desc = 256"), "{warning}");
-        assert!(warning.contains("reports no RX queue's descriptors"), "{warning}");
-    }
-
-    #[test]
-    fn a_port_that_fails_to_start_names_a_configured_rx_desc() {
-        assert_eq!(port_start_context("net_memif", None), "start DPDK port net_memif");
-        assert_eq!(
-            port_start_context("0000:05:00.0", Some(64)),
-            "start DPDK port 0000:05:00.0 with ntcp.dpdk.rx_desc = 64"
-        );
     }
 
     /// A sysfs tree with `free_hugepages` per node and page size in KiB
@@ -1125,7 +951,7 @@ mod tests {
     #[test]
     fn a_port_whose_memory_does_not_fit_is_refused_naming_both_sizes() {
         let root = sysfs(&[&[(2048, 4096)], &[(2048, 1000), (1_048_576, 2)]]);
-        let need = PortMemory::new(16, 16383, 9216, 2 << 20, 1024, 1024);
+        let need = PortMemory::new(16, 16383, 9216, 2 << 20);
         let on = |node| MemoryAvailable {
             node: Some(node),
             hugepages: Some(free_hugepage_bytes(root.path(), Some(node)).unwrap()),
@@ -1140,12 +966,7 @@ mod tests {
             hugepages: Some(1000 * (2 << 20)),
             ..on(1)
         };
-        check_memory(
-            "0000:05:00.0",
-            &PortMemory::new(16, 16383, 2048, 2 << 20, 1024, 1024),
-            &small,
-        )
-        .unwrap();
+        check_memory("0000:05:00.0", &PortMemory::new(16, 16383, 2048, 2 << 20), &small).unwrap();
         let error = check_memory("0000:05:00.0", &need, &small).unwrap_err().to_string();
         for part in [
             "needs 2613284848 bytes of memory on NUMA node 1",
@@ -1161,12 +982,10 @@ mod tests {
             hugepages: None,
             heap: 512 << 20,
         };
-        check_memory("net_memif", &PortMemory::new(1, 16383, 9216, 4096, 1024, 1024), &heap)
-            .unwrap();
-        let error =
-            check_memory("net_memif", &PortMemory::new(4, 16383, 9216, 4096, 1024, 1024), &heap)
-                .unwrap_err()
-                .to_string();
+        check_memory("net_memif", &PortMemory::new(1, 16383, 9216, 4096), &heap).unwrap();
+        let error = check_memory("net_memif", &PortMemory::new(4, 16383, 9216, 4096), &heap)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("on any NUMA node"), "{error}");
         assert!(error.contains("maps no more hugepages"), "{error}");
         assert!(error.contains("(-m or --socket-mem)"), "{error}");

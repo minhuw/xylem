@@ -670,7 +670,6 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         struct WorkerDiagnostics {
             send_lag: Option<output::WorkerSendLag>,
             ntcp_counters: Option<output::NtcpWindow>,
-            dpdk_rx_desc: Option<output::DpdkRxDesc>,
             close_linger_timeouts: Option<u64>,
             cap_blocked_sends: u64,
             write_blocked_sends: u64,
@@ -739,7 +738,6 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             let diag = WorkerDiagnostics {
                 send_lag: worker.send_lag_summary().map(output::WorkerSendLag::from),
                 ntcp_counters: worker.take_ntcp_window().map(output::NtcpWindow::from),
-                dpdk_rx_desc: worker.rx_descriptors().map(output::DpdkRxDesc::from),
                 close_linger_timeouts: worker.close_linger_timeouts(),
                 cap_blocked_sends: worker.cap_blocked_sends(),
                 write_blocked_sends: worker.write_blocked_sends(),
@@ -987,7 +985,6 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             }
             worker_thread.send_lag = diag.send_lag;
             worker_thread.ntcp_counters = diag.ntcp_counters;
-            worker_thread.dpdk_rx_desc = diag.dpdk_rx_desc;
             worker_thread.close_linger_timeouts = diag.close_linger_timeouts;
             worker_thread.cap_blocked_sends = diag.cap_blocked_sends;
             worker_thread.write_blocked_sends = diag.write_blocked_sends;
@@ -1287,7 +1284,6 @@ fn start_ntcp_dpdk(
         prefix_len: dpdk.prefix_len,
         gateway: dpdk.gateway,
         mbufs_per_queue: dpdk.mbufs_per_queue,
-        rx_desc: dpdk.rx_desc,
         members,
     })
     .with_context(|| format!("Failed to start the DPDK port {}", dpdk.device))?;

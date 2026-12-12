@@ -320,19 +320,6 @@ pub struct NicRxDrops {
     pub rx_nombuf: u64,
 }
 
-/// The depth of the NIC receive ring a group's queue receives into: what the
-/// profile asked for and what the driver reports it set up, which it may
-/// have rounded or clamped
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RxDescriptors {
-    /// The descriptors the profile configured, `None` for the backend's
-    /// default
-    pub configured: Option<u16>,
-    /// The descriptors the driver reports for the queue once set up, `None`
-    /// for a driver that reports none (DPDK's memif)
-    pub effective: Option<u16>,
-}
-
 /// Point-in-time transport diagnostics for one open connection, queried
 /// only on cold diagnostic paths (such as drain-timeout logging).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,13 +546,6 @@ pub trait ConnectionGroup {
     /// `imissed` with a system call), so call it only while no request is
     /// due or in flight.
     fn nic_rx_drops(&self) -> Option<(String, Option<NicRxDrops>)> {
-        None
-    }
-
-    /// The receive ring of the NIC queue the group receives on, read once
-    /// when its port started; `None` for groups whose ring xylem does not
-    /// size (all but DPDK's)
-    fn rx_descriptors(&self) -> Option<RxDescriptors> {
         None
     }
 

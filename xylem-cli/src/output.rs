@@ -473,26 +473,6 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
     }
 }
 
-/// The RX descriptor ring of a worker's DPDK queue, read once when the port
-/// started
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DpdkRxDesc {
-    /// `ntcp.dpdk.rx_desc`; null when unset, for ntcp's default (1024)
-    pub configured: Option<u16>,
-    /// The descriptors the PMD reports it set up for the queue, which it
-    /// may have rounded or clamped; null when it reports none (memif)
-    pub effective: Option<u16>,
-}
-
-impl From<xylem_transport::RxDescriptors> for DpdkRxDesc {
-    fn from(rx: xylem_transport::RxDescriptors) -> Self {
-        Self {
-            configured: rx.configured,
-            effective: rx.effective,
-        }
-    }
-}
-
 /// One worker thread of the run
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerThread {
@@ -511,10 +491,6 @@ pub struct WorkerThread {
     /// Present for each measured ntcp worker, including when periodic logging is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ntcp_counters: Option<NtcpWindow>,
-    /// The RX ring of the worker's DPDK queue; absent for other transports
-    /// and backends
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dpdk_rx_desc: Option<DpdkRxDesc>,
     /// Connections whose close linger expired during this worker's teardown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_linger_timeouts: Option<u64>,
@@ -541,7 +517,6 @@ impl WorkerThread {
             memory_nodes: policy.nodes,
             send_lag: None,
             ntcp_counters: None,
-            dpdk_rx_desc: None,
             close_linger_timeouts: None,
             cap_blocked_sends: 0,
             write_blocked_sends: 0,
@@ -1667,28 +1642,6 @@ mod ntcp_window_tests {
             ] {
                 assert!(counters.get(field).is_none(), "unexpected historical field {field}");
             }
-            assert_eq!(serde_json::from_value::<WorkerThread>(json).unwrap(), worker);
-        }
-    }
-
-    #[test]
-    fn dpdk_rx_desc_is_absent_without_a_dpdk_queue_and_null_where_unknown() {
-        let mut worker = WorkerThread::new(3, xylem_core::threading::MemoryPolicy::none());
-        let json = serde_json::to_value(&worker).unwrap();
-        assert!(json.get("dpdk_rx_desc").is_none(), "{json}");
-        for (rx, expected) in [
-            (
-                xylem_transport::RxDescriptors { configured: None, effective: Some(1024) },
-                serde_json::json!({ "configured": null, "effective": 1024 }),
-            ),
-            (
-                xylem_transport::RxDescriptors { configured: Some(256), effective: None },
-                serde_json::json!({ "configured": 256, "effective": null }),
-            ),
-        ] {
-            worker.dpdk_rx_desc = Some(rx.into());
-            let json = serde_json::to_value(&worker).unwrap();
-            assert_eq!(json["dpdk_rx_desc"], expected);
             assert_eq!(serde_json::from_value::<WorkerThread>(json).unwrap(), worker);
         }
     }

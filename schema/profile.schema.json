@@ -422,16 +422,6 @@
           "format": "uint8",
           "maximum": 255,
           "minimum": 0
-        },
-        "rx_desc": {
-          "description": "RX descriptors of each queue (ntcp's default when unset: 1024), to\nsize the ring the NIC receives into, e.g. small enough to overflow\non purpose. The PMD may round or clamp it: the results report each\nqueue's configured and effective count",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 1
         }
       },
       "additionalProperties": false,
