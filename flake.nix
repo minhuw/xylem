@@ -11,7 +11,7 @@
     # The DPDK SDK of the `ntcp-dpdk` feature, from the ntcp commit that
     # xylem-transport/Cargo.toml pins; built from this flake's nixpkgs
     ntcp = {
-      url = "github:minhuw/ntcp/8c4d178213af2601b1e26964c7622033a8a5edf6";
+      url = "github:minhuw/ntcp/077972ffe569a86c246d3d3e80e85d484f3513a1";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     # Stackbench's build rule (deps/libs/native) and provenance gates
@@ -58,13 +58,10 @@
         native = import "${stackbench}/deps/libs/native" { inherit pkgs; march = "native"; };
         releaseStdenv = if pkgs.stdenv.hostPlatform.isLinux then native.stdenv pkgs.stdenv else pkgs.stdenv;
 
-        # ntcp's static native DPDK (with the mlx5 PMDs), compiled by the
-        # release stdenv's compiler wrapper, whose hook ntcp's stdenv lacks.
-        # The wrapper alone: the recipe has the stdenv's hardeningDisable "all"
-        # and NIX_ENFORCE_NO_NATIVE=0 itself, the latter in `env`, which nixpkgs
-        # refuses beside the stdenv's same derivation argument.
+        # ntcp's static native DPDK (with the mlx5 PMDs), built by the release
+        # stdenv, whose compiler wrapper's hook ntcp's stdenv lacks
         ntcpDpdk = ntcp.packages.${system}.dpdk-mlx5.override {
-          stdenv = pkgs.overrideCC pkgs.stdenv releaseStdenv.cc;
+          stdenv = releaseStdenv;
         };
 
         # The DPDK and the libraries that `pkg-config --static libdpdk` names,
@@ -145,7 +142,7 @@
             lockFile = ./Cargo.lock;
             # One hash covers every crate of a git repository at its pinned rev
             outputHashes = {
-              "ntcp-native-0.0.1" = "sha256-I5k7XpSKly4C21mYeh+JjVV69o+Y1hKAsbJHRoUB0Sk=";
+              "ntcp-native-0.0.1" = "sha256-rWqKOqN+AAwAcLe6D2MqqPo11jnAmsZUvwDUdmLJ9/A=";
             };
           };
 
@@ -313,11 +310,7 @@
                 "ntcp-io-dpdk-.*" # ntcp's Rust I/O crate source
                 "dpdk-mlx5-native-setup-hook" # ntcp's DPDK's setup hook script
               ];
-              expectedFailures = [{
-                name = "dpdk-26.03";
-                reasons = [ "no-metadata" ];
-                card = "ntcp 8c4d1782's dpdk-mlx5 has no passthru.stackbenchDpdk; the gate reads machine native and buildtype release from its own flags";
-              }];
+              expectedFailures = [ ];
             };
             # Every derivation of xylem's (a source of this tree, the release
             # stdenv's hook or rustflags) has hardening off and compiles
