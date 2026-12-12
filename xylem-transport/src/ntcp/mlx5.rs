@@ -417,6 +417,7 @@ impl NtcpMlx5Port {
         )
         .map_err(|e| ntcp_error("ntcp shared neighbour table", e))?;
 
+        tracing::info!("ntcp mlx5: port {device} steers in the {}", port.steering_table());
         let mut flows = Vec::with_capacity(members + 1);
         for (queue, member) in config.members.iter().enumerate() {
             let flow = port.steer_ipv4(member.local_ip, queue as u16).map_err(|e| {
