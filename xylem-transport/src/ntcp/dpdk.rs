@@ -728,7 +728,8 @@ impl NtcpDpdkPort {
         let mac = port.mac_address().map_err(|e| io_error("read the port's MAC address", e))?;
         tracing::info!(
             "ntcp DPDK: port {} ({}) mac={} queues={} mbufs_per_queue={} mbuf_data_size={} \
-             rx_desc={} effective_rx_desc={} rx_timestamps={} rx_checksum={} tx_checksum={}",
+             rx_desc={} effective_rx_desc={} rx_timestamps={} rx_checksum={} tx_checksum={} \
+             shim_build={}",
             port.port_id(),
             config.device,
             mac.map(|o| format!("{o:02x}")).join(":"),
@@ -739,7 +740,9 @@ impl NtcpDpdkPort {
             show_rx_descriptors(&effective),
             port.clock().is_some(),
             port.rx_checksum(),
-            port.tx_checksum()
+            port.tx_checksum(),
+            // What shim.c's compiler predefined (optimization, ISA), not the flags asked for
+            ntcp_io_dpdk::shim_build_info().unwrap_or("unavailable")
         );
         if let Some(warning) = rx_descriptors_warning(&config.device, config.rx_desc, &effective) {
             tracing::warn!("{warning}");
@@ -895,6 +898,13 @@ mod tests {
             rx_desc: None,
             members: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_port_log_line_reports_how_shim_c_was_compiled() {
+        // ntcp-dpdk links ntcp-io-dpdk's `static` feature, which compiles shim.c
+        let info = ntcp_io_dpdk::shim_build_info().expect("ntcp-dpdk compiles shim.c");
+        assert!(info.starts_with("optimized=") && info.contains(" avx2="), "{info}");
     }
 
     #[test]

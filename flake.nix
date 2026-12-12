@@ -11,12 +11,18 @@
     # The DPDK SDK of the `ntcp-dpdk` feature, from the ntcp commit that
     # xylem-transport/Cargo.toml pins; built from this flake's nixpkgs
     ntcp = {
-      url = "github:minhuw/ntcp/924736b9604f703e05fa7dd8bbf089d639d5cc02";
+      url = "github:minhuw/ntcp/8c4d178213af2601b1e26964c7622033a8a5edf6";
       inputs.nixpkgs.follows = "nixpkgs";
+    };
+    # Stackbench's build rule (deps/libs/native) and provenance gates
+    # (tests/provenance), imported as files: xylem never evaluates its flake
+    stackbench = {
+      url = "github:rhea-io/stackbench/68a80447b386d89209ead954e43ca6800328d7c2";
+      flake = false;
     };
   };
 
-  outputs = { self, nixpkgs, rust-overlay, flake-utils, ntcp }:
+  outputs = { self, nixpkgs, rust-overlay, flake-utils, ntcp, stackbench }:
     # nixpkgs unstable no longer supports x86_64-darwin
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (system:
       let
@@ -42,12 +48,30 @@
           protobuf # Required for evalsync's prost-build
         ];
 
-        # ntcp's static DPDK (with the mlx5 PMDs) and the libraries that
-        # `pkg-config --static libdpdk` names, for the `ntcp-dpdk` feature.
-        # ntcp builds it for x86_64-linux only, so `--all-features` builds
-        # need that system.
+        # The build rule of every measured binary, stackbench's: -O3, the build
+        # host's CPU and no compiler hardening. Its stdenv appends -march=native
+        # to every C compile, has hardeningDisable "all", and its compiler
+        # wrapper's hook fails any compile whose command line still has a
+        # hardening flag; its rustflags give rustc -C target-cpu=native. The
+        # binaries run on the host that builds them. Linux only: the macOS
+        # package keeps nixpkgs' stdenv.
+        native = import "${stackbench}/deps/libs/native" { inherit pkgs; march = "native"; };
+        releaseStdenv = if pkgs.stdenv.hostPlatform.isLinux then native.stdenv pkgs.stdenv else pkgs.stdenv;
+
+        # ntcp's static native DPDK (with the mlx5 PMDs), compiled by the
+        # release stdenv's compiler wrapper, whose hook ntcp's stdenv lacks.
+        # The wrapper alone: the recipe has the stdenv's hardeningDisable "all"
+        # and NIX_ENFORCE_NO_NATIVE=0 itself, the latter in `env`, which nixpkgs
+        # refuses beside the stdenv's same derivation argument.
+        ntcpDpdk = ntcp.packages.${system}.dpdk-mlx5.override {
+          stdenv = pkgs.overrideCC pkgs.stdenv releaseStdenv.cc;
+        };
+
+        # The DPDK and the libraries that `pkg-config --static libdpdk` names,
+        # for the `ntcp-dpdk` feature. ntcp builds it for x86_64-linux only, so
+        # `--all-features` builds need that system.
         dpdkInputs = pkgs.lib.optionals (system == "x86_64-linux") [
-          ntcp.packages.${system}.dpdk-mlx5
+          ntcpDpdk
           pkgs.rdma-core
           pkgs.elfutils
           pkgs.intel-ipsec-mb
@@ -56,7 +80,9 @@
           pkgs.libpcap
           pkgs.numactl
           pkgs.openssl
-          pkgs.zlib
+          # zlib.pc's libdir is the static output, so the link takes libz.a
+          # into the binary (DPDK's compress_zlib and bnx2x refer to it)
+          (pkgs.zlib.override { stdenv = releaseStdenv; })
           pkgs.zstd
         ];
 
@@ -64,10 +90,26 @@
         # (nixpkgs' rustc builds it without), so profilers can resolve std code to source lines.
         rustVersion = "1.99.1";
         rustPackageToolchain = pkgs.rust-bin.stable.${rustVersion}.minimal;
-        rustPlatform = pkgs.makeRustPlatform {
+        # nixpkgs' Cargo build and check hooks hand cc-rs (shim.c and
+        # xylem-transport's C) and rustc's linker the C compilers of pkgs.rust's
+        # stdenv and of pkgsBuildHost's, nixpkgs' own: cc-rs takes HOST_CC when
+        # the target is the host. The release stdenv's instead: a copy of
+        # stackbench's (stacks/ntcp/default.nix:26-43 at 68a80447), which the
+        # hardening gate checks, as it fails a compiler outside the hook
+        rustEnv = {
+          inherit ((pkgs.callPackage "${pkgs.path}/pkgs/build-support/rust/lib" {
+            stdenv = releaseStdenv;
+            pkgsBuildHost = pkgs.pkgsBuildHost // { stdenv = releaseStdenv; };
+          })) envVars;
+        };
+        rustPlatform = (pkgs.makeRustPlatform {
           cargo = rustPackageToolchain;
           rustc = rustPackageToolchain;
-        };
+          stdenv = releaseStdenv;
+        }).overrideScope (_: prev: {
+          cargoBuildHook = prev.cargoBuildHook.override { rust = rustEnv; };
+          cargoCheckHook = prev.cargoCheckHook.override { rust = rustEnv; };
+        });
 
         # Sources that standard library was compiled from: library/ and the crates its Cargo.lock
         # takes from vendor/, except the Windows-only ones, which no Unix build compiles. Its DWARF
@@ -102,7 +144,7 @@
             lockFile = ./Cargo.lock;
             # One hash covers every crate of a git repository at its pinned rev
             outputHashes = {
-              "ntcp-native-0.0.1" = "sha256-OFM5P+bOfLaAHCmwPwb5MgyHCzWasy1851kJj4lfk+0=";
+              "ntcp-native-0.0.1" = "sha256-I5k7XpSKly4C21mYeh+JjVV69o+Y1hKAsbJHRoUB0Sk=";
             };
           };
 
@@ -110,6 +152,10 @@
           buildFeatures = [ "xylem-cli/evalsync" ];
 
           inherit buildInputs nativeBuildInputs;
+
+          # rustc's target CPU; they replace the rustflags of cargoSetupHook's
+          # config (its -Cforce-frame-pointers=yes)
+          ${if pkgs.stdenv.hostPlatform.isLinux then "RUSTFLAGS" else null} = native.rustflags;
 
           # Skip tests that require external services (nginx) not available in sandbox
           doCheck = false;
@@ -247,6 +293,39 @@
             buildInputs = buildInputs ++ dpdkInputs;
           });
         };
+
+        # Stackbench's provenance gates over the release packages' build
+        # closures; nothing of them is built. Each passes only if the failures
+        # it finds are exactly expectedFailures.
+        checks = pkgs.lib.optionalAttrs (system == "x86_64-linux") (
+          let
+            drvs = { inherit (self.packages.${system}) default ntcp-dpdk; };
+          in
+          {
+            # Every DPDK is patched (mlx5 stats fail loud), native and meson
+            # buildtype release
+            dpdk-gate = import "${stackbench}/tests/provenance/dpdk-gate.nix" {
+              inherit pkgs drvs;
+              nonDpdkNames = [
+                "ntcp-io-dpdk-.*" # ntcp's Rust I/O crate source
+                "dpdk-mlx5-native-setup-hook" # ntcp's DPDK's setup hook script
+              ];
+              expectedFailures = [{
+                name = "dpdk-26.03";
+                reasons = [ "no-metadata" ];
+                card = "ntcp 8c4d1782's dpdk-mlx5 has no passthru.stackbenchDpdk; the gate reads machine native and buildtype release from its own flags";
+              }];
+            };
+            # Every derivation of xylem's (a source of this tree, the release
+            # stdenv's hook or rustflags) has hardening off and compiles
+            # through the hooked wrapper alone
+            hardening-gate = import "${stackbench}/tests/provenance/hardening-gate.nix" {
+              inherit pkgs drvs;
+              sourceRoots = [ ./. ];
+              expectedFailures = [ ];
+            };
+          }
+        );
       }
     );
 }
