@@ -324,6 +324,15 @@
               sourceRoots = [ ./. ];
               expectedFailures = [ ];
             };
+            # libzmq takes its 64-byte aligned command chunks from
+            # posix_memalign, never from malloc (.cargo/config.toml)
+            zmq-command-chunks = pkgs.runCommand "zmq-command-chunks"
+              {
+                nativeBuildInputs = [ pkgs.bash pkgs.binutils-unwrapped ];
+              } ''
+              bash ${./tests/zmq/command_chunks.sh} ${drvs.default}/bin/xylem ${drvs.ntcp-dpdk}/bin/xylem
+              touch $out
+            '';
           }
         );
       }

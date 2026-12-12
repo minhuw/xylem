@@ -12,3 +12,13 @@ fmt-check = "fmt --all -- --check"
 
 # Testing
 test-all = "test --all-features --workspace"
+
+# libzmq (zeromq-src, under evalsync's zmq): its Linux build leaves out the
+# HAVE_POSIX_MEMALIGN of upstream's, so yqueue_t takes its chunks of 64-byte
+# aligned command_t from malloc, 16-byte aligned, and an aligned AVX store into
+# one faults. With it, yqueue_t aligns them to ZMQ_CACHELINE_SIZE, which must
+# be at least alignof(command_t), 64. cc-rs adds these to C++ compiles only,
+# which are libzmq's alone; Nix's Cargo builds read this file too
+[env]
+CXXFLAGS_x86_64_unknown_linux_gnu = "-DHAVE_POSIX_MEMALIGN=1 -DZMQ_CACHELINE_SIZE=64"
+CXXFLAGS_aarch64_unknown_linux_gnu = "-DHAVE_POSIX_MEMALIGN=1 -DZMQ_CACHELINE_SIZE=64"
