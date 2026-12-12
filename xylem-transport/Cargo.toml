@@ -28,6 +28,9 @@ ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "8c4d178213af2601
 # AF_XDP sockets with an XDP steering program (the `host` feature: libbpf
 # and a BPF clang, from the flake's dev shell)
 ntcp-io-af-xdp = { git = "https://github.com/minhuw/ntcp", rev = "8c4d178213af2601b1e26964c7622033a8a5edf6", optional = true }
+# ConnectX ports through ntcp's own mlx5 DevX driver (the `native` feature:
+# rdma-core's libmlx5 and libibverbs, from the flake's dev shell)
+ntcp-io-mlx5 = { git = "https://github.com/minhuw/ntcp", rev = "8c4d178213af2601b1e26964c7622033a8a5edf6", optional = true }
 
 # Non-Linux: I/O multiplexing via mio (kqueue on macOS/BSD, IOCP on Windows)
 [target.'cfg(not(target_os = "linux"))'.dependencies]
@@ -41,6 +44,9 @@ ntcp-dpdk = ["ntcp", "ntcp-io-dpdk/static", "dep:cc", "dep:pkg-config"]
 # The ntcp transport over AF_XDP sockets (Linux only; needs libbpf and a BPF
 # clang)
 ntcp-af-xdp = ["ntcp", "dep:ntcp-io-af-xdp", "ntcp-io-af-xdp/host"]
+# The ntcp transport over ntcp's native mlx5 driver (Linux only; needs
+# rdma-core)
+ntcp-mlx5 = ["ntcp", "dep:ntcp-io-mlx5", "ntcp-io-mlx5/native", "dep:cc"]
 
 [dependencies.tracing]
 workspace = true

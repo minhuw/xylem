@@ -13,8 +13,10 @@
 //!
 //! `NtcpTunFactory` builds groups over an existing Linux TUN device,
 //! [`dpdk::NtcpDpdkFactory`] (`ntcp-dpdk` feature) over one queue pair of a
-//! DPDK port, and [`af_xdp::NtcpAfXdpFactory`] (`ntcp-af-xdp` feature) over
-//! an AF_XDP socket on one queue of a network interface. The `Network` is not
+//! DPDK port, [`af_xdp::NtcpAfXdpFactory`] (`ntcp-af-xdp` feature) over an
+//! AF_XDP socket on one queue of a network interface, and
+//! [`mlx5::NtcpMlx5Factory`] (`ntcp-mlx5` feature) over one queue pair of a
+//! ConnectX port driven by ntcp's own mlx5 driver. The `Network` is not
 //! `Send`: it is built by `create_group` on the calling (worker) thread and
 //! stays there.
 //!
@@ -32,7 +34,7 @@
 //! write to a full socket, and `close_all` warns if any did, or if received
 //! data was pruned, collapsed or dropped for memory.
 //!
-//! Received frames: on DPDK and AF_XDP, ntcp holds each received frame by
+//! Received frames: on DPDK, AF_XDP and mlx5, ntcp holds each received frame by
 //! reference until the data it carries is read, within the backend's frame
 //! budget F; past 3/4 F it copies arrivals and collapses held frames into
 //! copies, and `close_all` warns if it did. TUN copies every frame.
@@ -66,6 +68,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub mod af_xdp;
 #[cfg(feature = "ntcp-dpdk")]
 pub mod dpdk;
+#[cfg(feature = "ntcp-mlx5")]
+pub mod mlx5;
 
 /// Work done per category (received packets, transmitted packets, timers,
 /// reclaimed buffers) in one `Network::drive` call
@@ -141,6 +145,10 @@ fn ticks(duration: Duration) -> u64 {
 // =============================================================================
 // Packet backends
 // =============================================================================
+
+/// Reads the cumulative TX packets of a NIC port, keyed by port as
+/// [`NtcpBackend::nic_tx_packets`] keys them
+pub(crate) type NicTxReader = Box<dyn Fn() -> (u16, io::Result<u64>)>;
 
 /// A packet backend an ntcp group can run on
 pub trait NtcpBackend: PacketIo {
@@ -621,6 +629,10 @@ pub struct NtcpConnectionGroup<P: NtcpBackend> {
     tx_stamps: Vec<TxTimestampInfo>,
     /// Present once NIC timestamps are enabled
     nic: Option<NicClock>,
+    /// Reads the NIC port's TX packets in place of the backend's
+    /// [`NtcpBackend::nic_tx_packets`], for a backend whose queue does not
+    /// know its port's netdev (mlx5)
+    nic_tx_reader: Option<NicTxReader>,
     /// A push since the last drive left work for a drive (`more_work`)
     push_work: bool,
     /// The last drive left a frame waiting for backend room
@@ -706,6 +718,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             stamp_records: Vec::new(),
             tx_stamps: Vec::new(),
             nic: None,
+            nic_tx_reader: None,
             push_work: false,
             tx_blocked: false,
             last_tick: now,
@@ -769,6 +782,13 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         nic.next_sample = self.now().saturating_add(CALIBRATION_PERIOD);
         self.nic = Some(nic);
         Ok(())
+    }
+
+    /// Read the NIC port's TX packets with `read`
+    /// ([`ConnectionGroup::nic_tx_packets`]) rather than through the backend
+    #[cfg(any(test, feature = "ntcp-mlx5"))]
+    pub(crate) fn set_nic_tx_reader(&mut self, read: NicTxReader) {
+        self.nic_tx_reader = Some(read);
     }
 
     /// Set how long `add_connection` waits for the handshake
@@ -1891,10 +1911,14 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
 
     #[cold]
     fn nic_tx_packets(&self) -> Option<(u16, Option<u64>)> {
-        self.network.backend().nic_tx_packets().map(|(port, sample)| {
+        let sample = match &self.nic_tx_reader {
+            Some(read) => Some(read()),
+            None => self.network.backend().nic_tx_packets(),
+        };
+        sample.map(|(port, sample)| {
             let packets = sample.inspect_err(|e| {
                 if e.kind() != io::ErrorKind::Unsupported {
-                    tracing::warn!("ntcp DPDK: reading TX packets for port {port}: {e}");
+                    tracing::warn!("ntcp: reading the NIC's TX packets for port {port}: {e}");
                 }
             });
             (port, packets.ok())
@@ -3946,6 +3970,27 @@ mod tests {
         assert_eq!(group.nic_tx_packets(), Some((7, Some(1234))));
         assert_eq!(nic_reads.load(Ordering::Relaxed), 1);
         group.close_all().unwrap();
+    }
+
+    #[test]
+    fn a_factory_s_tx_packet_reader_replaces_the_backend_s() {
+        let (a, _b) = link();
+        let nic_reads = Arc::new(AtomicUsize::new(0));
+        let mut group =
+            NtcpConnectionGroup::new(network_config(CLIENT), NicWire(a, Arc::clone(&nic_reads)))
+                .unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        group.set_nic_tx_reader(Box::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            (0, Ok(99))
+        }));
+        assert_eq!(group.nic_tx_packets(), Some((0, Some(99))));
+        assert_eq!((reads.load(Ordering::Relaxed), nic_reads.load(Ordering::Relaxed)), (1, 0));
+        // A failed read keeps the port and leaves the count unavailable
+        group.set_nic_tx_reader(Box::new(|| (0, Err(io::Error::from_raw_os_error(libc::EIO)))));
+        assert_eq!(group.nic_tx_packets(), Some((0, None)));
+        assert_eq!(nic_reads.load(Ordering::Relaxed), 0);
     }
 
     #[test]

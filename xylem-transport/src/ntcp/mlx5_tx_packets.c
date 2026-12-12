@@ -9,7 +9,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifdef XYLEM_DPDK
 #include <rte_ethdev.h>
+#endif
 
 static int ethtool_get(int fd, struct ifreq *ifr, void *data)
 {
@@ -112,6 +114,24 @@ static int vport_stats(int fd, struct ifreq *ifr, const char *device, uint64_t *
     return rc;
 }
 
+// Called only by queue zero of a live port, for the mlx5_core netdev with
+// `ifindex` whose PCI address (ethtool bus_info) is `device`.
+int xylem_mlx5_netdev_tx_packets(unsigned int ifindex, const char *device, uint64_t *packets)
+{
+    struct ifreq ifr = {0};
+    if (!if_indextoname(ifindex, ifr.ifr_name))
+        return -errno;
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -errno;
+    int rc = vport_stats(fd, &ifr, device, packets);
+    if (rc == 0 && if_nametoindex(ifr.ifr_name) != ifindex)
+        rc = -ENODEV;
+    close(fd);
+    return rc;
+}
+
+#ifdef XYLEM_DPDK
 // Called only by queue zero of a live port. The PMD reports the netdev's
 // ifindex; verify the kernel driver and PCI identity before reading it.
 int xylem_mlx5_tx_packets(uint16_t port, uint64_t *packets)
@@ -127,15 +147,6 @@ int xylem_mlx5_tx_packets(uint16_t port, uint64_t *packets)
     rc = rte_eth_dev_get_name_by_port(port, device);
     if (rc != 0)
         return rc;
-    struct ifreq ifr = {0};
-    if (!if_indextoname(info.if_index, ifr.ifr_name))
-        return -errno;
-    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd < 0)
-        return -errno;
-    rc = vport_stats(fd, &ifr, device, packets);
-    if (rc == 0 && if_nametoindex(ifr.ifr_name) != info.if_index)
-        rc = -ENODEV;
-    close(fd);
-    return rc;
+    return xylem_mlx5_netdev_tx_packets(info.if_index, device, packets);
 }
+#endif

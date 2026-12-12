@@ -316,6 +316,11 @@
           "description": "AF_XDP sockets on a network interface (needs a build with the\n`ntcp-af-xdp` feature)",
           "type": "string",
           "const": "af_xdp"
+        },
+        {
+          "description": "A ConnectX port driven by ntcp's own mlx5 driver, without DPDK\n(needs a build with the `ntcp-mlx5` feature)",
+          "type": "string",
+          "const": "mlx5"
         }
       ]
     },
@@ -335,7 +340,7 @@
           ]
         },
         "backend": {
-          "description": "Packet backend: \"tun\" (an existing Linux TUN device per thread, in\n`endpoints`), \"dpdk\" (one DPDK port shared by the threads, in\n`[ntcp.dpdk]`) or \"af_xdp\" (AF_XDP sockets on one network interface,\nin `[ntcp.af_xdp]`)",
+          "description": "Packet backend: \"tun\" (an existing Linux TUN device per thread, in\n`endpoints`), \"dpdk\" (one DPDK port shared by the threads, in\n`[ntcp.dpdk]`), \"af_xdp\" (AF_XDP sockets on one network interface,\nin `[ntcp.af_xdp]`) or \"mlx5\" (one ConnectX port driven by ntcp's own\nmlx5 driver, shared by the threads, in `[ntcp.mlx5]`)",
           "$ref": "#/$defs/NtcpBackend",
           "default": "tun"
         },
@@ -366,8 +371,19 @@
             "$ref": "#/$defs/NtcpEndpoint"
           }
         },
+        "mlx5": {
+          "description": "Backend \"mlx5\": the port and the threads' addresses (ignored by the\nother backends)",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NtcpMlx5"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "mtu": {
-          "description": "IP MTU of every endpoint's link. ntcp sends and offers TCP segments of\nthe MTU less 40 bytes (8960 at MTU 9000). With backend \"dpdk\" an\nmbuf holds a whole frame, never with RX scatter: its data room is the\nMTU and the port's L2 overhead in whole KiB (9216 bytes at MTU 9000),\nand each queue then takes about 163 MB of hugepage memory at 16383\nmbufs (45 MB at MTU 1500); xylem refuses to start a port whose memory\nthe hugepages free on its NUMA node cannot hold",
+          "description": "IP MTU of every endpoint's link. ntcp sends and offers TCP segments of\nthe MTU less 40 bytes (8960 at MTU 9000). With backend \"dpdk\" an\nmbuf holds a whole frame, never with RX scatter: its data room is the\nMTU and the port's L2 overhead in whole KiB (9216 bytes at MTU 9000),\nand each queue then takes about 163 MB of hugepage memory at 16383\nmbufs (45 MB at MTU 1500); xylem refuses to start a port whose memory\nthe hugepages free on its NUMA node cannot hold. With backend \"mlx5\"\nthe netdev must have this MTU, and each RX buffer holds a whole frame\n(9024 bytes at MTU 9000)",
           "type": "integer",
           "format": "uint32",
           "default": 1500,
@@ -449,6 +465,64 @@
       "required": [
         "ifname",
         "local_ip"
+      ]
+    },
+    "NtcpMlx5": {
+      "description": "The ConnectX port of backend \"mlx5\"\n\nntcp's own mlx5 driver opens the port through rdma-core (DevX), without\nDPDK. Each worker thread that runs ntcp traffic groups gets one queue\npair of the port and its own IPv4 address, steered to its queue by a\nflow rule. The threads share one ARP table. The port is isolated: only\nthe threads' IPv4 traffic and all ARP frames reach xylem, and the\nkernel keeps the rest of the device's traffic (its own addresses keep\nworking, though the kernel sees no ARP while xylem runs). The port reads\nthe netdev's MTU, which must be `ntcp.mtu`, and its link must be up.",
+      "type": "object",
+      "properties": {
+        "device": {
+          "description": "The port: its netdev name (e.g. \"data1\"), PCI address (e.g.\n\"0000:3b:00.0\") or RDMA device name (e.g. \"mlx5_0\")",
+          "type": "string"
+        },
+        "gateway": {
+          "description": "Router for destinations outside that network",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "ipv4"
+        },
+        "local_ips": {
+          "description": "ntcp's own IPv4 address for each worker thread that runs ntcp traffic\ngroups, in ascending thread-id order; not the kernel's addresses",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "ipv4"
+          }
+        },
+        "prefix_len": {
+          "description": "Prefix length of the on-link network of `local_ips`",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "rx_buf_size": {
+          "description": "Bytes of each RX buffer, a multiple of 64 that holds a frame of\n`ntcp.mtu` plus 18 bytes (when unset: that frame rounded up to 64\nbytes, 9024 at MTU 9000, and 2048 at least). ntcp receives each frame\ninto one buffer",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 64
+        },
+        "rx_buffers_per_queue": {
+          "description": "RX buffers of each queue, more than its 1024 RX descriptors (ntcp's\ndefault when unset: 16384), allocated whole when the queue attaches:\n148 MB a queue at 16384 buffers of 9024 bytes (MTU 9000)",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1025
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "device",
+        "local_ips",
+        "prefix_len"
       ]
     },
     "NtcpXdpMode": {

@@ -61,6 +61,9 @@ ntcp-dpdk = ["ntcp", "xylem-transport/ntcp-dpdk", "dep:ntcp-native", "dep:ntcp-i
 # ntcp over AF_XDP sockets (Linux only; needs the nix dev shell's libbpf and
 # BPF clang)
 ntcp-af-xdp = ["ntcp", "xylem-transport/ntcp-af-xdp"]
+# ntcp over ntcp's native mlx5 (ConnectX DevX) driver (Linux only; needs the
+# nix dev shell's rdma-core)
+ntcp-mlx5 = ["ntcp", "xylem-transport/ntcp-mlx5"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -760,6 +760,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ntcp-io-mlx5"
+version = "0.0.1"
+source = "git+https://github.com/minhuw/ntcp?rev=8c4d178213af2601b1e26964c7622033a8a5edf6#8c4d178213af2601b1e26964c7622033a8a5edf6"
+dependencies = [
+ "cc",
+ "libc",
+ "ntcp-io",
+ "pkg-config",
+]
+
+[[package]]
 name = "ntcp-io-tun"
 version = "0.0.1"
 source = "git+https://github.com/minhuw/ntcp?rev=8c4d178213af2601b1e26964c7622033a8a5edf6#8c4d178213af2601b1e26964c7622033a8a5edf6"
@@ -1889,6 +1900,7 @@ dependencies = [
  "ntcp-io",
  "ntcp-io-af-xdp",
  "ntcp-io-dpdk",
+ "ntcp-io-mlx5",
  "ntcp-io-tun",
  "ntcp-native",
  "pkg-config",

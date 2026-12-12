@@ -16,6 +16,7 @@ fn load(profile: &str, dir: &Path) -> anyhow::Result<Option<ProfileConfig>> {
     let built = match config.ntcp.as_ref().map(|ntcp| &ntcp.backend) {
         Some(NtcpBackend::Dpdk) => ntcp::SUPPORTED_DPDK,
         Some(NtcpBackend::AfXdp) => ntcp::SUPPORTED_AF_XDP,
+        Some(NtcpBackend::Mlx5) => ntcp::SUPPORTED_MLX5,
         _ => ntcp::SUPPORTED || config.traffic_groups.iter().all(|g| g.transport != "ntcp"),
     };
     if !built {

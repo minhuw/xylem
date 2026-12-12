@@ -11,8 +11,9 @@
 //! - **UDP**: Non-blocking UDP sockets
 //! - **Unix**: Unix domain sockets (Unix only)
 //! - **ntcp**: User-space TCP over a packet backend: a Linux TUN device
-//!   (Linux only, `ntcp` feature), a DPDK port (`ntcp-dpdk` feature) or
-//!   AF_XDP sockets (`ntcp-af-xdp` feature)
+//!   (Linux only, `ntcp` feature), a DPDK port (`ntcp-dpdk` feature),
+//!   AF_XDP sockets (`ntcp-af-xdp` feature) or a ConnectX port driven by
+//!   ntcp's own mlx5 driver (`ntcp-mlx5` feature)
 //!
 //! ## Kernel Timestamping (Linux only)
 //!
@@ -664,6 +665,8 @@ pub use ntcp::af_xdp::{
 };
 #[cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
 pub use ntcp::dpdk::{NtcpDpdkConfig, NtcpDpdkFactory, NtcpDpdkMember, NtcpDpdkPort};
+#[cfg(all(target_os = "linux", feature = "ntcp-mlx5"))]
+pub use ntcp::mlx5::{NtcpMlx5Config, NtcpMlx5Factory, NtcpMlx5Member, NtcpMlx5Port};
 #[cfg(all(target_os = "linux", feature = "ntcp"))]
 pub use ntcp::{NtcpBackend, NtcpConnectionGroup, NtcpTunFactory};
 pub use tcp::{TcpConnectionGroup, TcpTransportFactory};

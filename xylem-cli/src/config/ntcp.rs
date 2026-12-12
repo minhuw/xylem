@@ -23,6 +23,20 @@ pub const SUPPORTED_DPDK: bool = cfg!(all(target_os = "linux", feature = "ntcp-d
 /// Whether this build can run the ntcp transport's AF_XDP backend
 pub const SUPPORTED_AF_XDP: bool = cfg!(all(target_os = "linux", feature = "ntcp-af-xdp"));
 
+/// Whether this build can run the ntcp transport's mlx5 backend
+pub const SUPPORTED_MLX5: bool = cfg!(all(target_os = "linux", feature = "ntcp-mlx5"));
+
+/// ntcp's mlx5 RX descriptors of each queue, which xylem leaves at ntcp's
+/// default
+pub const MLX5_DEFAULT_RX_DESC: u16 = 1024;
+
+/// ntcp's mlx5 RX buffers of each queue unless `rx_buffers_per_queue` is set
+pub const MLX5_DEFAULT_RX_BUFFERS: u32 = 16384;
+
+/// What an mlx5 RX buffer holds beyond the MTU: the Ethernet header and one
+/// VLAN tag
+pub const MLX5_FRAME_OVERHEAD: u32 = 18;
+
 /// User-space TCP (ntcp) settings, required when a traffic group uses
 /// `transport = "ntcp"`
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -30,8 +44,9 @@ pub const SUPPORTED_AF_XDP: bool = cfg!(all(target_os = "linux", feature = "ntcp
 pub struct NtcpConfig {
     /// Packet backend: "tun" (an existing Linux TUN device per thread, in
     /// `endpoints`), "dpdk" (one DPDK port shared by the threads, in
-    /// `[ntcp.dpdk]`) or "af_xdp" (AF_XDP sockets on one network interface,
-    /// in `[ntcp.af_xdp]`)
+    /// `[ntcp.dpdk]`), "af_xdp" (AF_XDP sockets on one network interface,
+    /// in `[ntcp.af_xdp]`) or "mlx5" (one ConnectX port driven by ntcp's own
+    /// mlx5 driver, shared by the threads, in `[ntcp.mlx5]`)
     #[serde(default)]
     pub backend: NtcpBackend,
     /// IP MTU of every endpoint's link. ntcp sends and offers TCP segments of
@@ -40,7 +55,9 @@ pub struct NtcpConfig {
     /// MTU and the port's L2 overhead in whole KiB (9216 bytes at MTU 9000),
     /// and each queue then takes about 163 MB of hugepage memory at 16383
     /// mbufs (45 MB at MTU 1500); xylem refuses to start a port whose memory
-    /// the hugepages free on its NUMA node cannot hold
+    /// the hugepages free on its NUMA node cannot hold. With backend "mlx5"
+    /// the netdev must have this MTU, and each RX buffer holds a whole frame
+    /// (9024 bytes at MTU 9000)
     #[serde(default = "default_mtu")]
     pub mtu: u32,
     /// Interval in milliseconds for logging cumulative network counters during polling.
@@ -59,6 +76,10 @@ pub struct NtcpConfig {
     /// the other backends)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub af_xdp: Option<NtcpAfXdp>,
+    /// Backend "mlx5": the port and the threads' addresses (ignored by the
+    /// other backends)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mlx5: Option<NtcpMlx5>,
 }
 
 /// Packet backend of the ntcp transport
@@ -74,6 +95,9 @@ pub enum NtcpBackend {
     /// `ntcp-af-xdp` feature)
     #[serde(rename = "af_xdp")]
     AfXdp,
+    /// A ConnectX port driven by ntcp's own mlx5 driver, without DPDK
+    /// (needs a build with the `ntcp-mlx5` feature)
+    Mlx5,
 }
 
 /// The device and address one worker thread's ntcp stack uses
@@ -147,6 +171,45 @@ pub struct NtcpAfXdp {
     /// Router for destinations outside that network
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<Ipv4Addr>,
+}
+
+/// The ConnectX port of backend "mlx5"
+///
+/// ntcp's own mlx5 driver opens the port through rdma-core (DevX), without
+/// DPDK. Each worker thread that runs ntcp traffic groups gets one queue
+/// pair of the port and its own IPv4 address, steered to its queue by a
+/// flow rule. The threads share one ARP table. The port is isolated: only
+/// the threads' IPv4 traffic and all ARP frames reach xylem, and the
+/// kernel keeps the rest of the device's traffic (its own addresses keep
+/// working, though the kernel sees no ARP while xylem runs). The port reads
+/// the netdev's MTU, which must be `ntcp.mtu`, and its link must be up.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NtcpMlx5 {
+    /// The port: its netdev name (e.g. "data1"), PCI address (e.g.
+    /// "0000:3b:00.0") or RDMA device name (e.g. "mlx5_0")
+    pub device: String,
+    /// ntcp's own IPv4 address for each worker thread that runs ntcp traffic
+    /// groups, in ascending thread-id order; not the kernel's addresses
+    pub local_ips: Vec<Ipv4Addr>,
+    /// Prefix length of the on-link network of `local_ips`
+    pub prefix_len: u8,
+    /// Router for destinations outside that network
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<Ipv4Addr>,
+    /// RX buffers of each queue, more than its 1024 RX descriptors (ntcp's
+    /// default when unset: 16384), allocated whole when the queue attaches:
+    /// 148 MB a queue at 16384 buffers of 9024 bytes (MTU 9000)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1025))]
+    pub rx_buffers_per_queue: Option<u32>,
+    /// Bytes of each RX buffer, a multiple of 64 that holds a frame of
+    /// `ntcp.mtu` plus 18 bytes (when unset: that frame rounded up to 64
+    /// bytes, 9024 at MTU 9000, and 2048 at least). ntcp receives each frame
+    /// into one buffer
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 64))]
+    pub rx_buf_size: Option<u16>,
 }
 
 /// How the AF_XDP backend attaches its XDP program
@@ -230,6 +293,7 @@ pub fn validate(config: Option<&NtcpConfig>, groups: &[TrafficGroupConfig]) -> R
         NtcpBackend::Tun => validate_tun(config, &threads)?,
         NtcpBackend::Dpdk => validate_dpdk(config, &threads)?,
         NtcpBackend::AfXdp => validate_af_xdp(config, &threads)?,
+        NtcpBackend::Mlx5 => validate_mlx5(config, &threads)?,
     }
     for (i, group) in groups.iter().enumerate() {
         if group.transport == TRANSPORT
@@ -338,6 +402,55 @@ fn validate_af_xdp(config: &NtcpConfig, threads: &[usize]) -> Result<()> {
         bail!("ntcp.af_xdp.ifname {:?} is not a network interface name", ifname);
     }
     validate_addresses("af_xdp", &af_xdp.local_ips, af_xdp.prefix_len, af_xdp.gateway, threads)
+}
+
+fn validate_mlx5(config: &NtcpConfig, threads: &[usize]) -> Result<()> {
+    let Some(mlx5) = &config.mlx5 else {
+        bail!(
+            "ntcp.backend = \"mlx5\" needs an [ntcp.mlx5] section with the port's device, \
+             local_ips and prefix_len"
+        );
+    };
+    if !threads.is_empty() && !SUPPORTED_MLX5 {
+        bail!(
+            "ntcp.backend = \"mlx5\", but xylem was built without ntcp's mlx5 driver; rebuild \
+             on Linux with `--features ntcp-mlx5` in the nix dev shell"
+        );
+    }
+    let device = &mlx5.device;
+    if device.trim().is_empty() || device.contains('\0') {
+        bail!("ntcp.mlx5.device {:?} names no netdev, PCI address or RDMA device", device);
+    }
+    let frame = config.mtu + MLX5_FRAME_OVERHEAD;
+    let longest = u32::from(u16::MAX) / 64 * 64;
+    if frame > longest {
+        bail!(
+            "ntcp.mtu {} makes {frame}-byte frames, longer than the longest RX buffer of ntcp's \
+             mlx5 driver ({longest} bytes), which receives each frame into one buffer; lower \
+             ntcp.mtu",
+            config.mtu
+        );
+    }
+    if let Some(buffers) = mlx5.rx_buffers_per_queue {
+        if buffers <= u32::from(MLX5_DEFAULT_RX_DESC) {
+            bail!(
+                "ntcp.mlx5.rx_buffers_per_queue must be more than the queue's \
+                 {MLX5_DEFAULT_RX_DESC} RX descriptors, got {buffers}; leave it out for ntcp's \
+                 default ({MLX5_DEFAULT_RX_BUFFERS})"
+            );
+        }
+    }
+    if let Some(size) = mlx5.rx_buf_size {
+        if u32::from(size) < frame || size % 64 != 0 {
+            bail!(
+                "ntcp.mlx5.rx_buf_size {size} must be a multiple of 64 and hold a {frame}-byte \
+                 frame of ntcp.mtu {}: ntcp's mlx5 driver receives each frame into one buffer; \
+                 leave it out to size it for the MTU",
+                config.mtu
+            );
+        }
+    }
+    validate_addresses("mlx5", &mlx5.local_ips, mlx5.prefix_len, mlx5.gateway, threads)
 }
 
 /// Check the IPv4 addresses of a backend with one address per thread on one
@@ -561,7 +674,158 @@ prefix_len = 24
     fn both_backends() -> String {
         let dpdk = DPDK.split_once("[ntcp.dpdk]").unwrap().1;
         let af_xdp = AF_XDP.split_once("[ntcp.af_xdp]").unwrap().1;
-        format!("{TWO_ENDPOINTS}\n[ntcp.dpdk]{dpdk}\n[ntcp.af_xdp]{af_xdp}")
+        let mlx5 = MLX5.split_once("[ntcp.mlx5]").unwrap().1;
+        format!("{TWO_ENDPOINTS}\n[ntcp.dpdk]{dpdk}\n[ntcp.af_xdp]{af_xdp}\n[ntcp.mlx5]{mlx5}")
+    }
+
+    const MLX5: &str = r#"
+[ntcp]
+backend = "mlx5"
+mtu = 9000
+
+[ntcp.mlx5]
+device = "data1"
+local_ips = ["10.80.0.30", "10.80.0.31"]
+prefix_len = 24
+"#;
+
+    #[test]
+    fn mlx5_section_parses_with_ntcp_s_defaults_unset() {
+        let config = profile(&[("tcp", "[0]")], MLX5);
+        let ntcp = config.ntcp.unwrap();
+        assert_eq!(ntcp.backend, super::NtcpBackend::Mlx5);
+        assert_eq!(ntcp.mtu, 9000);
+        let mlx5 = ntcp.mlx5.unwrap();
+        assert_eq!(mlx5.device, "data1");
+        assert_eq!(mlx5.local_ips[1].to_string(), "10.80.0.31");
+        assert_eq!((mlx5.prefix_len, mlx5.gateway), (24, None));
+        assert_eq!((mlx5.rx_buffers_per_queue, mlx5.rx_buf_size), (None, None));
+        profile(&[("tcp", "[0]")], MLX5).validate().unwrap();
+
+        let sized = MLX5.replace(
+            "prefix_len = 24",
+            "prefix_len = 24\ngateway = \"10.80.0.1\"\nrx_buffers_per_queue = 4096\n\
+             rx_buf_size = 9088",
+        );
+        let mut config = profile(&[("tcp", "[0]")], &sized);
+        config.validate().unwrap();
+        let mlx5 = config.ntcp.unwrap().mlx5.unwrap();
+        assert_eq!(mlx5.gateway.unwrap().to_string(), "10.80.0.1");
+        assert_eq!((mlx5.rx_buffers_per_queue, mlx5.rx_buf_size), (Some(4096), Some(9088)));
+        // A PCI address or an RDMA device name select the port too
+        for device in ["0000:3b:00.0", "mlx5_0"] {
+            let section = MLX5.replace("\"data1\"", &format!("\"{device}\""));
+            profile(&[("tcp", "[0]")], &section).validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn mlx5_section_takes_no_unknown_keys_or_out_of_range_values() {
+        let section =
+            "backend = \"mlx5\"\n[mlx5]\ndevice = \"d\"\nlocal_ips = []\nprefix_len = 24\n";
+        assert!(toml::from_str::<super::NtcpConfig>(section).is_ok());
+        // Isolation, the RX ring and the TX chunks are the backend's, not the
+        // profile's
+        for extra in
+            ["isolate = false", "rx_desc = 1024", "tx_chunks_per_queue = 256", "queues = 2"]
+        {
+            let error =
+                toml::from_str::<super::NtcpConfig>(&format!("{section}{extra}\n")).unwrap_err();
+            assert!(error.to_string().contains("unknown field"), "{extra}: {error}");
+        }
+        for (key, value) in [
+            ("rx_buf_size", "65536"),
+            ("rx_buffers_per_queue", "-1"),
+            ("rx_buffers_per_queue", "\"4096\""),
+        ] {
+            let error = toml::from_str::<super::NtcpConfig>(&format!("{section}{key} = {value}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(key), "{key} = {value}: {error}");
+        }
+        for missing in ["device = \"d\"\n", "local_ips = []\n", "prefix_len = 24\n"] {
+            let error = toml::from_str::<super::NtcpConfig>(&section.replace(missing, ""))
+                .unwrap_err()
+                .to_string();
+            let key = missing.split(' ').next().unwrap();
+            assert!(error.contains(&format!("missing field `{key}`")), "{error}");
+        }
+    }
+
+    #[test]
+    fn mlx5_backend_needs_its_section() {
+        let message = error(&[("tcp", "[0]")], "[ntcp]\nbackend = \"mlx5\"\n");
+        assert!(message.contains("needs an [ntcp.mlx5] section"), "{message}");
+    }
+
+    #[test]
+    fn mlx5_values_are_checked_naming_their_keys() {
+        let tcp = [("tcp", "[0]")];
+        for (from, to, expected) in [
+            ("device = \"data1\"", "device = \" \"", "ntcp.mlx5.device \" \" names no netdev"),
+            ("prefix_len = 24", "prefix_len = 0", "ntcp.mlx5.prefix_len must be between"),
+            ("\"10.80.0.31\"", "\"10.80.0.30\"", "ntcp.mlx5.local_ips[1] 10.80.0.30 is used"),
+            (
+                "\"10.80.0.31\"",
+                "\"255.255.255.255\"",
+                "ntcp.mlx5.local_ips[1] must be a unicast",
+            ),
+            (
+                "prefix_len = 24",
+                "prefix_len = 24\ngateway = \"10.81.0.1\"",
+                "ntcp.mlx5.gateway 10.81.0.1",
+            ),
+            (
+                "prefix_len = 24",
+                "prefix_len = 24\nrx_buffers_per_queue = 1024",
+                "ntcp.mlx5.rx_buffers_per_queue must be more than the queue's 1024 RX descriptors, \
+                 got 1024",
+            ),
+            (
+                "prefix_len = 24",
+                "prefix_len = 24\nrx_buffers_per_queue = 2",
+                "more than the queue's 1024 RX descriptors, got 2",
+            ),
+            (
+                "prefix_len = 24",
+                "prefix_len = 24\nrx_buf_size = 9018",
+                "ntcp.mlx5.rx_buf_size 9018 must be a multiple of 64 and hold a 9018-byte frame",
+            ),
+            (
+                "prefix_len = 24",
+                "prefix_len = 24\nrx_buf_size = 8960",
+                "ntcp.mlx5.rx_buf_size 8960 must be",
+            ),
+            ("mtu = 9000", "mtu = 65455", "ntcp.mtu 65455 makes 65473-byte frames"),
+        ] {
+            let message = error(&tcp, &MLX5.replace(from, to));
+            assert!(message.contains(expected), "{to}: {message}");
+        }
+        for ok in [
+            "prefix_len = 24\nrx_buffers_per_queue = 1025",
+            "prefix_len = 24\nrx_buf_size = 9024",
+            "prefix_len = 24\nrx_buffers_per_queue = 65536",
+        ] {
+            profile(&tcp, &MLX5.replace("prefix_len = 24", ok)).validate().unwrap();
+        }
+        // The longest frame an RX buffer holds, 65472 bytes
+        profile(&tcp, &MLX5.replace("mtu = 9000", "mtu = 65454")).validate().unwrap();
+        // The buffer follows the MTU
+        let message = error(
+            &tcp,
+            &MLX5
+                .replace("mtu = 9000", "mtu = 1500")
+                .replace("prefix_len = 24", "prefix_len = 24\nrx_buf_size = 1472"),
+        );
+        assert!(message.contains("hold a 1518-byte frame of ntcp.mtu 1500"), "{message}");
+        profile(
+            &tcp,
+            &MLX5
+                .replace("mtu = 9000", "mtu = 1500")
+                .replace("prefix_len = 24", "prefix_len = 24\nrx_buf_size = 1536"),
+        )
+        .validate()
+        .unwrap();
     }
 
     #[test]
@@ -732,6 +996,30 @@ endpoints = [
         let message =
             format!("{:#}", timestamped("[2, 3]", "\"nic\"", AF_XDP).validate().unwrap_err());
         assert!(message.contains("needs ntcp.backend = \"dpdk\""), "{message}");
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ntcp-mlx5"))]
+    #[test]
+    fn valid_mlx5_profile_passes_and_takes_no_nic_timestamps() {
+        profile(&[("ntcp", "[2, 3]")], MLX5).validate().unwrap();
+        let both = both_backends().replace("backend = \"tun\"", "backend = \"mlx5\"");
+        profile(&[("ntcp", "[2, 3]")], &both).validate().unwrap();
+        let message = error(&[("ntcp", "[2]")], MLX5);
+        assert!(message.contains("ntcp.mlx5.local_ips has 2 entries but 1 threads"), "{message}");
+        // The DPDK backend's alone
+        let message =
+            format!("{:#}", timestamped("[2, 3]", "\"nic\"", MLX5).validate().unwrap_err());
+        assert!(message.contains("sets timestamps = \"nic\""), "{message}");
+        assert!(message.contains("needs ntcp.backend = \"dpdk\""), "{message}");
+        timestamped("[2, 3]", "\"user\"", MLX5).validate().unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ntcp", not(feature = "ntcp-mlx5")))]
+    #[test]
+    fn mlx5_backend_needs_the_feature() {
+        let message = error(&[("ntcp", "[2, 3]")], MLX5);
+        assert!(message.contains("built without ntcp's mlx5 driver"), "{message}");
+        assert!(message.contains("--features ntcp-mlx5"), "{message}");
     }
 
     #[cfg(all(target_os = "linux", feature = "ntcp", not(feature = "ntcp-af-xdp")))]

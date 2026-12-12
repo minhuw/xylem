@@ -68,8 +68,9 @@
         };
 
         # The DPDK and the libraries that `pkg-config --static libdpdk` names,
-        # for the `ntcp-dpdk` feature. ntcp builds it for x86_64-linux only, so
-        # `--all-features` builds need that system.
+        # for the `ntcp-dpdk` feature; rdma-core also serves the `ntcp-mlx5`
+        # feature (libmlx5, libibverbs). ntcp builds it for x86_64-linux only,
+        # so `--all-features` builds need that system.
         dpdkInputs = pkgs.lib.optionals (system == "x86_64-linux") [
           ntcpDpdk
           pkgs.rdma-core
@@ -288,8 +289,10 @@
         packages = {
           default = rustPlatform.buildRustPackage commonPackage;
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          # Both ConnectX client paths in one binary: the profile's
+          # `ntcp.backend` picks DPDK's mlx5 PMD or ntcp's own mlx5 driver
           ntcp-dpdk = rustPlatform.buildRustPackage (commonPackage // {
-            buildFeatures = [ "xylem-cli/evalsync" "xylem-cli/ntcp-dpdk" ];
+            buildFeatures = [ "xylem-cli/evalsync" "xylem-cli/ntcp-dpdk" "xylem-cli/ntcp-mlx5" ];
             buildInputs = buildInputs ++ dpdkInputs;
           });
         };

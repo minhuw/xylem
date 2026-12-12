@@ -1,6 +1,6 @@
 # ntcp (User-Space TCP)
 
-The `ntcp` transport runs TCP in user space with [ntcp](https://github.com/minhuw/ntcp), a caller-driven TCP/IP stack, instead of the kernel's TCP. Each worker thread runs its own ntcp stack, which sends and receives packets through a packet backend: a Linux TUN device (raw IP packets), a DPDK port, or AF_XDP sockets on a network interface (Ethernet frames, with ARP).
+The `ntcp` transport runs TCP in user space with [ntcp](https://github.com/minhuw/ntcp), a caller-driven TCP/IP stack, instead of the kernel's TCP. Each worker thread runs its own ntcp stack, which sends and receives packets through a packet backend: a Linux TUN device (raw IP packets), a DPDK port, AF_XDP sockets on a network interface, or a ConnectX port driven by ntcp's own mlx5 driver (Ethernet frames, with ARP).
 
 The target server sees an ordinary TCP client. Only the client side changes, so you can compare the kernel stack with a user-space stack against the same server.
 
@@ -26,7 +26,15 @@ The AF_XDP backend needs the `ntcp-af-xdp` feature. It links libbpf and compiles
 nix develop --command cargo build --release --features xylem-cli/ntcp-af-xdp
 ```
 
-A build without the feature rejects `transport = "ntcp"` (or `backend = "dpdk"` or `"af_xdp"`) with an error saying that xylem was built without that support.
+The mlx5 backend needs the `ntcp-mlx5` feature. It links rdma-core's libmlx5 and libibverbs, which the nix dev shell provides:
+
+```bash
+nix develop --command cargo build --release --features xylem-cli/ntcp-mlx5
+```
+
+The DPDK and mlx5 backends link into one binary: the flake's `ntcp-dpdk` package (`nix build .#ntcp-dpdk`) has both, and the profile's `backend` picks one.
+
+A build without the feature rejects `transport = "ntcp"` (or `backend = "dpdk"`, `"af_xdp"` or `"mlx5"`) with an error saying that xylem was built without that support.
 
 ## TUN setup
 
@@ -92,6 +100,21 @@ The AF_XDP backend shares a network interface with the kernel. xylem attaches an
 - **Cleanup.** xylem removes the program, its addresses and its rules when the run ends.
 - **Timestamps.** Copy mode, user-space timestamps only: no NIC timestamps, so `timestamps` must be `"user"`.
 
+## mlx5 setup
+
+The mlx5 backend drives one NVIDIA/Mellanox ConnectX port (ConnectX-5, ConnectX-6 Dx, ConnectX-7) with ntcp's own driver, ntcp-io-mlx5, which programs the NIC through rdma-core's DevX interface without DPDK. Each worker thread that runs ntcp traffic gets one queue pair of the port and its own IPv4 address, which a flow rule steers to its queue. ARP goes to the first thread's queue, and the threads share one ARP table. The same ntcp TCP code runs over it as over DPDK, so a run on each backend against the same server compares the two I/O paths.
+
+- **The device.** The port stays bound to `mlx5_core` and needs `ib_uverbs` and `mlx5_ib` loaded. Name it by its netdev (`data1`), PCI address (`0000:ca:00.0`) or RDMA device (`mlx5_0`). xylem fails at start, naming `ntcp.mlx5.device`, if no RDMA device or netdev answers to it, or if the netdev's link is not up.
+- **Privileges.** Run xylem as root, or with `CAP_NET_RAW`, without which the NIC refuses to create the port's transmit objects.
+- **MTU.** The driver reads the netdev's MTU and does not set it, so set it beforehand (`ip link set data1 mtu 9000`). xylem refuses to start, naming `ntcp.mtu` and the netdev's MTU, unless the two are equal.
+- **The port is isolated.** Only the IPv4 traffic addressed to ntcp's addresses, and every ARP frame, reach xylem. The kernel keeps the rest of the device's traffic: its own addresses, IPv6, LLDP. But the kernel sees no ARP on the netdev while xylem runs, so its own address there stops answering ARP. Keep management traffic on another interface. Unlike the DPDK backend, frames addressed to nobody never reach ntcp, so they do not count in its `discarded` counters. xylem fails at start, naming the key, if the NIC refuses the flow rule of an address (`ntcp.mlx5.local_ips[i]`) or the ARP rule (`ntcp.mlx5.device`).
+- **Received buffers.** The receive queue posts one buffer per frame and never scatters a frame over several, so each buffer holds a whole frame of the MTU: by default the MTU plus 18 bytes of Ethernet header and VLAN tag, rounded up to 64 bytes and at least 2048. That gives 2048 bytes at MTU 1500 and 9024 at MTU 9000. ntcp holds each received buffer by reference until its data is read, up to a frame budget per queue, and copies arrivals past ¾ of it, as on DPDK. xylem logs each queue's budget when its thread attaches the queue.
+- **Memory.** Each queue allocates its buffers when its thread attaches it, from 2 MiB hugepages where it can get them, else from ordinary memory with transparent huge pages. No hugepage reservation is needed. That memory is `rx_buffers_per_queue` × `rx_buf_size`: 33.6 MB at MTU 1500 and 147.8 MB at MTU 9000 with the default 16384 buffers. To that add 4 MiB of TX chunks and the TX bounce buffers (256 of the MTU plus 64 bytes, rounded up to 64). With 16 threads at MTU 9000 that is about 2.5 GB. xylem logs the total at start.
+- **TX chunks.** ntcp copies written data into 64 KiB chunks registered with the NIC, held until the peer acknowledges it. Each queue has 64 of them, 4 MiB of written data in flight, the number the DPDK backend's queue recycles. Unlike DPDK's, the pool does not grow: a write that finds every chunk in flight waits like a write to a full socket.
+- **Counters.** As on DPDK, the first thread reads the netdev's vport TX packets (ethtool `tx_vport_unicast_packets`, `_multicast_` and `_broadcast_`) outside the measured window, and reports them as `dpdk_port_id` 0 and `dpdk_port_tx_packets` (see [TCP fast-path counters](#tcp-fast-path-counters)). xylem reads them once at start and refuses a netdev they cannot be read from. At the pinned ntcp revision the driver counts no receive drops. Its device counters are unsupported, so no thread reports `rx_missed` or `rx_nombuf`, and the measurement window's check of the client NIC's receive drops has nothing to read. xylem logs that once at start, and each thread's stack logs at close that its device counters are unread.
+- **Timestamps.** User-space timestamps only, as with AF_XDP: `timestamps = "nic"` needs the DPDK backend.
+- **CPUs.** xylem pins worker thread N to CPU N and attaches the thread's queue after pinning it, so its buffers come from the thread's NUMA node. Busy-polling keeps each ntcp thread's CPU at 100%.
+
 ## Configuration
 
 Set `transport = "ntcp"` in the traffic groups and add a top-level `[ntcp]` section. With the TUN backend:
@@ -153,9 +176,25 @@ local_ips = ["10.80.0.20", "10.80.0.21"]
 prefix_len = 24
 ```
 
+With the mlx5 backend, the `[ntcp]` section is:
+
+```toml
+[ntcp]
+backend = "mlx5"
+mtu = 9000                     # the netdev's MTU
+
+[ntcp.mlx5]
+device = "0000:ca:00.0"        # or the netdev ("data1") or RDMA device ("mlx5_0")
+local_ips = ["10.80.0.30", "10.80.0.31"]   # thread 2, thread 3
+prefix_len = 24
+# gateway = "10.80.0.254"
+# rx_buffers_per_queue = 16384 # ntcp's default when left out
+# rx_buf_size = 9024           # sized for the MTU when left out
+```
+
 | Field | Description |
 |-------|-------------|
-| `backend` | Packet backend: `"tun"` (default), an existing Linux TUN device without packet information headers per thread; or `"dpdk"`, one DPDK port shared by the threads. |
+| `backend` | Packet backend: `"tun"` (default), an existing Linux TUN device without packet information headers per thread; `"dpdk"`, one DPDK port shared by the threads; `"af_xdp"`, AF_XDP sockets on one interface; or `"mlx5"`, one ConnectX port driven by ntcp's own mlx5 driver, shared by the threads. |
 | `mtu` | IP MTU that ntcp uses on every link, 68 to 65535. Match the device's MTU. ntcp offers and sends TCP segments of the MTU less 40 bytes (8960 at MTU 9000, 8948 bytes of data with the timestamp option). DPDK: each mbuf holds a whole frame, a data room of 9216 bytes at MTU 9000, and each queue takes about 163 MB of hugepage memory with the default pool (45 MB at MTU 1500), see [hugepage memory](#hugepage-memory). |
 | `counters_interval_ms` | Minimum time in milliseconds between `ntcp_counters` log lines per worker. Use `1000` for one second or `0` to disable. When omitted, `XYLEM_NTCP_COUNTERS=1` selects one second. Logging is off by default. |
 | `endpoints` | TUN: one `{ ifname, local_ip }` per worker thread that runs ntcp traffic groups. They map to those threads in ascending thread-ID order: with `threads = [4, 2]`, the first endpoint goes to thread 2 and the second to thread 4. |
@@ -170,6 +209,10 @@ prefix_len = 24
 | `af_xdp.ifname` | AF_XDP: the network interface. |
 | `af_xdp.mode` | `"native"` (default) or `"generic"` XDP. |
 | `af_xdp.local_ips`, `af_xdp.prefix_len`, `af_xdp.gateway` | As for DPDK: one address per ntcp thread, the on-link prefix and an optional router. |
+| `mlx5.device` | mlx5 (required): the port's netdev name, PCI address or RDMA device name. |
+| `mlx5.local_ips`, `mlx5.prefix_len`, `mlx5.gateway` | As for DPDK (`local_ips` and `prefix_len` required, `gateway` optional): one address per ntcp thread, the on-link prefix and an optional router. |
+| `mlx5.rx_buffers_per_queue` | RX buffers of each queue (optional; ntcp's default, 16384, when left out), more than the queue's 1024 RX descriptors, ntcp's default. They set how many received frames ntcp may hold, and the queue's memory, see [mlx5 setup](#mlx5-setup). |
+| `mlx5.rx_buf_size` | Bytes of each RX buffer (optional): a multiple of 64 that holds a frame of `mtu` plus 18 bytes. Left out, the frame rounded up to 64 bytes, at least 2048: 9024 at MTU 9000. |
 
 Validation requires the `[ntcp]` section whenever a group uses ntcp, and checks the selected backend's settings: exactly one endpoint (TUN) or address (DPDK) per ntcp thread, each address used once, and for TUN a different device per endpoint. The other backend's settings are ignored, so a profile can keep both and switch with `--set ntcp.backend=dpdk`. Groups sharing a thread share its endpoint or address. Groups on a thread must all use the same transport, as with every transport.
 
@@ -210,7 +253,7 @@ Each `ntcp_counters` line also samples TCP fast-path state and cumulative events
 | `native_fallbacks` | The native counters `rx_native_non_fast`, `rx_slot_fallback`, `tx_payload_too_large`, `tx_egress_not_ready`, `tx_slow_queue_busy`, `tx_ring_would_block`, and `tx_retx_ring_full`. The log uses each name directly. `rx_native_non_fast` includes unclassified traffic sent to the slow path, such as ARP, failed packet validation and demux misses for cold connections or handshakes. The native `tx_retx_ring_full` and core `tx_fallbacks.retx_ring_full` count the same ring fallback event. Adding them counts it twice. Other writes can go directly to the ordinary path without recording a reason. |
 | `drops` | Packets the worker's network discarded during the window, keyed by ntcp drop reason (`FAST_PATH_SYNC_PENDING`, `TCP_OLD_DATA`, ...). Only reasons that counted any are listed, so the field is absent when nothing was discarded. These are the stack's own counts, which the window edges read without querying the device. The `discarded N packets` warning at teardown names the same reasons, counted over the worker's whole run. |
 | `tcp` | The window's increase in each [TCP recovery counter](#tcp-recovery-counters) except `received` and `transmitted`, keyed by its log name: `out_segments`, `retransmitted_segments`, `timeout_retransmitted_segments`, `timeouts`, `loss_probes`, `loss_probe_recoveries`, `sack_recoveries`, `reno_recoveries` and `dsack_received`, including zeroes. The window edges read them with `drops`, from the stack's own counts. Reports from earlier releases omit the object. |
-| `dpdk_port_id`, `dpdk_port_tx_packets` | On a supported mlx5 device, the queue 0 worker publishes the sum of the hardware vport's TX unicast, multicast and broadcast packet counters. This includes all queues and any other traffic on that vport, counted before physical wire egress. A reading queries the NIC's firmware and takes milliseconds, so logs omit it and the worker reads it only twice, outside the measured window. JSON reports its increase from **queue 0's** first reading to its second. The interval starts when queue 0 finishes its own connecting, preload or warmup, so it can include packets that other workers send to finish theirs. With a warmup after which the workers do not meet again, as in open-loop runs, it starts before the warmup instead (at the start gate, or after preload) and includes the warmup. It ends once queue 0 has drained the window's responses and polled their TX timestamps, so it also counts that drain and the other workers' traffic until then. Neither reading delays a measured request: the window's shared start is set at least 10 ms after the first. Virtual memif ports and nonpublishing workers have no reading. The packet field is also omitted if a sample failed or the counter decreased. |
+| `dpdk_port_id`, `dpdk_port_tx_packets` | On a supported mlx5 device, with the DPDK backend or the mlx5 backend (whose port is `dpdk_port_id` 0), the queue 0 worker publishes the sum of the hardware vport's TX unicast, multicast and broadcast packet counters. This includes all queues and any other traffic on that vport, counted before physical wire egress. A reading queries the NIC's firmware and takes milliseconds, so logs omit it and the worker reads it only twice, outside the measured window. JSON reports its increase from **queue 0's** first reading to its second. The interval starts when queue 0 finishes its own connecting, preload or warmup, so it can include packets that other workers send to finish theirs. With a warmup after which the workers do not meet again, as in open-loop runs, it starts before the warmup instead (at the start gate, or after preload) and includes the warmup. It ends once queue 0 has drained the window's responses and polled their TX timestamps, so it also counts that drain and the other workers' traffic until then. Neither reading delays a measured request: the window's shared start is set at least 10 ms after the first. Virtual memif ports and nonpublishing workers have no reading. The packet field is also omitted if a sample failed or the counter decreased. |
 
 The RX counters describe individual fallback branches. They include events on control packets and omit traffic handled outside the burst path. ntcp exposes no cumulative count of fast RX data admissions for this API, so an RX hit fraction cannot be derived from these fields. Enabling NIC timestamp ranges prevents TCP fast-path admission. A measured worker with accepted writes can therefore have a genuine zero TX hit fraction.
 
@@ -242,9 +285,9 @@ Each worker thread converts the NIC's clock to xylem's clock with a calibration 
 ## Current limitations
 
 - **TCP only.** There is no user-space UDP.
-- **Timestamps.** With TUN and AF_XDP, user-space timestamps only: latencies use the CPU timestamp counter read when the send was accepted by ntcp and when a receive completed, and `poll_tx_timestamps` reports nothing. With DPDK, `timestamps = "nic"` adds the NIC timestamps above; there are no kernel timestamps.
+- **Timestamps.** With TUN, AF_XDP and mlx5, user-space timestamps only: latencies use the CPU timestamp counter read when the send was accepted by ntcp and when a receive completed, and `poll_tx_timestamps` reports nothing. With DPDK, `timestamps = "nic"` adds the NIC timestamps above; there are no kernel timestamps.
 - **One endpoint per thread.** Threads never share a stack.
-- **Polling.** Each send pushes its connection's output onto the wire as it returns, as Linux's `sendmsg` does, and a group drives its stack whenever xylem polls. On DPDK, whose device completes transmits later, a push autocorks (as Linux's `tcp_autocorking`) a small write while the connection's previous one is still in the device; the next poll's first drive sends it, together with what later writes added, before the stack may wait. With TUN it sleeps on the device's file descriptor when the stack has nothing left to do; with DPDK and AF_XDP it busy-polls its queue. With [busy polling](../../reference/schema.md#busy-polling) on, xylem's polls do not wait, so TUN drives its stack on each one instead of sleeping; DPDK and AF_XDP spin as before. Each connection's stack work costs CPU time on the worker thread, and that time is part of the measured latency.
+- **Polling.** Each send pushes its connection's output onto the wire as it returns, as Linux's `sendmsg` does, and a group drives its stack whenever xylem polls. On DPDK, whose device completes transmits later, a push autocorks (as Linux's `tcp_autocorking`) a small write while the connection's previous one is still in the device; the next poll's first drive sends it, together with what later writes added, before the stack may wait. With TUN it sleeps on the device's file descriptor when the stack has nothing left to do; with DPDK, AF_XDP and mlx5 it busy-polls its queue. With [busy polling](../../reference/schema.md#busy-polling) on, xylem's polls do not wait, so TUN drives its stack on each one instead of sleeping; DPDK and AF_XDP spin as before. Each connection's stack work costs CPU time on the worker thread, and that time is part of the measured latency.
 - **No startup wait.** Like Linux after a reboot, ntcp opens connections as soon as a run starts. It does not wait out the 2×MSL (240 s) TIME-WAIT state of a previous run. A run that reuses an ntcp address and port against the same server within 4 minutes of an earlier run could in principle meet that run's old segments; ntcp's per-run secret and TCP timestamps make this very unlikely.
 
 ## See Also

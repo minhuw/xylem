@@ -325,6 +325,9 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     // Read after the run for the frames that reached no ntcp socket
     #[cfg(all(target_os = "linux", feature = "ntcp-af-xdp"))]
     let ntcp_xdp_report = ntcp_xdp_port.clone();
+    // Likewise the port and flow rules of the ntcp "mlx5" backend
+    #[cfg(all(target_os = "linux", feature = "ntcp-mlx5"))]
+    let ntcp_mlx5_port = start_ntcp_mlx5(&config, &thread_assignment)?;
 
     // Initialize evalsync if enabled and environment variables are set
     #[cfg(feature = "evalsync")]
@@ -960,6 +963,44 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                     NtcpBackend::AfXdp => {
                         unreachable!("validation rejects ntcp.backend \"af_xdp\" in this build")
                     }
+                    #[cfg(feature = "ntcp-mlx5")]
+                    NtcpBackend::Mlx5 => {
+                        // Pinned already: attaching the queue allocates its
+                        // buffers on this thread
+                        let port = ntcp_mlx5_port.as_ref().expect("the port of the ntcp threads");
+                        let member = config::ntcp::thread_index(
+                            &config_for_worker.traffic_groups,
+                            thread_idx,
+                        )
+                        .expect("an ntcp thread");
+                        let worker = Worker::new_multi_group_with_targets(
+                            &NtcpWorkerFactory {
+                                backend: port.factory(member),
+                                counters_interval_ms,
+                            },
+                            protocols,
+                            stats,
+                            worker_config,
+                            groups_config,
+                        )?;
+                        run_worker(
+                            worker,
+                            request_dumper_for_worker.as_ref(),
+                            thread_idx,
+                            &request_timeouts,
+                            &on_errors,
+                            &max_requests_per_connection,
+                            &config_for_worker.experiment,
+                            idle_hold_barrier,
+                            measurement_hook,
+                            &accounts_for_worker,
+                            start,
+                        )
+                    }
+                    #[cfg(not(feature = "ntcp-mlx5"))]
+                    NtcpBackend::Mlx5 => {
+                        unreachable!("validation rejects ntcp.backend \"mlx5\" in this build")
+                    }
                 }
             }
             other => Err(xylem_core::Error::Config(format!("Unsupported transport: {}", other)))?,
@@ -1212,10 +1253,14 @@ where
     }
 }
 
-/// Total connections an ntcp DPDK or AF_XDP member opens on its thread,
-/// including protocol control connections (`Protocol::connection_roles`).
+/// Total connections an ntcp DPDK, AF_XDP or mlx5 member opens on its
+/// thread, including protocol control connections
+/// (`Protocol::connection_roles`).
 #[cfg_attr(
-    not(all(target_os = "linux", any(feature = "ntcp-dpdk", feature = "ntcp-af-xdp"))),
+    not(all(
+        target_os = "linux",
+        any(feature = "ntcp-dpdk", feature = "ntcp-af-xdp", feature = "ntcp-mlx5")
+    )),
     allow(dead_code)
 )]
 fn member_max_connections(
@@ -1335,6 +1380,48 @@ fn start_ntcp_af_xdp(
         members,
     })
     .with_context(|| format!("Failed to attach the AF_XDP backend to {}", af_xdp.ifname))?;
+    Ok(Some(port))
+}
+
+/// Open the ConnectX port of the ntcp "mlx5" backend, if a thread uses it:
+/// one member per ntcp thread, in ascending thread order like `local_ips`
+#[cfg(all(target_os = "linux", feature = "ntcp-mlx5"))]
+fn start_ntcp_mlx5(
+    config: &ProfileConfig,
+    assignment: &xylem_core::traffic_group::ThreadGroupAssignment,
+) -> anyhow::Result<Option<Arc<xylem_transport::NtcpMlx5Port>>> {
+    use config::ntcp::{thread_ids, NtcpBackend};
+    use xylem_transport::{NtcpMlx5Config, NtcpMlx5Member, NtcpMlx5Port};
+
+    let Some(ntcp) = config.ntcp.as_ref().filter(|ntcp| ntcp.backend == NtcpBackend::Mlx5) else {
+        return Ok(None);
+    };
+    let threads = thread_ids(&config.traffic_groups);
+    if threads.is_empty() {
+        return Ok(None);
+    }
+    let mlx5 = ntcp.mlx5.as_ref().expect("validated [ntcp.mlx5] section");
+    let members = threads
+        .iter()
+        .zip(&mlx5.local_ips)
+        .map(|(&thread, &local_ip)| {
+            let groups = assignment.get_groups_for_thread(thread).expect("ntcp threads run groups");
+            Ok(NtcpMlx5Member {
+                local_ip,
+                max_connections: member_max_connections(config, groups)?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let port = NtcpMlx5Port::start(NtcpMlx5Config {
+        device: mlx5.device.clone(),
+        mtu: u16::try_from(ntcp.mtu).expect("validated ntcp.mtu"),
+        prefix_len: mlx5.prefix_len,
+        gateway: mlx5.gateway,
+        rx_buffers_per_queue: mlx5.rx_buffers_per_queue,
+        rx_buf_size: mlx5.rx_buf_size,
+        members,
+    })
+    .with_context(|| format!("Failed to start the mlx5 port {}", mlx5.device))?;
     Ok(Some(port))
 }
 
