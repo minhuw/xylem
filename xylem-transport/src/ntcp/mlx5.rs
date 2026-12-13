@@ -566,14 +566,16 @@ mod tests {
             let size = rx_buf_size(mtu, None, 2048).unwrap();
             assert!(u32::from(size) >= u32::from(mtu) + 18, "{mtu}");
             assert_eq!(size % 64, 0, "{mtu}");
-            // What ntcp's Port::start requires of it
-            assert!(ntcp_io_mlx5::host::validate_regular_rx_buf_mtu(
-                ntcp_io_mlx5::RxMode::Regular,
-                size,
-                u32::from(mtu)
-            )
-            .is_ok());
+            // What ntcp's PortConfig::validate requires of it (Port::start
+            // checks it against the device's MTU, as ntcp's own tests do)
+            let mut config = PortConfig::new("test");
+            config.rx_buf_size = size;
+            assert!(config.validate().is_ok(), "{mtu}");
         }
+        // ... which refuses a size off the 64-byte grid
+        let mut config = PortConfig::new("test");
+        config.rx_buf_size = 9024 + 32;
+        assert!(config.validate().is_err());
         // A configured size holds the frame and is 64-byte aligned
         assert_eq!(rx_buf_size(9000, Some(9024), 2048).unwrap(), 9024);
         assert_eq!(rx_buf_size(9000, Some(16384), 2048).unwrap(), 16384);
