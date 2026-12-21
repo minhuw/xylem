@@ -17,7 +17,7 @@
     # Stackbench's build rule (deps/libs/native) and provenance gates
     # (tests/provenance), imported as files: xylem never evaluates its flake
     stackbench = {
-      url = "github:rhea-io/stackbench/68a80447b386d89209ead954e43ca6800328d7c2";
+      url = "github:rhea-io/stackbench/37dd39bad4e6367c0409f063e105ba16f127a45a";
       flake = false;
     };
   };
@@ -326,10 +326,6 @@
                 "ntcp-io-dpdk-.*" # ntcp's Rust I/O crate source
                 "dpdk-mlx5-native-setup-hook" # ntcp's DPDK's setup hook script
               ];
-              # The pinned ntcp's fail-loud patch, whose 6ca0f79a version starts
-              # mlx5 ports without a DevX q-counter; stackbench's default is the
-              # earlier version
-              failLoudPatchSha256 = "61acf7722d0abcff896640b2d1cdc49ad03fd5d264fe4ce030360ecf4794a2ba";
               expectedFailures = [ ];
             };
             # Every derivation of xylem's (a source of this tree, the release

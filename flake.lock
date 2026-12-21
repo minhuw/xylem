@@ -109,17 +109,17 @@
     "stackbench": {
       "flake": false,
       "locked": {
-        "lastModified": 1797053716,
-        "narHash": "sha256-vfoGBEXpWiwiKlFM4JWp4xCGeOFvnEQ79h6Nj+kL76k=",
+        "lastModified": 1797894506,
+        "narHash": "sha256-NYwgd+9HF0x74Z81GL/hYY/SOuDjU6vkAzNZzQzRYWQ=",
         "owner": "rhea-io",
         "repo": "stackbench",
-        "rev": "68a80447b386d89209ead954e43ca6800328d7c2",
+        "rev": "37dd39bad4e6367c0409f063e105ba16f127a45a",
         "type": "github"
       },
       "original": {
         "owner": "rhea-io",
         "repo": "stackbench",
-        "rev": "68a80447b386d89209ead954e43ca6800328d7c2",
+        "rev": "37dd39bad4e6367c0409f063e105ba16f127a45a",
         "type": "github"
       }
     },
