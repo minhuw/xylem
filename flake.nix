@@ -48,15 +48,53 @@
           protobuf # Required for evalsync's prost-build
         ];
 
-        # The build rule of every measured binary, stackbench's: -O3, the build
-        # host's CPU and no compiler hardening. Its stdenv appends -march=native
+        # The build rule of every measured binary, stackbench's: -O3, the CPU
+        # march and no compiler hardening. Its stdenv appends -march=<march>
         # to every C compile, has hardeningDisable "all", and its compiler
         # wrapper's hook fails any compile whose command line still has a
-        # hardening flag; its rustflags give rustc -C target-cpu=native. The
-        # binaries run on the host that builds them. Linux only: the macOS
-        # package keeps nixpkgs' stdenv.
-        native = import "${stackbench}/deps/libs/native" { inherit pkgs; march = "native"; };
-        releaseStdenv = if pkgs.stdenv.hostPlatform.isLinux then native.stdenv pkgs.stdenv else pkgs.stdenv;
+        # hardening flag; its rustflags give rustc -C target-cpu=<march>.
+        # packages.* target the build host (march "native"); lib.packagesFor
+        # <march> targets a named CPU (a -march / rustc target-cpu name).
+        # Linux only: the macOS package keeps nixpkgs' stdenv, whatever march.
+        buildRule = march: rec {
+          native = import "${stackbench}/deps/libs/native" { inherit pkgs march; };
+          releaseStdenv = if pkgs.stdenv.hostPlatform.isLinux then native.stdenv pkgs.stdenv else pkgs.stdenv;
+
+          # nixpkgs' Cargo build and check hooks hand cc-rs (shim.c and
+          # xylem-transport's C) and rustc's linker the C compilers of pkgs.rust's
+          # stdenv and of pkgsBuildHost's, nixpkgs' own: cc-rs takes HOST_CC when
+          # the target is the host. The release stdenv's instead: a copy of
+          # stackbench's (stacks/ntcp/default.nix:26-43 at 68a80447), which the
+          # hardening gate checks, as it fails a compiler outside the hook
+          rustEnv = {
+            inherit ((pkgs.callPackage "${pkgs.path}/pkgs/build-support/rust/lib" {
+              stdenv = releaseStdenv;
+              pkgsBuildHost = pkgs.pkgsBuildHost // { stdenv = releaseStdenv; };
+            })) envVars;
+          };
+          rustPlatform = (pkgs.makeRustPlatform {
+            cargo = rustPackageToolchain;
+            rustc = rustPackageToolchain;
+            stdenv = releaseStdenv;
+          }).overrideScope (_: prev: {
+            cargoBuildHook = prev.cargoBuildHook.override { rust = rustEnv; };
+            cargoCheckHook = prev.cargoCheckHook.override { rust = rustEnv; };
+          });
+
+          # rustc's target CPU; they replace the rustflags of cargoSetupHook's
+          # config (its -Cforce-frame-pointers=yes)
+          rustflags = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            RUSTFLAGS = native.rustflags;
+          };
+        };
+        inherit (buildRule "native") releaseStdenv rustPlatform;
+
+        # xylem built by the build rule at march
+        packagesFor = march:
+          let rule = buildRule march; in
+          {
+            default = rule.rustPlatform.buildRustPackage (commonPackage // rule.rustflags);
+          };
 
         # ntcp's static native DPDK (with the mlx5 PMDs), built by the release
         # stdenv, whose compiler wrapper's hook ntcp's stdenv lacks
@@ -88,26 +126,6 @@
         # (nixpkgs' rustc builds it without), so profilers can resolve std code to source lines.
         rustVersion = "1.99.1";
         rustPackageToolchain = pkgs.rust-bin.stable.${rustVersion}.minimal;
-        # nixpkgs' Cargo build and check hooks hand cc-rs (shim.c and
-        # xylem-transport's C) and rustc's linker the C compilers of pkgs.rust's
-        # stdenv and of pkgsBuildHost's, nixpkgs' own: cc-rs takes HOST_CC when
-        # the target is the host. The release stdenv's instead: a copy of
-        # stackbench's (stacks/ntcp/default.nix:26-43 at 68a80447), which the
-        # hardening gate checks, as it fails a compiler outside the hook
-        rustEnv = {
-          inherit ((pkgs.callPackage "${pkgs.path}/pkgs/build-support/rust/lib" {
-            stdenv = releaseStdenv;
-            pkgsBuildHost = pkgs.pkgsBuildHost // { stdenv = releaseStdenv; };
-          })) envVars;
-        };
-        rustPlatform = (pkgs.makeRustPlatform {
-          cargo = rustPackageToolchain;
-          rustc = rustPackageToolchain;
-          stdenv = releaseStdenv;
-        }).overrideScope (_: prev: {
-          cargoBuildHook = prev.cargoBuildHook.override { rust = rustEnv; };
-          cargoCheckHook = prev.cargoCheckHook.override { rust = rustEnv; };
-        });
 
         # Sources that standard library was compiled from: library/ and the crates its Cargo.lock
         # takes from vendor/, except the Windows-only ones, which no Unix build compiles. Its DWARF
@@ -150,10 +168,6 @@
           buildFeatures = [ "xylem-cli/evalsync" ];
 
           inherit buildInputs nativeBuildInputs;
-
-          # rustc's target CPU; they replace the rustflags of cargoSetupHook's
-          # config (its -Cforce-frame-pointers=yes)
-          ${if pkgs.stdenv.hostPlatform.isLinux then "RUSTFLAGS" else null} = native.rustflags;
 
           # Skip tests that require external services (nginx) not available in sandbox
           doCheck = false;
@@ -282,13 +296,15 @@
           XYLEM_NVMF_TGT = "${pkgs.spdk}/bin/nvmf_tgt";
         });
 
+        lib = { inherit packagesFor; };
+
         # Package definitions
         packages = {
-          default = rustPlatform.buildRustPackage commonPackage;
+          inherit (packagesFor "native") default;
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           # Both ConnectX client paths in one binary: the profile's
           # `ntcp.backend` picks DPDK's mlx5 PMD or ntcp's own mlx5 driver
-          ntcp-dpdk = rustPlatform.buildRustPackage (commonPackage // {
+          ntcp-dpdk = rustPlatform.buildRustPackage (commonPackage // (buildRule "native").rustflags // {
             buildFeatures = [ "xylem-cli/evalsync" "xylem-cli/ntcp-dpdk" "xylem-cli/ntcp-mlx5" ];
             buildInputs = buildInputs ++ dpdkInputs;
           });
