@@ -818,7 +818,7 @@ mod tests {
         let (scope, drops) = port_rx_drops_sample(0, 7, || {
             Ok(DeviceCounters {
                 rx_nombuf: 2,
-                rx_missed: 1 << 40,
+                rx_missed: ntcp_io::Measurement::Measured(1 << 40),
                 tx_nombuf: 9,
             })
         })
@@ -828,6 +828,23 @@ mod tests {
             drops.unwrap(),
             NicRxDrops {
                 rx_missed: crate::NicCount::Measured(1 << 40),
+                rx_nombuf: 2
+            }
+        );
+        // An unmeasured imissed stays unmeasured, with ntcp's reason
+        let reason = "mlx5 PMD has no DevX q-counter on 0000:03:00.0";
+        let (_, drops) = port_rx_drops_sample(0, 7, || {
+            Ok(DeviceCounters {
+                rx_nombuf: 2,
+                rx_missed: ntcp_io::Measurement::Unmeasured(reason.into()),
+                tx_nombuf: 9,
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            drops.unwrap(),
+            NicRxDrops {
+                rx_missed: crate::NicCount::Unmeasured(reason.to_string()),
                 rx_nombuf: 2
             }
         );

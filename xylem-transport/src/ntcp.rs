@@ -47,7 +47,7 @@ use crate::{
     KernelTimestamp, NicCount, NicRxDrops, NtcpCounters, RecvOutcome, Result, SendProgress,
     SendReceipt, Timestamp, TransportFactory, TxRange, TxTimestampInfo,
 };
-use ntcp_io::{ClockDescriptor, DeviceCounters, PacketIo};
+use ntcp_io::{ClockDescriptor, DeviceCounters, Measurement, PacketIo};
 use ntcp_io_dpdk::{bracketed_reading, ClockCalibration};
 use ntcp_native::{
     BlockReason, CloseReason, ConnId, Counters, DriveReport, Event, FastPathExitReason,
@@ -209,7 +209,10 @@ impl NtcpBackend for ntcp_io_tun::Tun {
 impl From<DeviceCounters> for NicRxDrops {
     fn from(counters: DeviceCounters) -> Self {
         Self {
-            rx_missed: NicCount::Measured(counters.rx_missed),
+            rx_missed: match counters.rx_missed {
+                Measurement::Measured(count) => NicCount::Measured(count),
+                Measurement::Unmeasured(reason) => NicCount::Unmeasured(reason.into_owned()),
+            },
             rx_nombuf: counters.rx_nombuf,
         }
     }
@@ -1421,32 +1424,39 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     /// ([`NtcpBackend::RX_COUNTERS_PER_PORT`]) `rx_nombuf` and `rx_missed`
     /// are the port's totals, the same in every member's warning, so they
     /// must not be summed over the members; on AF_XDP they are the socket's.
+    /// An unmeasured `rx_missed` reads "unmeasured (<reason>)", never 0.
     fn report_device(&self, counters: &DeviceCounters) {
-        if counters.rx_nombuf == 0 && counters.rx_missed == 0 && counters.tx_nombuf == 0 {
+        // An unmeasured rx_missed alone is no shortage: the window's start
+        // read warns of it
+        let missed_nothing =
+            matches!(counters.rx_missed, Measurement::Measured(0) | Measurement::Unmeasured(_));
+        if counters.rx_nombuf == 0 && counters.tx_nombuf == 0 && missed_nothing {
             return;
         }
+        let missed = |dropped: &str| match &counters.rx_missed {
+            Measurement::Measured(count) => format!("{count} packets {dropped} (rx_missed)"),
+            Measurement::Unmeasured(reason) => format!("rx_missed unmeasured ({reason})"),
+        };
         if !P::RX_COUNTERS_PER_PORT {
             tracing::warn!(
                 "ntcp ({}): the device ran short of packet buffers: {} transmits found this \
                  queue's pool empty and waited (tx_nombuf); this queue's {} receives found no \
-                 posted buffer (rx_nombuf), {} packets dropped before the stack saw them \
-                 (rx_missed)",
+                 posted buffer (rx_nombuf), {}",
                 self.network.config().local_address,
                 counters.tx_nombuf,
                 counters.rx_nombuf,
-                counters.rx_missed,
+                missed("dropped before the stack saw them"),
             );
             return;
         }
         tracing::warn!(
             "ntcp ({}): the device ran short of packet buffers: {} transmits found this \
              queue's pool empty and waited (tx_nombuf); port totals over all queues: {} \
-             receive buffer allocation failures (rx_nombuf), {} packets dropped by the device \
-             (rx_missed)",
+             receive buffer allocation failures (rx_nombuf), {}",
             self.network.config().local_address,
             counters.tx_nombuf,
             counters.rx_nombuf,
-            counters.rx_missed,
+            missed("dropped by the device"),
         );
     }
 
@@ -2383,7 +2393,11 @@ mod tests {
         fn device_counters(&self) -> io::Result<DeviceCounters> {
             match self.broken.load(Ordering::Relaxed) {
                 true => Err(io::Error::other("the device went away")),
-                false => Ok(DeviceCounters { rx_nombuf: 2, rx_missed: 4, tx_nombuf: 1 }),
+                false => Ok(DeviceCounters {
+                    rx_nombuf: 2,
+                    rx_missed: Measurement::Measured(4),
+                    tx_nombuf: 1,
+                }),
             }
         }
     }

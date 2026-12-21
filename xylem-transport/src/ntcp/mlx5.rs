@@ -653,7 +653,7 @@ mod tests {
             let (name, drops) = rx_drops_sample(scope, || {
                 Ok(DeviceCounters {
                     rx_nombuf: 2,
-                    rx_missed: missed,
+                    rx_missed: ntcp_io::Measurement::Measured(missed),
                     tx_nombuf: 9,
                 })
             })
