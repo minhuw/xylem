@@ -659,7 +659,13 @@ mod tests {
             })
             .unwrap();
             assert_eq!(name, scope());
-            assert_eq!(drops.unwrap(), NicRxDrops { rx_missed: missed, rx_nombuf: 2 });
+            assert_eq!(
+                drops.unwrap(),
+                NicRxDrops {
+                    rx_missed: crate::NicCount::Measured(missed),
+                    rx_nombuf: 2
+                }
+            );
         }
         // Another failure stays an error, which fails the window's check
         let (_, drops) =

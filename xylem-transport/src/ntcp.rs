@@ -44,8 +44,8 @@
 
 use crate::{
     ClockCalibrationReport, Closer, ConnectionGroup, ConnectionTransportInfo, Error, KernelClock,
-    KernelTimestamp, NicRxDrops, NtcpCounters, RecvOutcome, Result, SendProgress, SendReceipt,
-    Timestamp, TransportFactory, TxRange, TxTimestampInfo,
+    KernelTimestamp, NicCount, NicRxDrops, NtcpCounters, RecvOutcome, Result, SendProgress,
+    SendReceipt, Timestamp, TransportFactory, TxRange, TxTimestampInfo,
 };
 use ntcp_io::{ClockDescriptor, DeviceCounters, PacketIo};
 use ntcp_io_dpdk::{bracketed_reading, ClockCalibration};
@@ -209,7 +209,7 @@ impl NtcpBackend for ntcp_io_tun::Tun {
 impl From<DeviceCounters> for NicRxDrops {
     fn from(counters: DeviceCounters) -> Self {
         Self {
-            rx_missed: counters.rx_missed,
+            rx_missed: NicCount::Measured(counters.rx_missed),
             rx_nombuf: counters.rx_nombuf,
         }
     }
@@ -4005,7 +4005,10 @@ mod tests {
         let wire = DropsWire { wire: a, broken: Arc::clone(&broken) };
         let group = NtcpConnectionGroup::new(network_config(CLIENT), wire).unwrap();
         let scope = "AF_XDP ifindex 3 queue 1".to_string();
-        let drops = NicRxDrops { rx_missed: 4, rx_nombuf: 2 };
+        let drops = NicRxDrops {
+            rx_missed: NicCount::Measured(4),
+            rx_nombuf: 2,
+        };
         assert_eq!(group.nic_rx_drops(), Some((scope.clone(), Some(drops))));
         // A failed read is no zero
         broken.store(true, Ordering::Relaxed);

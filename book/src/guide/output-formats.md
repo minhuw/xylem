@@ -455,10 +455,26 @@ worker:
     "cap_blocked_sends": 0,
     "write_blocked_sends": 0,
     "max_pending_depth": 4,
+    "nic_rx_drops": {
+      "scope": "DPDK port 0",
+      "rx_missed": 0,
+      "rx_nombuf": 0
+    },
     "window_run_ns": 9871234567,
     "window_wait_ns": 1234567
   }
 ]
+```
+
+On a NIC that does not measure `rx_missed`, `nic_rx_drops` reads:
+
+```json
+"nic_rx_drops": {
+  "scope": "DPDK port 0",
+  "rx_missed": null,
+  "rx_missed_unmeasured": "<the reason ntcp gives>",
+  "rx_nombuf": 0
+}
 ```
 
 - `memory_policy`: `"bind"` with
@@ -487,6 +503,23 @@ worker:
   queued waiting for the connection to become writable).
 - `max_pending_depth`: highest `pending_count` observed on any connection of
   this thread during the measurement window.
+- `nic_rx_drops` (optional): the client NIC's receive drops over the
+  measurement window, for each thread that reads them: on ntcp's DPDK
+  backend the first thread (queue 0), which reads the port's totals; on
+  AF_XDP every thread, each reading its own socket's. Omitted for the other
+  threads and for transports that read none (kernel TCP, TUN). A run whose
+  drops rose in the window fails and writes no results, so a reported rise is
+  0. With:
+  - `scope`: what the counters count over (`"DPDK port 0"`,
+    `"AF_XDP ifindex 3 queue 1"`).
+  - `rx_missed`: received frames the NIC dropped for want of a posted
+    buffer (DPDK `imissed`, AF_XDP `rx_dropped` plus `rx_ring_full`); `null`
+    when the NIC does not measure them, never `0`. Such a run checked
+    `rx_nombuf` alone and does not show that the NIC dropped no frames.
+  - `rx_missed_unmeasured`: why `rx_missed` is not measured; present only
+    when it is `null`.
+  - `rx_nombuf`: times the driver found no receive buffer to post (DPDK
+    `rx_nombuf`, AF_XDP `rx_fill_ring_empty_descs`).
 - `window_run_ns`, `window_wait_ns` (Linux only): nanoseconds this thread
   ran on a CPU and waited on a run queue during the measurement window,
   from fields 1 and 2 of `/proc/thread-self/schedstat`, read just before

@@ -677,6 +677,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             cap_blocked_sends: u64,
             write_blocked_sends: u64,
             max_pending_depth: usize,
+            nic_rx_drops: Option<output::NicRxDropsWindow>,
             window_schedstat: Option<xylem_core::threading::worker::ThreadSchedstat>,
         }
 
@@ -746,6 +747,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 cap_blocked_sends: worker.cap_blocked_sends(),
                 write_blocked_sends: worker.write_blocked_sends(),
                 max_pending_depth: worker.max_pending_depth(),
+                nic_rx_drops: worker.nic_rx_drops_window().map(output::NicRxDropsWindow::from),
                 window_schedstat: worker.window_schedstat(),
             };
             Ok((worker.into_stats(), (calibration, local_addrs, verification), diag))
@@ -1032,6 +1034,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             worker_thread.cap_blocked_sends = diag.cap_blocked_sends;
             worker_thread.write_blocked_sends = diag.write_blocked_sends;
             worker_thread.max_pending_depth = diag.max_pending_depth;
+            worker_thread.nic_rx_drops = diag.nic_rx_drops;
             worker_thread.window_run_ns = diag.window_schedstat.map(|s| s.run_ns);
             worker_thread.window_wait_ns = diag.window_schedstat.map(|s| s.wait_ns);
             ((stats, report), worker_thread)

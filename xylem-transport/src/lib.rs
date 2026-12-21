@@ -308,14 +308,23 @@ pub struct NtcpCounters {
     pub dpdk_port_tx: Option<(u16, Option<u64>)>,
 }
 
+/// A NIC counter's reading: its count, or why the NIC does not measure it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NicCount {
+    Measured(u64),
+    /// The NIC does not measure the counter, for this reason: never a zero
+    Unmeasured(String),
+}
+
 /// Cumulative receive losses of a NIC's device counters: frames it received
 /// but never handed to the stack
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NicRxDrops {
     /// Received frames the device dropped for want of a posted receive
     /// buffer (DPDK `imissed`, an AF_XDP socket's `rx_dropped` plus
-    /// `rx_ring_full`)
-    pub rx_missed: u64,
+    /// `rx_ring_full`), unmeasured where the device cannot count them per
+    /// port (mlx5 firmware that refuses the q-counter)
+    pub rx_missed: NicCount,
     /// Times the driver found no receive buffer to post (DPDK
     /// `rx_nombuf`, an AF_XDP socket's `rx_fill_ring_empty_descs`)
     pub rx_nombuf: u64,

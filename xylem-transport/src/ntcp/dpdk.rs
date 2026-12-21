@@ -824,7 +824,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(scope, "DPDK port 7");
-        assert_eq!(drops.unwrap(), NicRxDrops { rx_missed: 1 << 40, rx_nombuf: 2 });
+        assert_eq!(
+            drops.unwrap(),
+            NicRxDrops {
+                rx_missed: crate::NicCount::Measured(1 << 40),
+                rx_nombuf: 2
+            }
+        );
         // A failed read stays an error, never zeros
         let (_, drops) =
             port_rx_drops_sample(0, 7, || Err(io::Error::from_raw_os_error(libc::ENODEV))).unwrap();

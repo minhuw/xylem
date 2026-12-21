@@ -506,6 +506,11 @@ pub struct WorkerThread {
     /// during the measurement window
     #[serde(default)]
     pub max_pending_depth: usize,
+    /// The client NIC's receive drops over the measurement window, for a
+    /// thread that reads them (DPDK's queue 0 thread, every AF_XDP thread);
+    /// omitted for the others
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nic_rx_drops: Option<NicRxDropsWindow>,
     /// Time this thread ran on a CPU over its measurement window, in ns
     /// (`/proc/thread-self/schedstat` field 1); Linux only
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -529,8 +534,42 @@ impl WorkerThread {
             cap_blocked_sends: 0,
             write_blocked_sends: 0,
             max_pending_depth: 0,
+            nic_rx_drops: None,
             window_run_ns: None,
             window_wait_ns: None,
+        }
+    }
+}
+
+/// The client NIC's receive drops over one worker thread's measurement
+/// window: how far each counter rose, which a run that passed their check
+/// leaves at 0
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NicRxDropsWindow {
+    /// What the counters count over ("DPDK port 0", "AF_XDP ifindex 3
+    /// queue 1")
+    pub scope: String,
+    /// Received frames the NIC dropped; null when it does not measure them
+    pub rx_missed: Option<u64>,
+    /// Why the NIC does not measure `rx_missed`; present only when it is
+    /// null
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_missed_unmeasured: Option<String>,
+    /// Times the driver found no receive buffer to post
+    pub rx_nombuf: u64,
+}
+
+impl From<&xylem_core::threading::worker::NicRxDropsWindow> for NicRxDropsWindow {
+    fn from(window: &xylem_core::threading::worker::NicRxDropsWindow) -> Self {
+        let (rx_missed, rx_missed_unmeasured) = match &window.rx_missed {
+            xylem_transport::NicCount::Measured(count) => (Some(*count), None),
+            xylem_transport::NicCount::Unmeasured(reason) => (None, Some(reason.clone())),
+        };
+        Self {
+            scope: window.scope.clone(),
+            rx_missed,
+            rx_missed_unmeasured,
+            rx_nombuf: window.rx_nombuf,
         }
     }
 }
@@ -1769,6 +1808,57 @@ mod ntcp_window_tests {
             };
             assert_eq!(NtcpWindow::from((start(), end)).dpdk_port_tx_packets, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod nic_rx_drops_tests {
+    use super::*;
+    use xylem_core::threading::worker;
+    use xylem_transport::NicCount;
+
+    fn thread_json(rx_missed: Option<NicCount>) -> JsonValue {
+        let mut thread = WorkerThread::new(2, xylem_core::threading::MemoryPolicy::none());
+        thread.nic_rx_drops = rx_missed.map(|rx_missed| {
+            let window = worker::NicRxDropsWindow {
+                scope: "DPDK port 0".to_string(),
+                rx_missed,
+                rx_nombuf: 0,
+            };
+            NicRxDropsWindow::from(&window)
+        });
+        let json = serde_json::to_value(&thread).unwrap();
+        let back: WorkerThread = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back, thread);
+        json
+    }
+
+    #[test]
+    fn a_measured_rx_missed_has_its_count_and_no_reason() {
+        assert_eq!(
+            thread_json(Some(NicCount::Measured(0)))["nic_rx_drops"],
+            serde_json::json!({ "scope": "DPDK port 0", "rx_missed": 0, "rx_nombuf": 0 })
+        );
+    }
+
+    /// Null, never 0, with the reason beside it
+    #[test]
+    fn an_unmeasured_rx_missed_is_null_with_its_reason() {
+        let reason = "the mlx5 firmware refused the DevX q-counter";
+        assert_eq!(
+            thread_json(Some(NicCount::Unmeasured(reason.to_string())))["nic_rx_drops"],
+            serde_json::json!({
+                "scope": "DPDK port 0",
+                "rx_missed": null,
+                "rx_missed_unmeasured": reason,
+                "rx_nombuf": 0
+            })
+        );
+    }
+
+    #[test]
+    fn a_thread_that_reads_no_nic_drops_omits_them() {
+        assert!(thread_json(None).get("nic_rx_drops").is_none());
     }
 }
 
