@@ -506,6 +506,14 @@ pub struct WorkerThread {
     /// during the measurement window
     #[serde(default)]
     pub max_pending_depth: usize,
+    /// Time this thread ran on a CPU over its measurement window, in ns
+    /// (`/proc/thread-self/schedstat` field 1); Linux only
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_run_ns: Option<u64>,
+    /// Time this thread waited on a run queue over its measurement window,
+    /// in ns (`/proc/thread-self/schedstat` field 2); Linux only
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_wait_ns: Option<u64>,
 }
 
 impl WorkerThread {
@@ -521,6 +529,8 @@ impl WorkerThread {
             cap_blocked_sends: 0,
             write_blocked_sends: 0,
             max_pending_depth: 0,
+            window_run_ns: None,
+            window_wait_ns: None,
         }
     }
 }

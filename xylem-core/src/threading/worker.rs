@@ -34,6 +34,37 @@ fn unix_time_us() -> Option<u64> {
     SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_micros().try_into().ok()
 }
 
+/// The calling thread's scheduler times from `/proc/thread-self/schedstat`,
+/// or their delta over a window
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadSchedstat {
+    /// Time on CPU, ns (field 1)
+    pub run_ns: u64,
+    /// Time waiting on a run queue, ns (field 2)
+    pub wait_ns: u64,
+}
+
+#[cfg(target_os = "linux")]
+const THREAD_SCHEDSTAT: &str = "/proc/thread-self/schedstat";
+
+/// The first two fields of a schedstat line, or `None` if they are not u64s
+#[cfg(target_os = "linux")]
+fn parse_schedstat(line: &str) -> Option<ThreadSchedstat> {
+    let mut fields = line.split_whitespace().map(str::parse::<u64>);
+    let run_ns = fields.next()?.ok()?;
+    let wait_ns = fields.next()?.ok()?;
+    Some(ThreadSchedstat { run_ns, wait_ns })
+}
+
+#[cfg(target_os = "linux")]
+fn read_thread_schedstat() -> Result<ThreadSchedstat> {
+    let line = std::fs::read_to_string(THREAD_SCHEDSTAT)
+        .map_err(|e| crate::Error::Other(format!("reading {THREAD_SCHEDSTAT}: {e}")))?;
+    parse_schedstat(&line).ok_or_else(|| {
+        crate::Error::Other(format!("unparsable {THREAD_SCHEDSTAT}: {:?}", line.trim_end()))
+    })
+}
+
 /// Configuration for worker
 pub struct WorkerConfig {
     /// Target server address
@@ -347,6 +378,8 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     window_closed_ns: Option<u64>,
     /// Cumulative ntcp counters bracketing this worker's load loop.
     ntcp_window: Option<(NtcpCounters, NtcpCounters)>,
+    /// This thread's run and run-queue wait over its load loop; Linux only
+    window_schedstat: Option<ThreadSchedstat>,
     /// The NIC port's TX counter read before the window opened (see
     /// [`Self::read_nic_tx_start`]), until the read after the drain pairs it
     nic_tx_start: Option<(u16, Option<u64>)>,
@@ -511,6 +544,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             deferred: Vec::new(),
             window_closed_ns: None,
             ntcp_window: None,
+            window_schedstat: None,
             nic_tx_start: None,
             nic_rx_start: None,
             nic_rx_failure: None,
@@ -895,6 +929,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         // Where the stats' window starts: after warmup, before the first
         // measured send
         self.pool.snapshot_window_start();
+        // Brackets the load loop: read before its first measured send
+        #[cfg(target_os = "linux")]
+        let schedstat_start = read_thread_schedstat()?;
 
         let end_ns = if self.unbounded_duration {
             u64::MAX
@@ -968,10 +1005,21 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 self.stats.prepare(now_ns);
             }
         };
+        // Brackets the load loop: read as soon as it ends, before the drain
+        #[cfg(target_os = "linux")]
+        let schedstat_end = read_thread_schedstat();
         let actual_end_us = wall_clock_us();
         self.stats.record_actual_load_loop_samples(actual_start_us, actual_end_us);
         self.send_lag.set_wall_anchor(wall_anchor_raw, actual_end_us);
         loop_result?;
+        #[cfg(target_os = "linux")]
+        {
+            let end = schedstat_end?;
+            self.window_schedstat = Some(ThreadSchedstat {
+                run_ns: end.run_ns - schedstat_start.run_ns,
+                wait_ns: end.wait_ns - schedstat_start.wait_ns,
+            });
+        }
         if self.aborted() {
             return self.stop_for_abort();
         }
@@ -2581,6 +2629,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// during the measurement window
     pub fn max_pending_depth(&self) -> usize {
         self.max_pending_depth
+    }
+
+    /// This thread's run and run-queue wait over its load loop, from
+    /// `/proc/thread-self/schedstat`; `None` off Linux
+    pub fn window_schedstat(&self) -> Option<ThreadSchedstat> {
+        self.window_schedstat
     }
 }
 
@@ -7138,6 +7192,21 @@ mod tests {
         );
         assert_eq!(start_count.load(Ordering::SeqCst), 1);
         assert_eq!(end_count.load(Ordering::SeqCst), 0, "on_end must not fire if on_start fails");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_schedstat_reads_run_and_wait() {
+        assert_eq!(
+            parse_schedstat("123456 7890 42\n"),
+            Some(ThreadSchedstat { run_ns: 123456, wait_ns: 7890 })
+        );
+        assert_eq!(parse_schedstat("5 6"), Some(ThreadSchedstat { run_ns: 5, wait_ns: 6 }));
+        assert_eq!(parse_schedstat(""), None);
+        assert_eq!(parse_schedstat("123"), None);
+        assert_eq!(parse_schedstat("12 -3 4"), None);
+        assert_eq!(parse_schedstat("a 1 2"), None);
+        read_thread_schedstat().unwrap();
     }
 
     #[test]

@@ -450,7 +450,7 @@ fn summary_values(json_text: &str) -> Vec<String> {
 }
 
 /// JSON fields whose values are measured.
-const MEASURED_KEYS: [&str; 34] = [
+const MEASURED_KEYS: [&str; 36] = [
     "measured_duration_secs",
     "actual_load_loop_start_unix_us",
     "actual_load_loop_end_unix_us",
@@ -481,6 +481,8 @@ const MEASURED_KEYS: [&str; 34] = [
     "late_sends",
     "unsent",
     "max_pending_depth",
+    "window_run_ns",
+    "window_wait_ns",
     "window_bytes_sent",
     "window_bytes_received",
     "bytes_sent",
@@ -710,7 +712,9 @@ const MASKED_JSON: &str = r#"{
       "memory_nodes": MEMORY_NODES,
       "cap_blocked_sends": 0,
       "write_blocked_sends": 0,
-      "max_pending_depth": #
+      "max_pending_depth": #,
+      "window_run_ns": #,
+      "window_wait_ns": #
     }
   ]
 }"#;
@@ -764,6 +768,13 @@ fn assert_json_results(
         .replace("LOCAL_ADDR", local_addr)
         .replace("MEMORY_POLICY", &policy.to_string())
         .replace("MEMORY_NODES", &nodes);
+    // The thread's schedstat window is read on Linux only
+    if cfg!(not(target_os = "linux")) {
+        expected = expected.replace(
+            "      \"max_pending_depth\": #,\n      \"window_run_ns\": #,\n      \"window_wait_ns\": #\n",
+            "      \"max_pending_depth\": #\n",
+        );
+    }
     match (start, end) {
         (Some(start), Some(end)) => {
             let start = start.as_u64().expect("load-loop start must be Unix microseconds");
@@ -1222,6 +1233,23 @@ fn open_loop_json_exports_per_worker_send_lag() {
             (1..=1).contains(&max_pending_depth),
             "expected 1 <= max_pending_depth <= 1 on thread {idx}, got {max_pending_depth}: {thread}"
         );
+        // The thread ran during its window, and no longer than the window
+        // plus scheduling slack; its run-queue wait depends on host load
+        #[cfg(target_os = "linux")]
+        {
+            let window_run_ns = thread
+                .get("window_run_ns")
+                .and_then(|v| v.as_u64())
+                .expect("worker_threads[].window_run_ns must be a u64");
+            assert!(
+                window_run_ns > 0 && window_run_ns <= 2_000_000_000,
+                "expected 0 < window_run_ns <= duration + 1 s on thread {idx}: {thread}"
+            );
+            thread
+                .get("window_wait_ns")
+                .and_then(|v| v.as_u64())
+                .expect("worker_threads[].window_wait_ns must be a u64");
+        }
     }
 
     assert!(

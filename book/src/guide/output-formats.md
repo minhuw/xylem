@@ -454,7 +454,9 @@ worker:
     "memory_nodes": [1],
     "cap_blocked_sends": 0,
     "write_blocked_sends": 0,
-    "max_pending_depth": 4
+    "max_pending_depth": 4,
+    "window_run_ns": 9871234567,
+    "window_wait_ns": 1234567
   }
 ]
 ```
@@ -485,6 +487,12 @@ worker:
   queued waiting for the connection to become writable).
 - `max_pending_depth`: highest `pending_count` observed on any connection of
   this thread during the measurement window.
+- `window_run_ns`, `window_wait_ns` (Linux only): nanoseconds this thread
+  ran on a CPU and waited on a run queue during the measurement window,
+  from fields 1 and 2 of `/proc/thread-self/schedstat`, read just before
+  the window opens and just after it closes. Unlike a CPU's run-queue
+  delay, which counts every task queued there, they show whether this
+  load thread was starved. Omitted on other operating systems.
 - `close_linger_timeouts` counts connections still closing when the linger
   deadline expired during worker teardown. Each ntcp worker reports this count,
   including zero. Other transports omit the field. The global threshold of
