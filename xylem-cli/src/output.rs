@@ -423,6 +423,16 @@ pub struct NtcpWindow {
     /// Reports predating them have none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tcp: BTreeMap<String, u64>,
+    /// Polls of the stack during the window, those that found nothing to do,
+    /// and the time spent in the latter; see
+    /// [`xylem_transport::NtcpCounters::empty_polls`]. Reports predating them
+    /// have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_polls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_poll_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dpdk_port_id: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -467,6 +477,9 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
             native_fallbacks: deltas(start.native_fallbacks, end.native_fallbacks),
             drops: deltas(start.drops, end.drops).into_iter().filter(|&(_, n)| n > 0).collect(),
             tcp: deltas(start.tcp, end.tcp),
+            polls: Some(end.polls - start.polls),
+            empty_polls: Some(end.empty_polls - start.empty_polls),
+            empty_poll_ns: Some(end.empty_poll_ns - start.empty_poll_ns),
             dpdk_port_id,
             dpdk_port_tx_packets,
         }
@@ -484,6 +497,11 @@ pub struct WorkerThread {
     pub memory_policy: String,
     /// The nodes the policy allocates from; empty for "none"
     pub memory_nodes: Vec<usize>,
+    /// The thread's requests completed inside the measurement window, error
+    /// replies included: its part of the global `total_requests`. Reports
+    /// predating it have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<u64>,
     /// Open-loop send-lag diagnostics for this thread; omitted when the thread
     /// sent no open-loop measurement requests
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -528,6 +546,7 @@ impl WorkerThread {
             thread_id,
             memory_policy: policy.mode.to_string(),
             memory_nodes: policy.nodes,
+            completed: None,
             send_lag: None,
             ntcp_counters: None,
             close_linger_timeouts: None,
@@ -1688,9 +1707,13 @@ mod ntcp_window_tests {
                 "exits",
                 "graduate_rejects",
                 "tcp",
+                "polls",
+                "empty_polls",
+                "empty_poll_ns",
             ] {
                 assert!(counters.get(field).is_none(), "unexpected historical field {field}");
             }
+            assert!(json.get("completed").is_none(), "{json}");
             assert_eq!(serde_json::from_value::<WorkerThread>(json).unwrap(), worker);
         }
     }
@@ -1724,6 +1747,9 @@ mod ntcp_window_tests {
                 ("dsack_received", 7),
             ]
             .into(),
+            polls: 1_000,
+            empty_polls: 700,
+            empty_poll_ns: 90_000,
             dpdk_port_tx: Some((3, Some(400))),
         };
         let end = NtcpCounters {
@@ -1753,6 +1779,9 @@ mod ntcp_window_tests {
                 ("dsack_received", 7),
             ]
             .into(),
+            polls: 1_500,
+            empty_polls: 720,
+            empty_poll_ns: 93_000,
             dpdk_port_tx: Some((3, Some(412))),
         };
         let report = NtcpWindow::from((start(), end));
@@ -1775,6 +1804,10 @@ mod ntcp_window_tests {
         assert_eq!(report.tx_fallbacks["retx_ring_full"], 3);
         assert_eq!(report.native_fallbacks["tx_retx_ring_full"], 3);
         assert_eq!(report.dpdk_port_tx_packets, Some(12));
+        assert_eq!(
+            (&json["polls"], &json["empty_polls"], &json["empty_poll_ns"]),
+            (&500.into(), &20.into(), &3_000.into())
+        );
         // Only the reasons that counted during the window
         assert_eq!(json["drops"], serde_json::json!({ "FAST_PATH_SYNC_PENDING": 2 }));
         // Every stack count, including those that did not move
@@ -1799,6 +1832,9 @@ mod ntcp_window_tests {
         assert_eq!(idle["tx_fast_write_fraction"], JsonValue::Null);
         assert_eq!(idle["dpdk_port_tx_packets"], 0);
         assert_eq!(idle["graduations"], 0);
+        for field in ["polls", "empty_polls", "empty_poll_ns"] {
+            assert_eq!(idle[field], 0, "{field}");
+        }
         assert_eq!(idle["exits"]["rx_fallback"], 0);
         assert_eq!(idle["graduate_rejects"]["write_waiting"], 0);
         for unavailable in [None, Some(1)] {

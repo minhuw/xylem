@@ -299,6 +299,20 @@ pub struct NtcpCounters {
     /// (`out_segments`, `retransmitted_segments`, `timeouts`, ...), read
     /// with `drops`
     pub tcp: std::collections::BTreeMap<&'static str, u64>,
+    /// Cumulative service passes (one drive of the stack and one drain of its
+    /// events) made by [`ConnectionGroup::poll`]; one call makes at least
+    /// one, and passes made while connecting, sending or closing do not count
+    pub polls: u64,
+    /// Of those, the passes that found nothing to do: the drive received,
+    /// transmitted, discarded and reclaimed no packet and left no work or
+    /// events pending, and no connection was ready
+    pub empty_polls: u64,
+    /// Cumulative nanoseconds of the empty passes, each from the previous
+    /// clock reading in the same `poll` call (its entry, for the first pass)
+    /// to the pass's end. A backend with a file descriptor (TUN) sleeps
+    /// between those readings, so an empty pass includes the sleep before
+    /// it. The caller's work between `poll` calls is never included.
+    pub empty_poll_ns: u64,
     /// Whole-port device counter from its publishing worker. A failed read
     /// retains the port ID and leaves the value unavailable.
     ///

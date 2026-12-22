@@ -1157,6 +1157,9 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
                 ("dsack_received", stack.dsack_received),
             ]
             .into(),
+            polls: self.polls,
+            empty_polls: self.empty_polls,
+            empty_poll_ns: self.empty_poll_ns,
             dpdk_port_tx: None,
         }
     }
@@ -4102,6 +4105,12 @@ mod tests {
         let _server = EchoServer::start(b, true, ServerClose::OnEof);
         let mut group = client(a);
         let id = group.add_connection(&server_addr()).unwrap();
+        let polls = |group: &NtcpConnectionGroup<Wire>| {
+            let counters = group.ntcp_counters().unwrap();
+            (counters.polls, counters.empty_polls, counters.empty_poll_ns)
+        };
+        // Connecting services the stack without polling
+        assert_eq!(polls(&group), (0, 0, 0));
 
         let mut ready = Vec::new();
         group.poll(Duration::from_millis(20), &mut ready).unwrap();
@@ -4126,6 +4135,8 @@ mod tests {
             group.empty_poll_ns,
             span
         );
+        // The window's snapshot carries the counts as they are
+        assert_eq!(polls(&group), (group.polls, group.empty_polls, group.empty_poll_ns));
         group.close_all().unwrap();
     }
 }

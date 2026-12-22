@@ -452,6 +452,7 @@ worker:
     "thread_id": 15,
     "memory_policy": "bind",
     "memory_nodes": [1],
+    "completed": 7421930,
     "cap_blocked_sends": 0,
     "write_blocked_sends": 0,
     "max_pending_depth": 4,
@@ -485,6 +486,10 @@ On a NIC that does not measure `rx_missed`, `nic_rx_drops` reads:
   `"preferred_many"` or `"weighted_interleave"`).
 - `memory_nodes`: the nodes the policy allocates from, ascending; empty for
   `"none"` and `"local"`.
+- `completed`: the thread's requests completed inside the measurement window,
+  error replies included. Unlike `requests.completed` it excludes the drain's,
+  so the threads' counts add up to `global.total_requests`. Absent from
+  results of earlier releases.
 - `send_lag` (optional): present when the thread sent at least one open-loop
   measurement request (omitted for closed-loop threads), with:
   - `max_us`: maximum send lag observed on this thread, in microseconds.
@@ -532,6 +537,22 @@ On a NIC that does not measure `rx_missed`, `nic_rx_drops` reads:
   the same name compares the sum across workers and defaults to zero.
 
 Each ntcp worker records TCP fast-path measurements under `worker_threads[].ntcp_counters`. The `_start` and `_end` fields sample the load-loop boundaries. `fast_path_supported` reports network support, and `fast_path_active` is true when at least one flow is eligible for the fast path. `active_flows` and `sync_pending_flows` give the flow counts at each boundary. `graduations` counts entries into the fast path during the window. `exits` and `graduate_rejects` count exits and rejected entry attempts by reason during that window, including zero for each unused reason. `tx_fast_write_fraction` is the fraction of successful native writes admitted by the fast path. `drops` counts the packets the network discarded during the window, by ntcp drop reason, and lists only the reasons that counted any. `tcp` counts the stack's TCP segments, retransmits, timeouts, loss probes and recoveries during the window, under their log names (`out_segments`, `retransmitted_segments`, `timeout_retransmitted_segments`, `timeouts`, `loss_probes`, `loss_probe_recoveries`, `sack_recoveries`, `reno_recoveries`, `dsack_received`), including zero for each that did not move. Other transports omit the object. See [TCP fast-path counters](transports/ntcp.md#tcp-fast-path-counters).
+
+Three more fields of `ntcp_counters` tell whether the thread was saturated. A worker on a backend that spins (every one but TUN) uses 100% of its CPU whatever its load, so `window_run_ns` cannot:
+
+```json
+"ntcp_counters": {
+  "polls": 5120334,
+  "empty_polls": 3987120,
+  "empty_poll_ns": 6120458771
+}
+```
+
+- `polls`: the times the worker's poll loop serviced the stack during the window: one drive (receive, transmit, timers, reclaim) and one drain of its events. One call of the poll loop services it one or more times. Servicing the stack to open a connection does not count.
+- `empty_polls`: the `polls` that found nothing to do. The drive received, transmitted, discarded and reclaimed no packet and left no work or events pending, and no connection was ready to read or write. Requests are sent between polls, so a poll that only follows a send can be empty.
+- `empty_poll_ns`: nanoseconds spent in the `empty_polls`, on the worker's clock. The time of an empty poll starts at the last clock reading before it in the same call of the poll loop (the call's start, or the end of the previous poll) and ends after the poll. It excludes xylem's own work between calls: building and sending requests, reading and parsing responses, recording statistics.
+
+On a spinning backend, divide `empty_poll_ns` by the window's length for the share of the window the thread idled in the stack. Near 0, the thread always had work, so the client may limit the result. The share is a lower bound on the idle time: when a paced send is due within a millisecond, the poll loop returns after each poll, and the time between those calls is in neither the empty nor the busy polls. On TUN the worker sleeps until a packet arrives. The sleep is part of `empty_poll_ns` only if the poll after it is empty, so the share says nothing about saturation there; use `window_run_ns`. All three are absent from results of earlier releases.
 
 Older worker records remain readable, including those without `ntcp_counters`. When reading historical flags, xylem accepts `rpc_fast_enabled_start` and `rpc_fast_enabled_end` as aliases for the support samples and `rpc_fast_active_start` and `rpc_fast_active_end` for the activity samples. A historical `enabled` value of `false` could mean that the fast path was unsupported or that it was disabled. Before flow counts were recorded, activity flags described the network's burst mode. Historical flow counts and lifecycle metrics remain absent when those reports are re-emitted.
 

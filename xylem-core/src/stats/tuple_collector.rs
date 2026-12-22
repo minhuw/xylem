@@ -1808,6 +1808,22 @@ impl TupleStatsCollector {
         total
     }
 
+    /// Requests of every group completed inside the measurement window, error
+    /// replies included: [`Self::aggregate_global`]'s `total_requests`,
+    /// without its merge of the latencies
+    pub fn window_requests(&self) -> u64 {
+        if let Some(log) = &self.ordered {
+            return log.len() as u64 - log.drained;
+        }
+
+        let bucket_globals = self.buckets.values().filter_map(|bucket| bucket.global.as_ref());
+        self.global_total
+            .iter()
+            .chain(bucket_globals)
+            .map(|entry| entry.request_count)
+            .sum()
+    }
+
     /// Send lags of a group's open-loop requests
     pub fn send_lag(&self, group_id: usize) -> SendLagSummary {
         self.send_lags.get(&group_id).map(SendLagStats::summary).unwrap_or_default()
@@ -3774,6 +3790,7 @@ mod tests {
         assert_eq!(buckets, vec![(0, 1, 8), (2, 1, 8)]);
         let stats = collector.aggregate_global(Duration::from_secs(3));
         assert_eq!((stats.total_requests, stats.latency_sample_count), (2, 3));
+        assert_eq!(collector.window_requests(), 2);
         assert_eq!(collector.request_counts_global().completed, 3);
         assert_eq!(collector.latency_breakdown_global().service.sample_count, 3);
     }
@@ -5329,6 +5346,8 @@ mod tests {
             StatsRecorder::record_response(&mut c, 0, 1, Some(op), 32, d, &breakdown);
         }
         assert_eq!(c.ordered.is_some(), ordered);
+        assert_eq!(c.window_requests(), 80);
+        assert_eq!(c.aggregate_global(BUCKET).total_requests, 80);
         c
     }
 

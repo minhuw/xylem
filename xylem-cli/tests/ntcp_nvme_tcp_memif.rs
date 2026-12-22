@@ -848,6 +848,12 @@ fn run_nvme_memif_case(
     assert!(counters["native_fallbacks"]["rx_native_non_fast"].is_u64());
     assert!(counters["tcp"]["out_segments"].as_u64().unwrap() > 0, "{counters}");
     assert!(counters["tcp"]["retransmitted_segments"].is_u64(), "{counters}");
+    let polls = counters["polls"].as_u64().unwrap();
+    let empty_polls = counters["empty_polls"].as_u64().unwrap();
+    // Each response took a poll that was not empty
+    assert!(empty_polls < polls, "{counters}");
+    assert!(counters["empty_poll_ns"].is_u64(), "{counters}");
+    assert_eq!(worker["completed"], json["global"]["total_requests"], "{worker}");
     let requests = &json["global"]["requests"];
     let completed = requests["completed"].as_u64().expect("completed count");
     let errors = requests["errors"].as_u64().expect("errors count");

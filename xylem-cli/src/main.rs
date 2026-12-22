@@ -1028,6 +1028,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                      (scope={scope}, recorded={recorded}, reserved={reserved})"
                 );
             }
+            worker_thread.completed = Some(stats.window_requests());
             worker_thread.send_lag = diag.send_lag;
             worker_thread.ntcp_counters = diag.ntcp_counters;
             worker_thread.close_linger_timeouts = diag.close_linger_timeouts;

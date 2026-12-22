@@ -710,6 +710,7 @@ const MASKED_JSON: &str = r#"{
       "thread_id": CPU,
       "memory_policy": MEMORY_POLICY,
       "memory_nodes": MEMORY_NODES,
+      "completed": #,
       "cap_blocked_sends": 0,
       "write_blocked_sends": 0,
       "max_pending_depth": #,
@@ -761,6 +762,8 @@ fn assert_json_results(
         (threads.as_array().unwrap().len(), &threads[0]["thread_id"]),
         (1, &common::cpu().into())
     );
+    // The only thread completed every request of the window
+    assert_eq!(threads[0]["completed"], json["global"]["total_requests"]);
     let nodes = serde_json::to_string_pretty(nodes).unwrap().replace('\n', "\n      ");
     let mut expected = MASKED_JSON
         .replace("TARGET", target)
