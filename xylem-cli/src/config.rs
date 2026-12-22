@@ -506,11 +506,11 @@ impl ProfileConfig {
             }
             if valid_transport
                 && group.max_requests_per_connection.is_some()
-                && group.transport != "tcp"
+                && !matches!(group.transport.as_str(), "tcp" | "ntcp")
             {
                 errors.push(anyhow!(
                     "Traffic group {} '{}' max_requests_per_connection is only supported on the \
-                     tcp transport",
+                     tcp and ntcp transports",
                     i,
                     group.name
                 ));
@@ -2359,14 +2359,14 @@ file = "results/test.json"
             "{error}"
         );
 
-        // Non-TCP transports reject max_requests_per_connection
+        // Transports other than tcp and ntcp reject max_requests_per_connection
         for transport in ["udp", "unix"] {
             let error = udp_profile("xylem-echo", transport, "max_requests_per_connection = 1")
                 .unwrap_err();
             assert!(
-                error
-                    .to_string()
-                    .contains("max_requests_per_connection is only supported on the tcp transport"),
+                error.to_string().contains(
+                    "max_requests_per_connection is only supported on the tcp and ntcp transports"
+                ),
                 "{transport}: {error}"
             );
         }

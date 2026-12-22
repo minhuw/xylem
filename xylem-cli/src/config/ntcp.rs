@@ -883,6 +883,13 @@ prefix_len = 24
         }
 
         #[test]
+        fn connections_may_be_limited_to_a_number_of_requests() {
+            let mut config = profile(&[("ntcp", "[0, 1]")], TWO_ENDPOINTS);
+            config.traffic_groups[0].max_requests_per_connection = Some(1);
+            config.validate().unwrap();
+        }
+
+        #[test]
         fn missing_section_is_rejected() {
             let message = error(&[("ntcp", "[0]")], "");
             assert!(message.contains("no [ntcp] section"), "{message}");

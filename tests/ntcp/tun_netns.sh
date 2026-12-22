@@ -16,19 +16,36 @@
 # take the first two CPUs this script may run on, so pinning them never
 # warns.
 #
-# Usage: tests/ntcp/tun_netns.sh            (builds, then runs both scenarios)
+# nginx listens on 0.0.0.0:8080 and 8081 for the scenarios with one request per
+# connection (`Connection: close`), in closed loop and with Poisson arrivals
+# and group dispatch. They fail if a request fails or if ntcp closes more
+# than 1% of its connections before the server, which would hold their ports
+# in TIME-WAIT. They print how often the connections wrapped each thread's
+# 28,232 ephemeral ports. How punctual the sends were and how many segments
+# the server retransmitted depend on the host's load, so neither fails them.
+#
+# Usage: tests/ntcp/tun_netns.sh            (builds, then runs all scenarios)
 # Environment: NTCP_PROFILE=release|dev (default release), NTCP_DURATION
-# (default 3s), NTCP_CONNECTIONS (per thread, default 4).
+# (default 3s), NTCP_CONNECTIONS (per thread, default 4), NTCP_CLOSE_RATE
+# (Poisson requests per second over both threads, default 2000),
+# CARGO_TARGET_DIR.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PROFILE="${NTCP_PROFILE:-release}"
 DURATION="${NTCP_DURATION:-3s}"
 CONNECTIONS="${NTCP_CONNECTIONS:-4}"
+CLOSE_RATE="${NTCP_CLOSE_RATE:-2000}"
 PORT=9999
+# One per ntcp scenario: nginx closes first and so keeps each connection in
+# TIME-WAIT for 60 s, in which the kernel refuses some SYNs that another
+# ntcp run sends from the same port to the same server port
+HTTP_PORTS=(8080 8081)
+# Cargo takes a relative CARGO_TARGET_DIR from where it runs, $ROOT below
+TARGET_ROOT="$(cd "$ROOT" && realpath -m "${CARGO_TARGET_DIR:-target}")"
 case "$PROFILE" in
-release) TARGET_DIR="$ROOT/target/release" ;;
-dev) TARGET_DIR="$ROOT/target/debug" ;;
+release) TARGET_DIR="$TARGET_ROOT/release" ;;
+dev) TARGET_DIR="$TARGET_ROOT/debug" ;;
 *)
     echo "NTCP_PROFILE must be release or dev" >&2
     exit 2
@@ -36,7 +53,7 @@ dev) TARGET_DIR="$ROOT/target/debug" ;;
 esac
 
 if [[ "${1:-}" != "--inside" ]]; then
-    for tool in cargo unshare ip python3; do
+    for tool in cargo unshare ip python3 nginx; do
         if ! command -v "$tool" >/dev/null; then
             echo "$tool not found: run this in the flake's devShell (nix develop)" >&2
             exit 1
@@ -71,12 +88,12 @@ fi
 XYLEM="$TARGET_DIR/xylem"
 ECHO="$TARGET_DIR/xylem-echo-server"
 WORK="$(mktemp -d /tmp/xylem-ntcp-e2e.XXXXXX)"
-SERVER_PID=""
+SERVER_PIDS=()
 cleanup() {
-    if [[ -n "$SERVER_PID" ]]; then
-        kill "$SERVER_PID" 2>/dev/null || true
-        wait "$SERVER_PID" 2>/dev/null || true
-    fi
+    for pid in "${SERVER_PIDS[@]}"; do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -95,14 +112,44 @@ for i in 0 1; do
 done
 
 "$ECHO" --bind 0.0.0.0 --port "$PORT" --threads 2 >"$WORK/echo.log" 2>&1 &
-SERVER_PID=$!
-for _ in $(seq 50); do
-    if (exec 3<>"/dev/tcp/10.73.0.1/$PORT") 2>/dev/null; then
-        break
-    fi
-    sleep 0.1
+SERVER_PIDS+=($!)
+
+mkdir "$WORK/www"
+echo ok >"$WORK/www/index.html"
+cat >"$WORK/nginx.conf" <<EOF
+daemon off;
+# The namespace maps no other user
+user root root;
+worker_processes 2;
+pid $WORK/nginx.pid;
+error_log $WORK/nginx.log;
+events { worker_connections 1024; }
+http {
+    access_log off;
+    client_body_temp_path $WORK/body;
+    proxy_temp_path $WORK/proxy;
+    fastcgi_temp_path $WORK/fastcgi;
+    uwsgi_temp_path $WORK/uwsgi;
+    scgi_temp_path $WORK/scgi;
+    server {
+        listen 0.0.0.0:${HTTP_PORTS[0]} reuseport;
+        listen 0.0.0.0:${HTTP_PORTS[1]} reuseport;
+        root $WORK/www;
+    }
+}
+EOF
+nginx -e "$WORK/nginx.log" -c "$WORK/nginx.conf" &
+SERVER_PIDS+=($!)
+
+for port in "$PORT" "${HTTP_PORTS[@]}"; do
+    for _ in $(seq 50); do
+        if (exec 3<>"/dev/tcp/10.73.0.1/$port") 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
 done
-kill -0 "$SERVER_PID"
+kill -0 "${SERVER_PIDS[@]}"
 
 # xylem pins thread N to CPU N: use CPUs this process may run on
 read -r CPU0 CPU1 < <(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
@@ -129,6 +176,40 @@ connections_per_thread = $CONNECTIONS
 max_pending_per_connection = 1
 traffic_policy = { type = "closed-loop" }
 
+$(common_sections "$name")
+EOF
+}
+
+# close_profile NAME TRANSPORT PORT POLICY: one request per connection
+close_profile() {
+    local name=$1 transport=$2 port=$3 policy=$4
+    cat <<EOF
+[experiment]
+name = "$name"
+duration = "$DURATION"
+
+[validity]
+enabled = false
+
+[[traffic_groups]]
+name = "http"
+protocol = "http"
+target = "10.73.0.1:$port"
+transport = "$transport"
+threads = [$CPU0, $CPU1]
+connections_per_thread = $CONNECTIONS
+max_pending_per_connection = 1
+max_requests_per_connection = 1
+traffic_policy = $policy
+protocol_config = { method = "GET", path = "/index.html", host = "nginx", keep_alive = false }
+
+$(common_sections "$name")
+EOF
+}
+
+# common_sections NAME: the ntcp endpoints and the output file
+common_sections() {
+    cat <<EOF
 [ntcp]
 backend = "tun"
 mtu = 1500
@@ -139,7 +220,7 @@ endpoints = [
 
 [output]
 format = "json"
-file = "$WORK/$name.json"
+file = "$WORK/$1.json"
 EOF
 }
 
@@ -190,6 +271,47 @@ if problems:
 EOF
 }
 
+# run_close NAME TRANSPORT PORT POLICY
+run_close() {
+    local name=$1 transport=$2 port=$3 policy=$4 status=0
+    close_profile "$name" "$transport" "$port" "$policy" >"$WORK/$name.toml"
+    "$XYLEM" -P "$WORK/$name.toml" >"$WORK/$name.out" 2>&1 || status=$?
+    python3 - "$name" "$transport" "$status" "$WORK/$name.json" "$WORK/$name.out" <<'EOF' || FAILED=1
+import json, re, sys
+name, transport, status, result, log = sys.argv[1:]
+with open(log) as f:
+    lines = f.read().splitlines()
+problems = [] if status == "0" else [f"exit status {status}"]
+problems += [l for l in lines if re.search(r"\bERROR\b", l)]
+try:
+    with open(result) as f:
+        g = json.load(f)["global"]
+except Exception as e:
+    print(f"{name}: FAILED: no JSON results ({e})", *problems, *lines[-10:], sep="\n    ")
+    sys.exit(1)
+total, requests = g["total_requests"], g["requests"]
+if total == 0:
+    problems.append("no requests completed")
+problems += [f"{requests[k]} requests {k}" for k in ("failed", "timed_out", "errors") if requests[k]]
+connects = g["latency_breakdown"]["connect_us"]
+print(f"{name:<14} {total:>10} req  {g['throughput_rps']:>11.0f} req/s  "
+      f"connect p50 {connects['p50_us']:>6.1f} us  p99 {connects['p99_us']:>8.1f} us")
+if transport == "ntcp":
+    threads = re.findall(r"ntcp \(([\d.]+)\): .* time_wait=(\d+) opened=(\d+)", "\n".join(lines))
+    if len(threads) != 2:
+        problems.append(f"{len(threads)} ntcp summary lines, not 2")
+    for ip, time_wait, opened in threads:
+        time_wait, opened = int(time_wait), int(opened)
+        print(f"    {ip}: {opened} connections, {opened / 28232:.1f} port wraps, "
+              f"{time_wait} closed before the server")
+        if time_wait * 100 > opened:
+            problems.append(f"{ip} closed {time_wait} of {opened} connections before the server")
+if problems:
+    print(f"{name}: FAILED", *problems, sep="\n    ")
+    sys.exit(1)
+EOF
+}
+
 echo
 echo "xylem-echo, closed loop, $CONNECTIONS connections per thread, $DURATION"
 echo "-------------------------------------------------------------------------------"
@@ -197,6 +319,13 @@ run ntcp-1thread ntcp "[$CPU0]" 1
 run tcp-1thread tcp "[$CPU0]" 1
 run ntcp-2threads ntcp "[$CPU0, $CPU1]" 2
 run tcp-2threads tcp "[$CPU0, $CPU1]" 2
+
+echo
+echo "HTTP against nginx, one request per connection, $CONNECTIONS connections per thread, $DURATION"
+echo "-------------------------------------------------------------------------------"
+run_close ntcp-close ntcp "${HTTP_PORTS[0]}" '{ type = "closed-loop" }'
+run_close tcp-close tcp "${HTTP_PORTS[0]}" '{ type = "closed-loop" }'
+run_close ntcp-poisson ntcp "${HTTP_PORTS[1]}" "{ type = \"poisson\", rate = $CLOSE_RATE, dispatch = \"group\" }"
 
 if [[ "$FAILED" != 0 ]]; then
     echo "FAILED" >&2

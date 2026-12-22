@@ -56,7 +56,7 @@ use ntcp_native::{
     State, TimestampClock, TimestampEvent, TxTimestampEvent, TxTimestampOutcome,
     TxTimestampRequest, TxTimestampSource, TxTimestampStage, WorkBudget, WriteOptions,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::hash::Hash;
 use std::io::{self, Read};
@@ -94,6 +94,10 @@ pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long `close_all` waits for peer FINs and drives the final ACKs
 pub const DEFAULT_CLOSE_LINGER: Duration = Duration::from_millis(200);
+
+/// How long `close_after_peer` waits for the peer's FIN before the run
+/// fails: a lost FIN comes again within it, after 200 ms, then 400 ms, ...
+const FIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Connection limit of a TUN factory's stacks unless set with
 /// [`NtcpTunFactory::with_max_connections`]
@@ -226,7 +230,7 @@ impl From<DeviceCounters> for NicRxDrops {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct SlotState {
     /// The handshake completed (`Connected` event); only `add_connection`
-    /// reads it
+    /// and `finish_reconnect` read it
     connected: bool,
     /// Data may be waiting: set by `Readable` events, cleared by a receive
     /// that found nothing (or that did not fill the caller's buffer)
@@ -238,8 +242,9 @@ struct SlotState {
     closed: bool,
     /// The caller waits to send more (`set_write_interest`)
     write_interest: bool,
-    /// Writes may be accepted: cleared by a write that would block, set by
-    /// the `Writable` event ntcp latches after one
+    /// Writes may be accepted: set once the handshake completed, cleared by
+    /// a write that would block, set again by the `Writable` event ntcp
+    /// latches after one
     writable: bool,
 }
 
@@ -260,8 +265,11 @@ struct Slot<H> {
 /// Maps xylem connection ids to ntcp handles (`H`) and keeps each
 /// connection's readiness
 ///
-/// Ids are indices that start at 0 and are never reused, like the kernel
-/// groups' ids, even after a connection closes or fails to connect.
+/// Ids are indices that start at 0 and are never given to another
+/// `add_connection`, like the kernel groups' ids, even after a connection
+/// closes or fails to connect. A reconnect opens a new connection under its
+/// old id. Events name connections by handle, which ntcp never reuses, and a
+/// closed connection's handle maps to no id: its late events reach nobody.
 ///
 /// Readiness is kept like epoll's ready list: a connection that becomes
 /// ready is appended once, and entries that stopped being ready (or whose
@@ -295,11 +303,13 @@ impl<H: Copy + Eq + Hash> SlotTable<H> {
         self.slots.len() - 1
     }
 
-    /// Attach the open connection `handle` to the reserved id
+    /// Attach the open connection `handle` to the id, which is reserved or
+    /// whose connection closed; nothing of an earlier connection's state stays
     fn open(&mut self, id: usize, handle: H) {
         let slot = &mut self.slots[id];
         debug_assert!(slot.handle.is_none());
         slot.handle = Some(handle);
+        slot.state = SlotState::default();
         self.by_handle.insert(handle, id);
         self.live += 1;
     }
@@ -353,16 +363,22 @@ impl<H: Copy + Eq + Hash> SlotTable<H> {
         Some(handle)
     }
 
+    /// The handshake completed; a reconnect waits for it with write
+    /// interest, as for a kernel socket
     fn on_connected(&mut self, handle: H) {
         if let Some(&id) = self.by_handle.get(&handle) {
             self.slots[id].state.connected = true;
+            self.set_writable(id, true);
         }
     }
 
-    fn on_readable(&mut self, handle: H) {
-        if let Some(&id) = self.by_handle.get(&handle) {
-            self.set_readable(id, true);
-        }
+    /// Returns whether the handle has an id: false once closed locally
+    fn on_readable(&mut self, handle: H) -> bool {
+        let Some(&id) = self.by_handle.get(&handle) else {
+            return false;
+        };
+        self.set_readable(id, true);
+        true
     }
 
     /// Whether writes on `id` may be accepted
@@ -387,14 +403,17 @@ impl<H: Copy + Eq + Hash> SlotTable<H> {
         }
     }
 
-    /// The connection ended; bytes may still be buffered before its end
-    fn on_closed(&mut self, handle: H) {
-        if let Some(&id) = self.by_handle.get(&handle) {
-            let state = &mut self.slots[id].state;
-            state.readable = true;
-            state.closed = true;
-            self.enqueue(id);
-        }
+    /// The connection ended; bytes may still be buffered before its end.
+    /// Returns whether the handle has an id: false once closed locally
+    fn on_closed(&mut self, handle: H) -> bool {
+        let Some(&id) = self.by_handle.get(&handle) else {
+            return false;
+        };
+        let state = &mut self.slots[id].state;
+        state.readable = true;
+        state.closed = true;
+        self.enqueue(id);
+        true
     }
 
     /// The whole network stopped: every live connection has ended
@@ -439,6 +458,90 @@ impl<H: Copy + Eq + Hash> SlotTable<H> {
 
     fn len(&self) -> usize {
         self.live
+    }
+}
+
+// =============================================================================
+// Closing connections
+// =============================================================================
+
+/// Connections without an id that still hold one of the stack's connection
+/// slots, until their close handshake is done; one in TIME-WAIT holds only
+/// its port
+#[derive(Default)]
+struct Closing {
+    /// Closed locally, until their `Closed` event
+    closed: HashSet<ConnId>,
+    /// Open until the peer's FIN arrives (`close_after_peer`)
+    awaiting_fin: HashSet<ConnId>,
+    /// When each awaited FIN is overdue, earliest first; an entry outlives
+    /// its wait until it is first
+    fin_deadlines: VecDeque<(u64, ConnId)>,
+}
+
+impl Closing {
+    /// Close `conn` once the peer's FIN arrived, due by `deadline`; returns
+    /// whether it closed already
+    fn await_fin<P: PacketIo>(
+        &mut self,
+        network: &mut Network<P>,
+        conn: ConnId,
+        deadline: u64,
+    ) -> bool {
+        self.awaiting_fin.insert(conn);
+        self.fin_deadlines.push_back((deadline, conn));
+        self.read_to_fin(network, conn)
+    }
+
+    /// Discard what arrived on `conn` if it awaits the peer's FIN, and close
+    /// it if the FIN did; returns whether it closed
+    fn read_to_fin<P: PacketIo>(&mut self, network: &mut Network<P>, conn: ConnId) -> bool {
+        if !self.awaiting_fin.contains(&conn) {
+            return false;
+        }
+        let mut surplus = [0; 256];
+        loop {
+            match network.try_read(conn, &mut surplus) {
+                Ok(ReadOutcome::Data { .. } | ReadOutcome::EmptyBuffer) => {}
+                // The refused read arms Readable, which the FIN raises
+                Err(e) if e.is_would_block() => return false,
+                Ok(ReadOutcome::Eof) | Err(_) => break,
+            }
+        }
+        self.awaiting_fin.remove(&conn);
+        // The FIN goes out on the next drive
+        if network.close(conn).is_ok() {
+            self.closed.insert(conn);
+        }
+        true
+    }
+
+    /// `conn` ended; the stack frees its slot only once it is closed locally
+    fn on_closed<P: PacketIo>(&mut self, network: &mut Network<P>, conn: ConnId) {
+        if self.awaiting_fin.remove(&conn) {
+            let _ = network.close(conn);
+        }
+        self.closed.remove(&conn);
+    }
+
+    /// A connection whose FIN is overdue at `now`, if any
+    fn overdue(&mut self, now: u64) -> Option<ConnId> {
+        while let Some(&(deadline, conn)) = self.fin_deadlines.front() {
+            if self.awaiting_fin.contains(&conn) {
+                return (deadline <= now).then_some(conn);
+            }
+            self.fin_deadlines.pop_front();
+        }
+        None
+    }
+
+    /// Close every connection that awaits the peer's FIN
+    fn give_up_fins<P: PacketIo>(&mut self, network: &mut Network<P>) {
+        for conn in self.awaiting_fin.drain() {
+            if network.close(conn).is_ok() {
+                self.closed.insert(conn);
+            }
+        }
     }
 }
 
@@ -614,8 +717,8 @@ impl CounterLog {
 pub struct NtcpConnectionGroup<P: NtcpBackend> {
     network: Network<P>,
     slots: SlotTable<ConnId>,
-    /// Locally closed connections still waiting for the TCP close handshake
-    closing: Vec<ConnId>,
+    /// Connections that gave up their id but not yet their stack slot
+    closing: Closing,
     /// Cumulative number of connections still waiting for that handshake at the linger deadline
     close_linger_timeouts: u64,
     /// Discards a test counts in the network's at teardown, for those no
@@ -636,7 +739,8 @@ pub struct NtcpConnectionGroup<P: NtcpBackend> {
     /// [`NtcpBackend::nic_tx_packets`], for a backend whose queue does not
     /// know its port's netdev (mlx5)
     nic_tx_reader: Option<NicTxReader>,
-    /// A push since the last drive left work for a drive (`more_work`)
+    /// A push since the last drive left work for a drive (`more_work`), or a
+    /// close did, which the network's next deadline does not cover
     push_work: bool,
     /// The last drive left a frame waiting for backend room
     tx_blocked: bool,
@@ -650,6 +754,8 @@ pub struct NtcpConnectionGroup<P: NtcpBackend> {
     counter_log: CounterLog,
     /// Positive receipts from the native scalar try_write API, across all connections.
     tx_accepted_writes: u64,
+    /// Connections the network opened, reconnects included
+    opened: u64,
     /// Total `service()` iterations in `poll()`
     polls: u64,
     /// `poll()` iterations with no packet, reclaim, event, or readiness work
@@ -713,7 +819,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         Ok(Self {
             network,
             slots: SlotTable::new(),
-            closing: Vec::new(),
+            closing: Closing::default(),
             close_linger_timeouts: 0,
             #[cfg(test)]
             test_drops: ntcp::DropCounts::default(),
@@ -731,6 +837,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             close_linger: DEFAULT_CLOSE_LINGER,
             counter_log: CounterLog::new(counters_interval),
             tx_accepted_writes: 0,
+            opened: 0,
             polls: 0,
             empty_polls: 0,
             empty_poll_ns: 0,
@@ -979,6 +1086,82 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         }
     }
 
+    /// Open a connection to `target`; its SYN leaves in the next push or drive
+    fn connect(&mut self, target: &SocketAddr) -> Result<ConnId> {
+        let conn = self.network.connect(*target).map_err(|e| match e {
+            ntcp_native::Error::NoMemory => Error::Io(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!(
+                    "ntcp connect to {target}: buffer memory exhausted (ENOMEM): {} of {} bytes \
+                     charged with {} connections open",
+                    self.network.stack_counters().buffer_bytes,
+                    self.network.config().tcp.max_buffer_bytes,
+                    self.slots.len()
+                ),
+            )),
+            ntcp_native::Error::Capacity => Error::Connection(format!(
+                "ntcp connect to {target}: all {} connection slots of the stack are taken: {} \
+                 connections open, {} closed ones whose close handshake is not done, {} waiting \
+                 for the server to close them after their last response",
+                self.network.config().tcp.max_connections,
+                self.slots.len(),
+                self.closing.closed.len(),
+                self.closing.awaiting_fin.len()
+            )),
+            ntcp_native::Error::AddressNotAvailable => Error::Connection(format!(
+                "ntcp connect to {target}: no ephemeral port is left for this destination \
+                 (EADDRNOTAVAIL): {} connections in TIME-WAIT, {} open and {} closing hold \
+                 ports; a connection the client closes before the server's FIN arrives holds \
+                 its port in TIME-WAIT for {} s",
+                self.network.stack_counters().time_wait_connections,
+                self.slots.len(),
+                self.closing.closed.len() + self.closing.awaiting_fin.len(),
+                self.network.config().tcp.connection.time_wait_us / 1_000_000
+            )),
+            e => self.network_error(&format!("ntcp connect to {target}"), e),
+        })?;
+        self.opened += 1;
+        if self.stamp_records.is_empty() {
+            self.stamp_records = stamp_records(conn);
+        }
+        Ok(conn)
+    }
+
+    /// Forget the drained TX timestamps of `id`, which a reconnect gives to
+    /// another connection, whose stream positions start over
+    fn drop_stamps(&mut self, id: usize) {
+        self.tx_stamps.retain(|stamp| stamp.conn_id != id);
+    }
+
+    /// Set the options of `id`'s connection `conn` once it is connected; on
+    /// an error the connection is gone
+    fn set_options(&mut self, id: usize, conn: ConnId) -> Result<()> {
+        // Requests are small and latency-bound: never hold them back (Nagle)
+        if let Err(e) = self.network.set_nodelay(conn, true) {
+            self.slots.remove(id);
+            let _ = self.network.abort(conn);
+            return Err(self.network_error("ntcp set_nodelay", e));
+        }
+        Ok(())
+    }
+
+    /// The error of a server that left a connection open past the FIN
+    /// timeout after its last response, if any did
+    fn overdue_fin(&mut self) -> Result<()> {
+        let Some(conn) = self.closing.overdue(self.last_tick) else {
+            return Ok(());
+        };
+        let ends = match self.network.connection_info(conn) {
+            Ok(info) => format!("{} -> {}", info.local, info.peer),
+            Err(_) => "?".to_string(),
+        };
+        Err(Error::Connection(format!(
+            "ntcp: the server did not close connection {ends} within {FIN_TIMEOUT:?} of its last \
+             response, as the protocol asks of it ({} connections wait for the server's FIN)",
+            self.closing.awaiting_fin.len()
+        )))
+    }
+
     /// Drive the network once: receive, transmit, timers and reclaim
     fn drive(&mut self) -> Result<DriveReport> {
         let now = self.now();
@@ -1001,14 +1184,26 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         for _ in 0..1024 {
             let report = self.network.drain_events(&mut self.events);
             for event in &self.events[..report.written] {
-                match *event {
-                    Event::Connected(id) => self.slots.on_connected(id),
+                let known = match *event {
+                    Event::Connected(id) => {
+                        self.slots.on_connected(id);
+                        true
+                    }
                     Event::Readable(id) => self.slots.on_readable(id),
                     Event::Closed { connection, .. } => self.slots.on_closed(connection),
-                    Event::NetworkStopped => self.slots.on_stopped(),
+                    Event::NetworkStopped => {
+                        self.slots.on_stopped();
+                        true
+                    }
                     // Latched after a write would block
-                    Event::Writable(id) => self.slots.on_writable(id),
-                    _ => {}
+                    Event::Writable(id) => {
+                        self.slots.on_writable(id);
+                        true
+                    }
+                    _ => true,
+                };
+                if !known {
+                    self.push_work |= on_closing_event(&mut self.closing, &mut self.network, event);
                 }
             }
             if !report.more || report.written == 0 {
@@ -1232,6 +1427,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         for id in ids {
             self.close(id)?;
         }
+        self.closing.give_up_fins(&mut self.network);
 
         // Keep driving so the FINs, their retransmissions and the final
         // ACKs reach the peers; dropping the network sends nothing
@@ -1252,9 +1448,9 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
                 return Ok(());
             }
             if self.now() >= deadline {
-                let pending = self.closing.len();
+                let pending = self.closing.closed.len();
                 self.close_linger_timeouts += pending as u64;
-                self.closing.clear();
+                self.closing.closed.clear();
                 tracing::debug!(
                     "ntcp: {pending} connection(s) still closing after the {:?} linger",
                     self.close_linger
@@ -1299,7 +1495,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             0.0
         };
         tracing::info!(
-            "ntcp ({}): rx={} tx={} discarded={} arp_rx={} arp_tx={} \
+            "ntcp ({}): rx={} tx={} discarded={} arp_rx={} arp_tx={} time_wait={} opened={} \
              polls={} empty_polls={} busy_polls_pct={:.2} busy_time_pct={:.2}",
             self.network.config().local_address,
             counters.received,
@@ -1307,6 +1503,8 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             counters.discarded,
             counters.arp_received,
             counters.arp_sent,
+            counters.time_wait_connections,
+            self.opened,
             self.polls,
             self.empty_polls,
             busy_polls_pct,
@@ -1519,11 +1717,11 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     /// In FIN-WAIT-2 the peer has ACKed our FIN and can still send its own FIN.
     fn closes_done(&mut self) -> bool {
         let network = &self.network;
-        self.closing.retain(|&id| match network.connection_info(id) {
+        self.closing.closed.retain(|&id| match network.connection_info(id) {
             Ok(info) => !matches!(info.state, State::Closed | State::TimeWait),
             Err(_) => false,
         });
-        self.closing.is_empty()
+        self.closing.closed.is_empty()
     }
 }
 
@@ -1718,6 +1916,24 @@ fn wait_fd(fd: RawFd, events: libc::c_short, wait_ns: u64) -> Result<()> {
     Ok(())
 }
 
+/// Apply an event of a connection without an id; returns whether it closed
+/// the connection, which leaves work for a drive
+#[cold]
+fn on_closing_event<P: PacketIo>(
+    closing: &mut Closing,
+    network: &mut Network<P>,
+    event: &Event,
+) -> bool {
+    match *event {
+        Event::Readable(conn) => closing.read_to_fin(network, conn),
+        Event::Closed { connection, .. } => {
+            closing.on_closed(network, connection);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Scratch records for `drain_timestamps`, all naming `connection`
 fn stamp_records(connection: ConnId) -> Vec<TimestampEvent> {
     let placeholder = TimestampEvent {
@@ -1741,22 +1957,7 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
     fn add_connection(&mut self, target: &SocketAddr) -> Result<usize> {
         // Take an id only once ntcp accepted the connection, so that a
         // refused `connect` leaves nothing behind
-        let conn = self.network.connect(*target).map_err(|e| match e {
-            ntcp_native::Error::NoMemory => Error::Io(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!(
-                    "ntcp connect to {target}: buffer memory exhausted (ENOMEM): {} of {} bytes \
-                     charged with {} connections open",
-                    self.network.stack_counters().buffer_bytes,
-                    self.network.config().tcp.max_buffer_bytes,
-                    self.slots.len()
-                ),
-            )),
-            e => self.network_error(&format!("ntcp connect to {target}"), e),
-        })?;
-        if self.stamp_records.is_empty() {
-            self.stamp_records = stamp_records(conn);
-        }
+        let conn = self.connect(target)?;
         let id = self.slots.reserve();
         // Attach the handle right away: the drains below apply its
         // `Connected` or `Closed` event to the slot, just like other
@@ -1801,13 +2002,41 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
             }
         }
 
-        // Requests are small and latency-bound: never hold them back (Nagle)
-        if let Err(e) = self.network.set_nodelay(conn, true) {
-            self.slots.remove(id);
-            let _ = self.network.abort(conn);
-            return Err(self.network_error("ntcp set_nodelay", e));
-        }
+        self.set_options(id, conn)?;
         Ok(id)
+    }
+
+    /// Never connects at once: `poll` reports the id once the handshake
+    /// completed or failed. The SYN leaves here, as in a kernel connect.
+    fn start_reconnect(&mut self, conn_id: usize, target: &SocketAddr) -> Result<bool> {
+        self.close(conn_id)?;
+        self.overdue_fin()?;
+        let conn = self.connect(target)?;
+        self.slots.open(conn_id, conn);
+        self.slots.set_write_interest(conn_id, true);
+        self.push(conn)?;
+        Ok(false)
+    }
+
+    fn finish_reconnect(&mut self, conn_id: usize) -> Result<bool> {
+        let conn = self.slots.handle(conn_id)?;
+        let SlotState { connected, closed, .. } = *self.slots.state_mut(conn_id);
+        if closed {
+            let info = self.network.connection_info(conn).ok();
+            self.close(conn_id)?;
+            let reason = info.and_then(|info| info.reason);
+            let target = info.map_or_else(|| "?".to_string(), |info| info.peer.to_string());
+            return Err(closed_error(
+                format!("Connection to {target} failed: {}", reason_text(reason)),
+                reason,
+            ));
+        }
+        if !connected {
+            return Ok(false);
+        }
+        self.slots.set_write_interest(conn_id, false);
+        self.set_options(conn_id, conn)?;
+        Ok(true)
     }
 
     fn send(&mut self, conn_id: usize, data: &[u8]) -> Result<SendReceipt> {
@@ -2001,12 +2230,32 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
     }
 
     fn close(&mut self, conn_id: usize) -> Result<()> {
+        // Its `Closed` event was drained already, and no other will come
+        let ended = self.slots.slots.get(conn_id).is_some_and(|slot| slot.state.closed);
         if let Some(conn) = self.slots.remove(conn_id) {
             // The FIN goes out on a later drive (poll or close_all). A
             // connection that already ended may refuse; it is gone either way
-            if self.network.close(conn).is_ok() {
-                self.closing.push(conn);
+            if self.network.close(conn).is_ok() && !ended {
+                self.closing.closed.insert(conn);
             }
+            self.drop_stamps(conn_id);
+        }
+        Ok(())
+    }
+
+    /// Closes once the peer's FIN was read, so that TIME-WAIT and its hold
+    /// on the port are the peer's: ntcp gives a port in TIME-WAIT to no
+    /// other connection. `poll` hears the FIN; one that does not come within
+    /// [`FIN_TIMEOUT`] fails a later `start_reconnect` or `close_all`.
+    fn close_after_peer(&mut self, conn_id: usize) -> Result<()> {
+        let ended = self.slots.slots.get(conn_id).is_some_and(|slot| slot.state.closed);
+        if ended {
+            return self.close(conn_id);
+        }
+        if let Some(conn) = self.slots.remove(conn_id) {
+            let deadline = self.last_tick.saturating_add(ticks(FIN_TIMEOUT));
+            self.push_work |= self.closing.await_fin(&mut self.network, conn, deadline);
+            self.drop_stamps(conn_id);
         }
         Ok(())
     }
@@ -2014,10 +2263,12 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
     /// Close every connection, then fail if the fast path aborted any
     /// connection for a sync that would have rewound RCV.NXT, at any time
     /// of the run, the drain and this close included: the network counted
-    /// FAST_PATH_RX_REWIND
+    /// FAST_PATH_RX_REWIND. Fails too if a server never closed a connection
+    /// it was to close (`close_after_peer`).
     fn close_all(&mut self) -> Result<()> {
         self.report_counters();
-        let closed = self.close_and_linger();
+        let overdue = self.overdue_fin();
+        let closed = self.close_and_linger().and(overdue);
         // Read after the linger, which drives the network too
         rx_rewind_failure(self.network.config().local_address, &self.teardown_counters())
             .and(closed)
@@ -2154,7 +2405,7 @@ mod tests {
 
         // EOF and close stay ready: the worker closes the connection
         table.set_eof(0);
-        table.on_closed(2);
+        assert!(table.on_closed(2));
         table.collect_ready(&mut ready);
         assert_eq!(ready, [0, 2]);
         table.state_mut(2).readable = false;
@@ -2167,6 +2418,41 @@ mod tests {
         table.collect_ready(&mut ready);
         assert!(ready.is_empty());
         table.on_readable(2);
+        assert!(!table.any_ready());
+    }
+
+    #[test]
+    fn a_reused_id_sees_only_its_new_connection() {
+        let mut table = SlotTable::<u32>::new();
+        let id = table.reserve();
+        table.open(id, 10);
+        table.set_eof(id);
+        assert!(table.on_closed(10));
+        table.remove(id);
+        // The id is still on the ready list from the old connection
+        table.open(id, 11);
+        table.set_write_interest(id, true);
+        let mut ready = Vec::new();
+        table.collect_ready(&mut ready);
+        assert!(ready.is_empty());
+
+        // Late events of the old connection reach nobody
+        table.on_connected(10);
+        table.on_readable(10);
+        table.on_writable(10);
+        assert!(!table.on_closed(10));
+        assert!(!table.any_ready());
+        let waiting = SlotState {
+            write_interest: true,
+            ..Default::default()
+        };
+        assert_eq!(*table.state_mut(id), waiting);
+
+        // Its own handshake makes it ready
+        table.on_connected(11);
+        table.collect_ready(&mut ready);
+        assert_eq!(ready, [id]);
+        table.set_write_interest(id, false);
         assert!(!table.any_ready());
     }
 
@@ -2582,6 +2868,8 @@ mod tests {
         After(usize),
         /// By a reset (RST), after echoing this many bytes
         ResetAfter(usize),
+        /// On its own, by a reset if `reset`, once the test releases it
+        Released { release: Arc<AtomicBool>, reset: bool },
         /// Never: the connection stays half-open after the client's FIN
         Never,
     }
@@ -2669,9 +2957,16 @@ mod tests {
                         false
                     }
                     ServerClose::After(n) | ServerClose::ResetAfter(n) => !open || *echoed >= *n,
+                    ServerClose::Released { release, .. } => {
+                        !open || release.load(Ordering::Relaxed)
+                    }
                     ServerClose::DelayedFin { .. } | ServerClose::Never => false,
                 };
-                if close_now && matches!(close, ServerClose::ResetAfter(_)) {
+                let reset = matches!(
+                    close,
+                    ServerClose::ResetAfter(_) | ServerClose::Released { reset: true, .. }
+                );
+                if close_now && reset {
                     let _ = network.abort(*id);
                 } else if close_now {
                     let _ = network.close(*id);
@@ -3188,6 +3483,240 @@ mod tests {
         group.set_close_linger(Duration::ZERO);
         group.close_all().unwrap();
         assert_eq!(group.close_linger_timeouts(), Some(4));
+    }
+
+    /// Reconnect `id` to `target` and poll until the handshake ended
+    fn reconnect<P: NtcpBackend>(
+        group: &mut NtcpConnectionGroup<P>,
+        id: usize,
+        target: SocketAddr,
+    ) -> Result<()> {
+        assert!(!group.start_reconnect(id, &target)?);
+        let mut ready = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "the handshake did not end");
+            group.poll(Duration::from_millis(100), &mut ready).unwrap();
+            if ready.contains(&id) && group.finish_reconnect(id)? {
+                return Ok(());
+            }
+        }
+    }
+
+    #[test]
+    fn reconnects_reuse_the_id_and_give_their_stack_slots_back() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::After(6));
+        let mut group = client(a);
+        let id = group.add_connection(&server_addr()).unwrap();
+        // More connections than the stack has slots
+        for _ in 0..3 * group.network().config().tcp.max_connections {
+            let old = group.slots.handle(id).unwrap();
+            let port = group.local_addr(id).unwrap().port();
+            // Two writes with no ACK between them: TCP_NODELAY sends both
+            group.send(id, b"one").unwrap();
+            group.send(id, b"two").unwrap();
+            assert_eq!(group.transport_info(id).unwrap().notsent_bytes, 0);
+            assert_eq!(recv_exact(&mut group, id, 6), b"onetwo");
+            reconnect(&mut group, id, server_addr()).unwrap();
+            assert_ne!(group.slots.handle(id).unwrap(), old);
+            assert_ne!(group.local_addr(id).unwrap().port(), port);
+            assert_eq!(group.len(), 1);
+        }
+        assert_eq!(group.slots.slots.len(), 1);
+        group.close_all().unwrap();
+        assert_eq!(group.close_linger_timeouts(), Some(0));
+    }
+
+    #[test]
+    fn a_late_fin_of_the_old_connection_leaves_the_new_one_alone() {
+        let (a, b) = link();
+        let release = Arc::new(AtomicBool::new(false));
+        let (closed, _peer_closed) = mpsc::channel();
+        let _server = EchoServer::start(
+            b,
+            true,
+            ServerClose::DelayedFin { release: release.clone(), closed },
+        );
+        let mut group = client(a);
+        let id = group.add_connection(&server_addr()).unwrap();
+        let old = group.slots.handle(id).unwrap();
+        reconnect(&mut group, id, server_addr()).unwrap();
+        assert!(group.closing.closed.contains(&old));
+
+        // The server's FIN ends the old connection: only the close hears it
+        release.store(true, Ordering::Relaxed);
+        let mut ready = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while group.closing.closed.contains(&old) {
+            assert!(Instant::now() < deadline, "the old connection did not end");
+            group.poll(Duration::from_millis(10), &mut ready).unwrap();
+            assert!(ready.is_empty(), "{ready:?}");
+        }
+        group.send(id, b"ping").unwrap();
+        assert_eq!(recv_exact(&mut group, id, 4), b"ping");
+        group.close_all().unwrap();
+    }
+
+    /// Poll until every connection without an id has given its slot back
+    fn finish_closes<P: NtcpBackend>(group: &mut NtcpConnectionGroup<P>) {
+        let mut ready = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !group.closing.awaiting_fin.is_empty() || !group.closing.closed.is_empty() {
+            assert!(Instant::now() < deadline, "the closes did not finish");
+            group.poll(Duration::from_millis(1), &mut ready).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_connection_its_peer_closes_leaves_its_port_free() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::After(4));
+        let mut config = network_config(CLIENT);
+        config.ephemeral_ports = 40_000..=40_001;
+        let mut group = NtcpConnectionGroup::new(config, a).unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        for _ in 0..10 {
+            group.send(id, b"ping").unwrap();
+            assert_eq!(recv_exact(&mut group, id, 4), b"ping");
+            group.close_after_peer(id).unwrap();
+            assert_eq!(group.len(), 0);
+            reconnect(&mut group, id, server_addr()).unwrap();
+            finish_closes(&mut group);
+            assert_eq!(group.network().stack_counters().time_wait_connections, 0);
+        }
+        group.close_all().unwrap();
+    }
+
+    #[test]
+    fn the_next_connection_opens_while_the_last_one_waits_for_its_peer() {
+        for reset in [false, true] {
+            let (a, b) = link();
+            let release = Arc::new(AtomicBool::new(false));
+            let _server = EchoServer::start(
+                b,
+                true,
+                ServerClose::Released { release: release.clone(), reset },
+            );
+            let mut group = client(a);
+            let id = group.add_connection(&server_addr()).unwrap();
+            let old = group.slots.handle(id).unwrap();
+            group.send(id, b"last").unwrap();
+            assert_eq!(recv_exact(&mut group, id, 4), b"last");
+            group.close_after_peer(id).unwrap();
+            reconnect(&mut group, id, server_addr()).unwrap();
+            group.send(id, b"next").unwrap();
+            assert_eq!(recv_exact(&mut group, id, 4), b"next");
+            // Its own FIN waits for the server's
+            assert!(group.closing.awaiting_fin.contains(&old));
+            let info = group.network().connection_info(old).unwrap();
+            assert_eq!(info.state, State::Established);
+
+            // Once the delayed ACK of "next" is out, waiting is no work
+            group.poll(Duration::from_millis(100), &mut Vec::new()).unwrap();
+            let busy = group.polls - group.empty_polls;
+            group.poll(Duration::from_millis(20), &mut Vec::new()).unwrap();
+            assert_eq!(group.polls - group.empty_polls, busy);
+
+            release.store(true, Ordering::Relaxed);
+            finish_closes(&mut group);
+            assert!(group.polls - group.empty_polls > busy);
+            // The drive after its `Closed` event frees the slot
+            group.poll(Duration::ZERO, &mut Vec::new()).unwrap();
+            assert!(group.network().connection_info(old).is_err());
+            assert_eq!(group.network().stack_counters().time_wait_connections, 0);
+            group.close_all().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_server_that_never_closes_its_connection_fails_the_run() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::Never);
+        let mut group = client(a);
+        group.set_close_linger(Duration::ZERO);
+        let id = group.add_connection(&server_addr()).unwrap();
+        let local = group.local_addr(id).unwrap();
+        group.close_after_peer(id).unwrap();
+        reconnect(&mut group, id, server_addr()).unwrap();
+        // Its time is up
+        group.closing.fin_deadlines[0].0 = 0;
+        let overdue = format!("the server did not close connection {local} -> {}", server_addr());
+        for err in [group.start_reconnect(id, &server_addr()), group.close_all().map(|()| false)] {
+            let err = err.unwrap_err();
+            assert!(matches!(&err, Error::Connection(m) if m.contains(&overdue)), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_refused_reconnect_is_the_peer_s_end() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::OnEof);
+        let mut group = client(a);
+        let id = group.add_connection(&server_addr()).unwrap();
+        // Nobody listens there: the server's stack answers with a RST
+        let closed_port = SocketAddr::new(SERVER.parse().unwrap(), PORT + 1);
+        let err = reconnect(&mut group, id, closed_port).unwrap_err();
+        assert!(matches!(&err, Error::Closed(Closer::Peer, m) if m.ends_with("Reset")), "{err}");
+        assert_eq!(group.len(), 0);
+        assert!(matches!(group.finish_reconnect(id), Err(Error::Connection(_))));
+        group.close_all().unwrap();
+    }
+
+    #[test]
+    fn an_unanswered_reconnect_stays_unready_until_closed() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::OnEof);
+        let muted = Arc::new(AtomicBool::new(false));
+        let wire = MutedWire { wire: a, muted: muted.clone() };
+        let mut group = NtcpConnectionGroup::new(network_config(CLIENT), wire).unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        muted.store(true, Ordering::Relaxed);
+        assert!(!group.start_reconnect(id, &server_addr()).unwrap());
+        let mut ready = vec![usize::MAX];
+        group.poll(Duration::from_millis(50), &mut ready).unwrap();
+        assert!(ready.is_empty(), "{ready:?}");
+        assert!(!group.finish_reconnect(id).unwrap());
+
+        // The worker closes it at its connect timeout
+        group.close(id).unwrap();
+        assert_eq!(group.len(), 0);
+        muted.store(false, Ordering::Relaxed);
+        reconnect(&mut group, id, server_addr()).unwrap();
+        group.send(id, b"ping").unwrap();
+        assert_eq!(recv_exact(&mut group, id, 4), b"ping");
+    }
+
+    #[test]
+    fn a_reconnect_without_a_stack_slot_or_a_port_names_what_ran_out() {
+        // The server never closes, so the closed connection keeps its slot
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::Never);
+        let mut config = network_config(CLIENT);
+        config.tcp.max_connections = 1;
+        let mut group = NtcpConnectionGroup::new(config, a).unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        let err = group.start_reconnect(id, &server_addr()).unwrap_err();
+        assert!(
+            matches!(&err, Error::Connection(m) if m.contains("all 1 connection slots")
+                && m.contains("0 connections open, 1 closed ones")),
+            "{err}"
+        );
+
+        // Nor does its port come free, closing or in TIME-WAIT
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::OnEof);
+        let mut config = network_config(CLIENT);
+        config.ephemeral_ports = 40_000..=40_001;
+        let mut group = NtcpConnectionGroup::new(config, a).unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        reconnect(&mut group, id, server_addr()).unwrap();
+        let err = group.start_reconnect(id, &server_addr()).unwrap_err();
+        assert!(
+            matches!(&err, Error::Connection(m) if m.contains("EADDRNOTAVAIL")
+                && m.contains("TIME-WAIT for 60 s")),
+            "{err}"
+        );
     }
 
     /// Poll and receive on `id` until a receive fails, and return the error
@@ -3779,6 +4308,31 @@ mod tests {
         assert!((rate - 12.5).abs() < 0.01, "{report:?}");
         // Loose: preemption between a pair's reads moves it (busy hosts)
         assert!(report.max_residual_ns.unwrap() < 1_000.0, "{report:?}");
+        group.close_all().unwrap();
+    }
+
+    #[test]
+    fn a_reconnect_drops_the_old_connection_s_tx_stamps() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::OnEof);
+        let mut group = NtcpConnectionGroup::new(nic_config(), NicWire(a, Arc::default())).unwrap();
+        group.enable_nic_timestamps().unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        group.send(id, b"old connection").unwrap();
+        assert_eq!(recv_exact(&mut group, id, 14), b"old connection");
+        assert!(!group.tx_stamps.is_empty());
+        reconnect(&mut group, id, server_addr()).unwrap();
+        let mut stamps = Vec::new();
+        group.poll_tx_timestamps(&mut stamps).unwrap();
+        assert!(stamps.is_empty(), "{stamps:?}");
+
+        // The new connection's own positions start at 0, and it is stamped
+        let receipt = group.send(id, b"new").unwrap();
+        assert_eq!(receipt.tx, Some(TxRange { start: 0, end: 3 }));
+        let (_, rx) = recv_stamped(&mut group, id, 3);
+        assert!(rx.unwrap().kernel().is_some());
+        group.poll_tx_timestamps(&mut stamps).unwrap();
+        assert_eq!(stamps.iter().map(|s| (s.conn_id, s.tx_end)).collect::<Vec<_>>(), [(id, 3)]);
         group.close_all().unwrap();
     }
 

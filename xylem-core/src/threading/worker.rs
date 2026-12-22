@@ -1956,7 +1956,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     self.pool.begin_drain_for_reconnect(connection_id)?;
                     continue;
                 }
-                self.pool.close_for_reconnect(connection_id)?;
+                let peer_closes = self.protocols.at(protocol_slot).peer_closes();
+                self.pool.retire_for_reconnect(connection_id, peer_closes)?;
                 if self.window_closed_ns.is_some() {
                     continue;
                 }
@@ -2157,10 +2158,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 continue;
             }
             let group_id = state.group_id();
-            self.pool.close_for_reconnect(connection_id)?;
+            let protocol = self.protocols.get(&group_id).expect("Protocol not found for group_id");
+            self.pool.retire_for_reconnect(connection_id, protocol.peer_closes())?;
             if self.window_closed_ns.is_none() {
-                let protocol =
-                    self.protocols.get(&group_id).expect("Protocol not found for group_id");
                 self.pool.try_schedule_connection(connection_id, protocol);
             }
         }
@@ -2831,6 +2831,8 @@ mod tests {
         tagged: bool,
         /// Requests with this ID and higher cannot be sent
         limit: Option<u64>,
+        /// The peer ends connections after their last response
+        peer_closes: bool,
     }
 
     /// A masstree-like response the fake protocol parses when `tagged`: a
@@ -2889,6 +2891,10 @@ mod tests {
 
         fn steady_request_response(&self, _: usize) -> bool {
             self.steady
+        }
+
+        fn peer_closes(&self) -> bool {
+            self.peer_closes
         }
 
         fn can_send(&self, _: usize) -> bool {
@@ -5981,6 +5987,41 @@ mod tests {
                 "only the first request after each reconnect records connect latency"
             );
             assert_eq!(bd.connect_request.unwrap().sample_count, expected_reconnects as u64);
+        }
+    }
+
+    #[test]
+    fn a_connection_waits_for_its_peer_s_close_only_after_its_last_response() {
+        for peer_closes in [false, true] {
+            let factory = FakeFactory::default();
+            let config = WorkerConfig {
+                target: "127.0.0.1:1".parse().unwrap(),
+                duration: Duration::from_secs(1),
+                conn_count: 1,
+                max_pending_per_conn: 1,
+                drain_timeout: FAKE_DRAIN_TIMEOUT,
+            };
+            let mut worker = Worker::new(
+                &factory,
+                FakeProtocol { peer_closes, ..Default::default() },
+                TupleStatsCollector::default(),
+                config,
+                Box::new(UniformPolicyScheduler::closed_loop()),
+            )
+            .unwrap();
+            worker.set_max_requests_per_connection(0, Some(2));
+            worker.anchor_schedules(timing::time_ns());
+
+            let io = factory.0.clone();
+            for req_id in 0u64..4 {
+                assert_eq!(worker.send_requests().unwrap(), 1);
+                io.lock().unwrap().responses.push_back(Ok(req_id.to_le_bytes().to_vec()));
+                worker.process_responses(Duration::ZERO).unwrap();
+                let answered = req_id as usize + 1;
+                let retired = if peer_closes { answered / 2 } else { 0 };
+                assert_eq!(io.lock().unwrap().closed_after_peer, vec![0; retired]);
+            }
+            assert!(worker.lost_connections().is_empty());
         }
     }
 

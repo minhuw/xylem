@@ -25,6 +25,7 @@ method = "GET"         # GET, POST or PUT
 path = "/"             # request target, sent as-is
 host = "example.com"   # Host header; defaults to "localhost"
 body_size = 64         # POST/PUT body size in bytes
+keep_alive = true      # false: one request per connection, see below
 
 [traffic_groups.traffic_policy]
 type = "closed-loop"
@@ -37,6 +38,18 @@ file = "results/http-get.json"
 Every request is the same: the request line, `Host`, `Connection:
 keep-alive`, and for POST and PUT a `Content-Length` and a body of
 `body_size` `x` bytes.
+
+## One Request per Connection
+
+`keep_alive = false` sends `Connection: close` and needs
+`max_requests_per_connection = 1` on the traffic group: each request then
+opens a connection of its own, on the `tcp` and `ntcp` transports. The
+results split the time into `connect_us` (the handshake) and
+`connect_request_us` (from the start of the connect to the response).
+
+With `keep_alive = true`, `max_requests_per_connection = N` closes each
+connection after N responses. The client then closes first, which on `ntcp`
+[limits the rate of connections](../transports/ntcp.md#connections-with-a-request-limit).
 
 ## Response Framing
 

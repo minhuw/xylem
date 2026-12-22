@@ -371,6 +371,18 @@ pub trait Protocol: Send {
         false
     }
 
+    /// Whether the peer ends each connection itself once it answered the
+    /// connection's last request (`max_requests_per_connection`), as an HTTP
+    /// server does for `Connection: close`.
+    ///
+    /// A transport for which it matters who closes first (ntcp, whose
+    /// TIME-WAIT holds the port of the side that does) then waits for the
+    /// peer's end before its own. A peer that never ends its connections
+    /// fails the run there.
+    fn peer_closes(&self) -> bool {
+        false
+    }
+
     /// Whether this protocol has completed its configured work quota (e.g. a
     /// byte-limited bulk stream). The worker stops early once every group is
     /// done and has no queued writes or pending responses.

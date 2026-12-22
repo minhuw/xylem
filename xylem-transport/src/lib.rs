@@ -301,7 +301,9 @@ pub struct NtcpCounters {
     pub tcp: std::collections::BTreeMap<&'static str, u64>,
     /// Cumulative service passes (one drive of the stack and one drain of its
     /// events) made by [`ConnectionGroup::poll`]; one call makes at least
-    /// one, and passes made while connecting, sending or closing do not count
+    /// one, and passes made by `add_connection`, a send or `close_all` do not
+    /// count. The handshakes of reconnects and the closes before them are
+    /// `poll`'s work.
     pub polls: u64,
     /// Of those, the passes that found nothing to do: the drive received,
     /// transmitted, discarded and reclaimed no packet and left no work or
@@ -508,6 +510,16 @@ pub trait ConnectionGroup {
         out: &mut Vec<TxTimestampInfo>,
     ) -> Result<()> {
         self.poll_tx_timestamps(out)
+    }
+
+    /// Close `conn_id`, whose peer closes it too, now that its last response
+    /// was read ([`Self::close`] otherwise)
+    ///
+    /// The slot is free for [`Self::start_reconnect`] at once. A group may
+    /// send its own FIN only after the peer's, so that the peer keeps the
+    /// TIME-WAIT; the default closes at once.
+    fn close_after_peer(&mut self, conn_id: usize) -> Result<()> {
+        self.close(conn_id)
     }
 
     /// Close any existing socket at `conn_id` and initiate a non-blocking TCP

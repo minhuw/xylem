@@ -210,6 +210,10 @@ type = "unlimited"
 - `max_pending_per_connection` (integer, required): Maximum pending requests per connection
   - `1` = no pipelining (accurate latency measurement)
   - Higher values = pipelining enabled
+- `max_requests_per_connection` (integer, optional, `tcp` and `ntcp` only):
+  close each connection after this many responses, and open another for its
+  next request. Left out, connections stay open for the whole run. See
+  [one request per connection](../guide/protocols/http.md#one-request-per-connection)
 - `on_error` (string, default `"count"`): what an error reply (a Redis error,
   an HTTP 4xx or 5xx, a memcached `SERVER_ERROR`, ...) does
   - `"count"` = it completes its request and counts in `requests.errors`; see

@@ -356,6 +356,22 @@ impl Protocol for MultiProtocol {
         }
     }
 
+    fn peer_closes(&self) -> bool {
+        match self {
+            MultiProtocol::Redis(p) => p.peer_closes(),
+            MultiProtocol::MemcachedBinary(p) => p.peer_closes(),
+            MultiProtocol::MemcachedAscii(p) => p.peer_closes(),
+            MultiProtocol::Http(p) => p.peer_closes(),
+            MultiProtocol::XylemEcho(p) => p.peer_closes(),
+            MultiProtocol::Masstree(p) => p.peer_closes(),
+            MultiProtocol::Dns(p) => p.peer_closes(),
+            MultiProtocol::NvmeTcp(p) => p.peer_closes(),
+            MultiProtocol::Http2(p) | MultiProtocol::Grpc(p) => p.peer_closes(),
+            MultiProtocol::ClickHouse(p) => p.peer_closes(),
+            MultiProtocol::Stream(p) => p.peer_closes(),
+        }
+    }
+
     fn is_done(&self) -> bool {
         match self {
             MultiProtocol::Redis(p) => p.is_done(),

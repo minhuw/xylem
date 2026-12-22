@@ -247,6 +247,7 @@
             # unshare and ip, for tests/ntcp/tun_netns.sh
             pkgs.util-linux
             pkgs.iproute2
+            pkgs.nginx # The HTTP server of tests/ntcp/tun_netns.sh
           ] ++ dpdkInputs ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             # The `ntcp-af-xdp` feature links libbpf
             pkgs.libbpf

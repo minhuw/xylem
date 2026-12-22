@@ -2270,6 +2270,25 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// ready to reconnect on the next scheduled send (keeps slot and buffers).
     pub fn close_for_reconnect(&mut self, connection_id: usize) -> Result<()> {
         self.group.close(connection_id)?;
+        self.await_reconnect(connection_id);
+        Ok(())
+    }
+
+    /// [`Self::close_for_reconnect`] of a connection that answered its last
+    /// request, after which its peer closes it too if `peer_closes`
+    /// ([`ConnectionGroup::close_after_peer`]).
+    pub fn retire_for_reconnect(&mut self, connection_id: usize, peer_closes: bool) -> Result<()> {
+        if !peer_closes {
+            return self.close_for_reconnect(connection_id);
+        }
+        self.group.close_after_peer(connection_id)?;
+        self.await_reconnect(connection_id);
+        Ok(())
+    }
+
+    /// The transport closed `connection_id`: its next scheduled send opens
+    /// another connection
+    fn await_reconnect(&mut self, connection_id: usize) {
         self.invalidate_socket(connection_id);
         if let Some(state) = self.connection_states.get_mut(&connection_id) {
             if state.is_draining_for_reconnect() {
@@ -2278,7 +2297,6 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             state.give_up_all_deferred(&mut self.deferred_samples);
             state.reset_io_for_reconnect(ReconnectState::NeedsReconnect);
         }
-        Ok(())
     }
 
     /// Pause read/write interest on `connection_id` while waiting for pending
@@ -5241,6 +5259,8 @@ pub(crate) mod test_support {
         pub reconnect_started: Vec<usize>,
         /// Log of successful `finish_reconnect` calls
         pub reconnect_finished: Vec<usize>,
+        /// Log of `close_after_peer` calls
+        pub closed_after_peer: Vec<usize>,
         /// Log of `pause_io` calls
         pub paused_io: Vec<usize>,
         /// Log of `poll_tx_timestamps_for` calls
@@ -5320,6 +5340,7 @@ pub(crate) mod test_support {
                 connecting_ready: false,
                 reconnect_started: Vec::new(),
                 reconnect_finished: Vec::new(),
+                closed_after_peer: Vec::new(),
                 paused_io: Vec::new(),
                 tx_polls_for: Vec::new(),
                 transport_info: HashMap::new(),
@@ -5577,6 +5598,11 @@ pub(crate) mod test_support {
                     Ok(true)
                 }
             }
+        }
+
+        fn close_after_peer(&mut self, conn_id: usize) -> xylem_transport::Result<()> {
+            self.io.lock().unwrap().closed_after_peer.push(conn_id);
+            self.close(conn_id)
         }
 
         fn pause_io(&mut self, conn_id: usize) -> xylem_transport::Result<()> {

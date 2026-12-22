@@ -263,6 +263,17 @@ The RX counters describe individual fallback branches. They include events on co
 
 A connection's close reason tells xylem who ended it: `Reset`, `Normal` and `TimedOut` (R2, the SYN limit or keepalive giving up on a silent peer) are the peer's end, which makes the run invalid; `Aborted`, an abort of the client's own stack, fails the run (exit status 1), and so does a stopped network or a reason that names no side (`NetworkError`, none). A worker whose network counted any `FAST_PATH_RX_REWIND` discard by the time it closed its connections also fails the run, naming the count. See [lost connections](../thresholds.md#lost-connections).
 
+## Connections with a request limit
+
+`max_requests_per_connection` closes a connection after its last response and opens another for the next request. The side that closes first keeps the connection in TIME-WAIT for 60 s, and ntcp gives a port in TIME-WAIT to no other connection. Each thread has 28,232 ports (32768 to 60999) per destination, so who closes first decides how many connections a run can open:
+
+- **The server closes first** (HTTP with `keep_alive = false`): no limit. The server's FIN may come after its response, so xylem closes a connection only once the FIN has arrived, while the next connection already opens. A server that has not closed a connection 5 s after its response fails the run, with an error that names the connection.
+- **The client closes first** (HTTP with `keep_alive = true`): each thread can open 28,232 connections in 60 s, about 470 per second in a long run. The connect after that fails the run with `no ephemeral port is left for this destination (EADDRNOTAVAIL)` and the number of connections in TIME-WAIT.
+
+A closed connection also keeps its slot in the stack until its close handshake is done, so xylem sizes each stack for two connections per configured one and 256 more. A run that still fills it fails with `all N connection slots of the stack are taken`.
+
+Within a run, a Linux server accepts the SYN of a connection whose port it still holds in TIME-WAIT, since ntcp's TCP timestamps keep rising. Between runs they do not: see [No startup wait](#current-limitations).
+
 ## Buffer memory
 
 ntcp sizes buffers as Linux does: each connection starts with a 64 KiB receive window and a 64 KiB send limit, the receive buffer grows with what the application reads per round trip (up to 32 MiB, window scale 10), and the send limit grows with the congestion window (up to 4 MiB). A connection is charged only what it has allocated: about 1.6 KB when it opens, a send ring at its first write (6 KB for a small request), which grows with the data it holds queued, and the data it receives while that is held unread or beyond a gap (each frame's length plus its queue slot; on DPDK and AF_XDP, where ntcp holds the device's frame itself, the frame's size in the device's pool), returned as it is read.
@@ -282,7 +293,7 @@ Each worker thread converts the NIC's clock to xylem's clock with a calibration 
 
 ## Testing without root
 
-`just test-ntcp` runs an end-to-end test in an unprivileged user and network namespace (`unshare -rn`), with TUN devices that exist only inside it. It runs `xylem-echo-server` on the kernel side and compares ntcp with kernel TCP over the same devices, for one thread and for two. See `tests/ntcp/tun_netns.sh`. The DPDK backend needs a real NIC (or a virtual device) and root; its unit tests run the same code over a simulated NIC.
+`just test-ntcp` runs an end-to-end test in an unprivileged user and network namespace (`unshare -rn`), with TUN devices that exist only inside it. It runs `xylem-echo-server` on the kernel side and compares ntcp with kernel TCP over the same devices, for one thread and for two. It then runs one request per connection against nginx, in closed loop and with Poisson arrivals. See `tests/ntcp/tun_netns.sh`. The DPDK backend needs a real NIC (or a virtual device) and root; its unit tests run the same code over a simulated NIC.
 
 ## Current limitations
 
@@ -290,7 +301,7 @@ Each worker thread converts the NIC's clock to xylem's clock with a calibration 
 - **Timestamps.** With TUN, AF_XDP and mlx5, user-space timestamps only: latencies use the CPU timestamp counter read when the send was accepted by ntcp and when a receive completed, and `poll_tx_timestamps` reports nothing. With DPDK, `timestamps = "nic"` adds the NIC timestamps above; there are no kernel timestamps.
 - **One endpoint per thread.** Threads never share a stack.
 - **Polling.** Each send pushes its connection's output onto the wire as it returns, as Linux's `sendmsg` does, and a group drives its stack whenever xylem polls. On DPDK, whose device completes transmits later, a push autocorks (as Linux's `tcp_autocorking`) a small write while the connection's previous one is still in the device; the next poll's first drive sends it, together with what later writes added, before the stack may wait. With TUN it sleeps on the device's file descriptor when the stack has nothing left to do; with DPDK, AF_XDP and mlx5 it busy-polls its queue. With [busy polling](../../reference/schema.md#busy-polling) on, xylem's polls do not wait, so TUN drives its stack on each one instead of sleeping; DPDK and AF_XDP spin as before. Each connection's stack work costs CPU time on the worker thread, and that time is part of the measured latency.
-- **No startup wait.** Like Linux after a reboot, ntcp opens connections as soon as a run starts. It does not wait out the 2×MSL (240 s) TIME-WAIT state of a previous run. A run that reuses an ntcp address and port against the same server within 4 minutes of an earlier run could in principle meet that run's old segments; ntcp's per-run secret and TCP timestamps make this very unlikely.
+- **No startup wait.** Like Linux after a reboot, ntcp opens connections as soon as a run starts. It does not wait out the 2×MSL (240 s) TIME-WAIT state of a previous run. A run that reuses an ntcp address and port against the same server within 4 minutes of an earlier run could in principle meet that run's old segments; ntcp's per-run secret and TCP timestamps make this very unlikely. A server that closed that run's connections first (`keep_alive = false`) still holds their ports in TIME-WAIT for 60 s, though, and a Linux server refuses some of the new run's SYNs to them: the run may then fail with a connect timeout and `TCP_INVALID_ACK_SEQUENCE` discards. Wait 60 s between such runs, or restart the server's network namespace.
 
 ## See Also
 

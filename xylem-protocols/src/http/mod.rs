@@ -646,6 +646,11 @@ impl Default for HttpProtocol {
 impl Protocol for HttpProtocol {
     type RequestId = (usize, u64);
 
+    /// `Connection: close` asks the server to close after its response
+    fn peer_closes(&self) -> bool {
+        !self.keep_alive
+    }
+
     fn next_request(&mut self, conn_id: usize) -> crate::Request<Self::RequestId> {
         let seq = self.next_seq(conn_id);
         let data = if let Some((ref mut key_gen, ref prefix)) = self.key_gen {
@@ -1332,6 +1337,7 @@ mod tests {
         let req = String::from_utf8(keep_alive_proto.next_request(0).data).unwrap();
         assert!(req.contains("Connection: keep-alive\r\n"), "{req}");
         assert!(!req.contains("Connection: close\r\n"), "{req}");
+        assert!(!keep_alive_proto.peer_closes());
 
         let parsed_close: crate::configs::HttpConfig =
             serde_json::from_str(r#"{"method":"GET","path":"/health","keep_alive":false}"#)
@@ -1341,6 +1347,7 @@ mod tests {
         let req = String::from_utf8(close_proto.next_request(0).data).unwrap();
         assert!(req.contains("Connection: close\r\n"), "{req}");
         assert!(!req.contains("Connection: keep-alive\r\n"), "{req}");
+        assert!(close_proto.peer_closes());
     }
 
     #[test]

@@ -659,7 +659,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             .iter()
             .map(|(group_id, _)| (*group_id, config_for_worker.traffic_groups[*group_id].on_error))
             .collect();
-        // Maximum requests per connection before reconnecting (TCP groups only)
+        // Maximum requests per connection before reconnecting (TCP and ntcp groups only)
         let max_requests_per_connection: Vec<_> = groups_for_thread
             .iter()
             .map(|(group_id, _)| {
@@ -870,7 +870,10 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                             ntcp.mtu,
                         )
                         // Size the stack to this thread's connections
-                        .with_max_connections(total_conn_count);
+                        .with_max_connections(member_max_connections(
+                            &config_for_worker,
+                            groups_for_thread,
+                        )?);
                         let worker = Worker::new_multi_group_with_targets(
                             &NtcpWorkerFactory { backend: factory, counters_interval_ms },
                             protocols,
@@ -1261,21 +1264,28 @@ where
     }
 }
 
-/// Total connections an ntcp DPDK, AF_XDP or mlx5 member opens on its
-/// thread, including protocol control connections
-/// (`Protocol::connection_roles`).
-#[cfg_attr(
-    not(all(
-        target_os = "linux",
-        any(feature = "ntcp-dpdk", feature = "ntcp-af-xdp", feature = "ntcp-mlx5")
-    )),
-    allow(dead_code)
-)]
+/// ntcp connection slots of a thread beyond two per connection that
+/// reconnects (`max_requests_per_connection`)
+///
+/// A connection that answered its last request holds its slot until its
+/// close handshake is done (in TIME-WAIT it holds none), about a round trip
+/// on a lossless path: less than its successor lives, hence the second slot.
+/// These are for closes that wait for a retransmission (200 ms or more) or
+/// for a descheduled server while their successors come and go. A connect
+/// without a free slot fails the run.
+const RECONNECT_SPARE_SLOTS: usize = 256;
+
+/// Connection slots the stack of an ntcp thread needs: one for each
+/// connection it opens, including protocol control connections
+/// (`Protocol::connection_roles`), and if any reconnect, another for each
+/// that does and [`RECONNECT_SPARE_SLOTS`]
+#[cfg_attr(not(all(target_os = "linux", feature = "ntcp")), allow(dead_code))]
 fn member_max_connections(
     config: &ProfileConfig,
     groups: &[(usize, xylem_core::traffic_group::TrafficGroup)],
 ) -> anyhow::Result<usize> {
     let mut total = 0;
+    let mut reconnecting = 0;
     for (group_id, g) in groups {
         let group_config = &config.traffic_groups[*group_id];
         let protocol = xylem_cli::multi_protocol::MultiProtocol::from_config(
@@ -1285,9 +1295,16 @@ fn member_max_connections(
             g.max_pending_per_connection,
             None,
         )?;
-        total +=
+        let connections =
             xylem_core::threading::Protocol::connection_roles(&protocol, g.connections_per_thread)
                 .len();
+        total += connections;
+        if group_config.max_requests_per_connection.is_some() {
+            reconnecting += connections;
+        }
+    }
+    if reconnecting > 0 {
+        total += reconnecting + RECONNECT_SPARE_SLOTS;
     }
     Ok(total)
 }
@@ -1657,5 +1674,35 @@ traffic_policy = { type = "closed-loop" }
         let groups = assignment.get_groups_for_thread(0).unwrap();
         // nvme-tcp (1 admin + 2 I/O = 3) + http (3) = 6
         assert_eq!(member_max_connections(&config, groups).unwrap(), 6);
+    }
+
+    #[test]
+    fn member_max_connections_leaves_room_for_closing_connections() {
+        let (config, assignment) = validated_profile(
+            r#"
+[[traffic_groups]]
+name = "web"
+protocol = "http"
+target = "10.0.0.1:8080"
+threads = [0]
+connections_per_thread = 3
+max_pending_per_connection = 1
+max_requests_per_connection = 1
+traffic_policy = { type = "closed-loop" }
+protocol_config = { keep_alive = false }
+
+[[traffic_groups]]
+name = "persistent"
+protocol = "http"
+target = "10.0.0.1:8080"
+threads = [0]
+connections_per_thread = 2
+max_pending_per_connection = 1
+traffic_policy = { type = "closed-loop" }
+"#,
+        );
+        let groups = assignment.get_groups_for_thread(0).unwrap();
+        let slots = 2 * 3 + 2 + RECONNECT_SPARE_SLOTS;
+        assert_eq!(member_max_connections(&config, groups).unwrap(), slots);
     }
 }
