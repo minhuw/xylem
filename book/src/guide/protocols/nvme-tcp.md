@@ -112,6 +112,6 @@ costs CPU.
 `cargo nextest run --profile integration -E 'binary(nvme_tcp_integration)'`
 (or `just test-nvme`) starts SPDK's `nvmf_tgt` with a Malloc bdev on a free
 loopback port: unprivileged, without hugepages (`--no-huge -s 512`), on one
-core (the last CPU, or `XYLEM_NVMF_CORE`). The binary is `XYLEM_NVMF_TGT`,
-which the flake's devShell (`nix develop`) sets to the `nvmf_tgt` of its
-nixpkgs' SPDK.
+core (the last CPU the tests may run on, or `XYLEM_NVMF_CORE`). The binary is
+`XYLEM_NVMF_TGT`, which the flake's devShell (`nix develop`) sets to the
+`nvmf_tgt` of its nixpkgs' SPDK.

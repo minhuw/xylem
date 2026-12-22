@@ -3,7 +3,8 @@
 //! Each test starts its own target: a 16 MiB Malloc bdev (512-byte blocks)
 //! as namespace 1 of one subsystem, listening on a free loopback port with
 //! posix sockets. It runs unprivileged, without hugepages (`--no-huge`, so
-//! SPDK 24.01 or later), on one core: the last CPU, or `XYLEM_NVMF_CORE`.
+//! SPDK 24.01 or later), on one core: the last allowed CPU, or
+//! `XYLEM_NVMF_CORE`.
 //!
 //! The target binary is `XYLEM_NVMF_TGT`, which the flake's devShell sets
 //! to the `nvmf_tgt` of its nixpkgs' SPDK. The target records its
@@ -81,8 +82,8 @@ impl SpdkTarget {
         let config_path = dir.path().join("config.json");
         std::fs::write(&config_path, config.to_string()).unwrap();
         let core = std::env::var("XYLEM_NVMF_CORE").unwrap_or_else(|_| {
-            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-            (cpus - 1).to_string()
+            let cpus = xylem_core::threading::get_available_core_ids().unwrap();
+            cpus.last().unwrap().to_string()
         });
         let log_path = dir.path().join("nvmf_tgt.log");
         let log = std::fs::File::create(&log_path).unwrap();
