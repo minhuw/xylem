@@ -3,7 +3,7 @@ members = [
     "xylem-cli",
     "xylem-common",
     "xylem-core", "xylem-echo-server",
-    "xylem-protocols", "xylem-transport",
+    "xylem-protocols", "xylem-rdma", "xylem-transport",
 ]
 resolver = "2"
 

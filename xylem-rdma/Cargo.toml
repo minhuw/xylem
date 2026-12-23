@@ -1,0 +1,16 @@
+[package]
+name = "xylem-rdma"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Byte streams over RDMA SEND and RECV, with one completion queue per thread"
+
+# Other workspaces use this crate as a git dependency: no other crate of this
+# workspace in here
+[dependencies]
+
+[lints]
+workspace = true
