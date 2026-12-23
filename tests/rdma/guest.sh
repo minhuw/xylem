@@ -7,9 +7,11 @@
 # packets cross the veth instead of staying in the kernel.
 #
 # xylem runs with 2 threads of 16 connections. An emulated CPU is late for
-# nearly every send, so cases a and b accept late sends, and 1 % of the sends
-# left over at the window's end instead of 0.1 %: 5 ms of lateness exceed
-# that. Every other threshold and validity check keeps its default there.
+# nearly every send, so cases a and b accept late sends. 5 ms of lateness at
+# the window's end leave 0.1 % of the sends over, which is xylem's limit, so
+# they accept up to 1 %, but only as many as came due within the longest
+# lateness of the run, and only if nothing but the CPU held a send back. Every
+# other threshold and validity check keeps its default there.
 #
 # The cases state how the transport behaves, whatever moves its bytes. Today
 # a stand-in does; ENGINE marks what that one leaves to be shown for its
@@ -121,7 +123,7 @@ PROFILE
 wait_xylem() {
     wait $xylem_pid
     status=$?
-    took=$(($(milliseconds) - started))
+    took=$(($(milliseconds) - started)) ended=$(date +%s)
     packets=$(($(rxe_packets) - packets)) segments=$(($(tcp_segments) - segments))
     echo "== $name: exit $status after $took ms; $packets rxe packets sent, $segments TCP segments"
     if [ -e "$json" ]; then
@@ -178,8 +180,19 @@ served_after() {
             .bytes_received > .window_bytes_received or IN([.thread_id, .connection_id]; \$served[]))"
 }
 
+# answered RATE SECOND LIMIT: every connection was served until the end of the
+# 5 s window, see served_after, and nothing held a request back. xylem ended
+# within LIMIT s of the window; for a stuck request it would drain for 20 s
 answered() {
     expect_status 0
+    expect "ended within $3 s of the window" \
+        "$ended - .experiment.actual_load_loop_end_unix_us / 1e6 <= $3"
+    expect "no write refused, no send held back" 'all(.worker_threads[];
+        .rdma.refused_writes == 0 and .write_blocked_sends == 0 and .cap_blocked_sends == 0)'
+    served_after $2
+    expect "no more sends left over than the CPU was late for" "
+        ([.worker_threads[].send_lag.max_us // 0] | max) as \$late
+        | .global.requests.unsent <= $1 * \$late / 1e6"
     expect "every request answered" '.global.requests | .sent > 100 and .sent == .completed
         and .errors == 0 and .timed_out == 0 and .failed == 0'
     expect "every connection closed" '[.worker_threads[].close_linger_timeouts] == [0, 0]'
@@ -190,20 +203,24 @@ answered() {
     fi
 }
 
+# load_cases CASE LIMIT
 load_cases() {
     for protocol in redis http; do
         start_server $protocol
         # A 200 kB answer takes an emulated device about a thousand times
-        # as long as a 64-byte one
-        [ $protocol = redis ] && rate=1000 || rate=40
+        # as long as a 64-byte one. At 40/s a connection may have no request
+        # due for seconds
+        [ $protocol = redis ] && rate=1000 since=4 || rate=40 since=0
         name=$1-$protocol-closed
-        start_xylem $protocol "$CLOSED" 1 5s 20s "$LATE_OK" "$FEW_UNSENT"
+        start_xylem $protocol "$CLOSED" 1 5s 20s "$LATE_OK" "$RECORDS"
         wait_xylem
-        answered
+        answered 0 4.75 $2
         name=$1-$protocol-poisson
-        start_xylem $protocol "$(poisson $rate)" 64 5s 20s "$LATE_OK" "$FEW_UNSENT"
+        # The cap leaves room for the requests of 8 s, longer than a lost
+        # packet holds a connection up
+        start_xylem $protocol "$(poisson $rate)" 256 5s 20s "$LATE_OK" "$FEW_UNSENT" "$RECORDS"
         wait_xylem
-        answered
+        answered $rate $since $2
     done
 }
 
@@ -214,7 +231,7 @@ netem_off() {
     for i in veth0 veth1; do tc qdisc del dev $i root || die "netem off"; done
 }
 
-case_a() { load_cases a; }
+case_a() { load_cases a 5; }
 
 case_b() {
     # ENGINE: "every connection closed" must hold here every time. With the
@@ -222,7 +239,7 @@ case_b() {
     # last send: probably the answer to it was lost, and the server, which had
     # closed already, never repeats it
     netem add 1%
-    load_cases b
+    load_cases b 12
     tc -s qdisc show dev veth0 | grep -o 'dropped [0-9]*' | head -n 1
     netem_off
 }
