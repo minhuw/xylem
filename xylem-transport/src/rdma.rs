@@ -17,8 +17,12 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How long `add_connection` waits for the handshake, as for TCP
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `add_connection` waits for the handshake
+///
+/// The kernel's connection manager repeats a lost handshake packet only after
+/// 4.6 s, so TCP's 5 s would let one lost packet fail the run. This leaves
+/// room for three repeats.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long `close_all` waits for the connections to close
 const CLOSE_LINGER: Duration = Duration::from_secs(2);

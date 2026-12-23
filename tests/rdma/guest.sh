@@ -70,6 +70,7 @@ start_xylem() {
     protocol=$1 policy=$2 cap=$3 duration=$4 drain=$5
     shift 5
     json=/out/$name.json
+    rm -f "$json"
     if [ "$protocol" = http ]; then
         config='method = "GET"
 path = "/obj/"
@@ -197,6 +198,9 @@ netem_off() {
 case_a() { load_cases a; }
 
 case_b() {
+    # ENGINE: "every connection closed" must hold here every time. With the
+    # stand-in a close hangs now and then (1 of 12 runs), probably when the
+    # answer to its last message is lost and the server is gone already
     netem add 1%
     load_cases b
     tc -s qdisc show dev veth0 | grep -o 'dropped [0-9]*' | head -n 1
@@ -291,9 +295,14 @@ case_e() {
 }
 
 case_f() {
+    # The server reads nothing while it sleeps before its answers, so what
+    # it read last time decides how long its queue fills: soon longer than
+    # 16 messages take. A client that is late joins requests into one write,
+    # which takes one slot; 64 slots were then enough for a slow VM. Each
+    # connection gets about 500 requests, too few to reach the cap
     name=f-small-queue
-    start_server redis slots=64 delay_us=5000
-    start_xylem redis "$(poisson 16000)" 1024 1s 20s
+    start_server redis slots=16 delay_us=20000
+    start_xylem redis "$(poisson 8000)" 1024 2s 30s
     wait_xylem
     expect_status 3
     expect "each worker counts sends the peer's queue held back" \
