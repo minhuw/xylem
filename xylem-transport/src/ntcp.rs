@@ -2198,6 +2198,14 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
     fn transport_info(&self, conn_id: usize) -> Option<ConnectionTransportInfo> {
         let conn = self.slots.handle(conn_id).ok()?;
         let info = self.network.transport_info(conn).ok()?;
+        // Diagnosis build: the worker asks only for connections that still
+        // have pending requests after the drain, just before it warns of them
+        tracing::warn!(
+            connection_id = conn_id,
+            fast_path = ?self.network.connection_fast_path_state(conn),
+            transport = ?info,
+            "ntcp state of a connection with pending requests"
+        );
         let state = match info.state {
             State::Closed => "Closed",
             State::SynSent => "SynSent",
