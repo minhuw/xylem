@@ -421,7 +421,7 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     window_closed_ns: Option<u64>,
     /// Cumulative ntcp counters bracketing this worker's load loop.
     ntcp_window: Option<(NtcpCounters, NtcpCounters)>,
-    /// An RDMA group's slots, and its writes over this worker's load loop
+    /// An RDMA group's settings, and its writes over this worker's load loop
     rdma_window: Option<RdmaCounters>,
     /// This thread's run and run-queue wait over its load loop; Linux only
     window_schedstat: Option<ThreadSchedstat>,
@@ -2648,10 +2648,17 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.ntcp_window.take()
     }
 
-    /// An RDMA worker's queue slots, and its writes over the load loop; none
-    /// for other transports
+    /// An RDMA worker's settings, its writes over the load loop, and its
+    /// connections' ends so far, most of which come after the loop; none for
+    /// other transports
     pub fn rdma_window(&self) -> Option<RdmaCounters> {
-        self.rdma_window
+        let window = self.rdma_window?;
+        let now = self.pool.rdma_counters()?;
+        Some(RdmaCounters {
+            ended_data_unconfirmed: now.ended_data_unconfirmed,
+            ended_control_unconfirmed: now.ended_control_unconfirmed,
+            ..window
+        })
     }
 
     /// The connections whose peer ended them after setup, by traffic group
@@ -7804,7 +7811,7 @@ mod tests {
     }
 
     #[test]
-    fn rdma_window_has_the_slots_and_the_writes_between_its_edges() {
+    fn rdma_window_has_the_writes_between_its_edges_and_the_ends_after_it() {
         for rdma in [true, false] {
             let factory = FakeFactory::default();
             factory.0.lock().unwrap().rdma = rdma;
@@ -7812,11 +7819,17 @@ mod tests {
                 fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
             assert_eq!(worker.rdma_window(), None);
             worker.run().unwrap();
+            // Two reads at the window's edges, and one for the ends
             let window = RdmaCounters {
                 slots: 512,
-                peer_slots: Some(64),
+                peer_slots: 64,
+                max_message: 4096,
+                peer_max_message: 2048,
+                wait_limit: 1024,
                 joined_writes: 3,
                 refused_writes: 5,
+                ended_data_unconfirmed: 21,
+                ended_control_unconfirmed: 33,
             };
             assert_eq!(worker.rdma_window(), rdma.then_some(window));
         }

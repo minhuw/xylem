@@ -16,7 +16,11 @@ A build without the feature rejects `transport = "rdma"`.
 
 The server must take its connections over RDMA too, in the same byte-stream format as xylem. An ordinary TCP server doesn't.
 
-> **To be written: the wire format.** The format of this version is a stand-in and will change. Don't build a server for it yet.
+A server in Rust can use xylem's own implementation, the crate `xylem-rdma` of this repository. It depends on no other crate of xylem.
+
+> **To be written: the wire format** (version 1), for servers with an implementation of their own.
+
+Give the server a long backlog for its listener. Requests to connect beyond the backlog are dropped without an answer, and the client's kernel repeats them only after more than 4 s. So a server with a small backlog makes a run start slowly, which looks like a fault of xylem.
 
 ## Configuration
 
@@ -39,12 +43,18 @@ max = 1000
 value_size = 64
 
 [rdma]
-slots = 512
+slots = 64
+max_message = 4096
+wait_limit = 65536
 ```
 
-- `slots` (integer, 1 to 65,535): how many messages each connection can hold for the server until xylem reads them. When all are taken, the server has to wait with its answers. Left out, xylem derives it from `max_pending_per_connection`. The results report the value in effect, which can be higher for very small values.
+- `slots` (integer, 1 to 65,535, default 64): how many messages each connection can hold for the server until xylem reads them. When all are taken, the server has to wait with its answers. It is also the most messages of a connection that can be on their way to the server at once.
+- `max_message` (integer, at least 64, default 4,096): bytes of the largest message xylem receives and sends, its 8-byte header included. Longer requests are split into several messages, and each message takes a slot, however short it is.
+- `wait_limit` (integer, default 65,536): how many bytes of each connection's requests may wait in the transport while the server has no slot free, see [below](#sends-the-transport-holds-back). With 0 none do.
 
-Each connection's buffers are locked memory. If connecting fails with `Cannot allocate memory`, raise the limit on locked memory (`ulimit -l`).
+The default `wait_limit` is meant for lost packets. RDMA repeats a lost packet after about a second, and until then the server hands no slots back. 64 KiB hold 1,000 requests of 64 bytes, on top of the 64 messages on their way. Raise it if a connection sends more than that in a second, or accept that xylem holds back what doesn't fit.
+
+Nothing is reduced silently: if the device or the system can't provide what the settings need, the run fails while it connects, and the error names the limit, the value needed and the value available. All buffers are locked memory, for each connection about (2 x `slots` + 3) x `max_message` + `wait_limit` bytes. If the error names `RLIMIT_MEMLOCK`, raise the limit on locked memory (`ulimit -l`).
 
 Validation rejects what the transport can't do:
 
@@ -61,15 +71,19 @@ A worker thread on this transport never sleeps while it waits for responses, so 
 
 Both count as [lost connections](../thresholds.md#lost-connections) and make the run invalid.
 
-A server that stops answering ends nothing: its open requests count in `requests.timed_out` once `experiment.drain_timeout` passes. Closing the connections to it can take longer than xylem waits. `close_linger_timeouts` of the [worker threads](../output-formats.md#worker-threads) counts those it gave up on.
+A server process that hangs ends nothing: its open requests count in `requests.timed_out` once `experiment.drain_timeout` passes. It doesn't end its streams either, so xylem gives up closing the connections to it after 2 s. `close_linger_timeouts` of the [worker threads](../output-formats.md#worker-threads) counts them.
+
+A host that vanished is noticed only while a message is on its way to it: its connections count as broken after about 6 s without an answer.
+
+At the end of a run, xylem and the server both end their streams and disconnect. The last confirmation can get lost with that. It isn't an error, but `ended_data_unconfirmed` and `ended_control_unconfirmed` count such ends.
 
 ## Sends the transport holds back
 
-A server that is slow to read makes the transport refuse further bytes. The requests this holds back count in the worker's `write_blocked_sends`. `cap_blocked_sends` counts those that found `max_pending_per_connection` requests pending. One request can count in both, and once the requests held back fill the cap, later ones count as blocked by the cap. Neither count makes a run invalid by itself. With a rate-driven policy, such requests go out late or not at all, which the `late_sends` and `unsent` [validity checks](../thresholds.md#validity) judge.
+Without a free slot at the server, requests first wait in the transport, up to `wait_limit` bytes per connection. They go out joined into as few messages as possible once the server has read. Beyond that limit the transport refuses further bytes. The requests this holds back count in the worker's `write_blocked_sends`. `cap_blocked_sends` counts those that found `max_pending_per_connection` requests pending. One request can count in both, and once the requests held back fill the cap, later ones count as blocked by the cap. Neither count makes a run invalid by itself. With a rate-driven policy, such requests go out late or not at all, which the `late_sends` and `unsent` [validity checks](../thresholds.md#validity) judge.
 
 A closed loop has no such check. A request that is still held back when its window ends is in no count of requests, not even `write_blocked_sends`.
 
-Each worker thread also reports [`rdma`](../output-formats.md#worker-threads): the slots of both sides, and how many writes the transport joined or refused while the server had no slot free. A write that waits in the transport to be joined counts as sent. Total latency includes the wait, but it looks like time the server took, and `late_sends`, `unsent` and `write_blocked_sends` don't see it. `joined_writes` above zero is the sign of such waits.
+Each worker thread also reports [`rdma`](../output-formats.md#worker-threads): the settings of both sides, and how many writes the transport joined or refused while the server had no slot free. A write that waits in the transport to be joined counts as sent. Total latency includes the wait, but it looks like time the server took, and `late_sends`, `unsent` and `write_blocked_sends` don't see it. `joined_writes` above zero is the sign of such waits.
 
 ## Slow connects
 
@@ -77,4 +91,4 @@ A connect may take up to 15 s, because the kernel repeats a lost handshake packe
 
 ## Testing
 
-`just test-rdma` runs xylem against the test server over software RDMA in a VM. It needs x86_64 Linux and the nix dev shell, but no RDMA device, root or KVM. The VM is emulated without KVM, so its numbers say nothing about performance.
+`just test-rdma` runs xylem against the test server over software RDMA in a VM, and `just test-rdma-engine` checks `xylem-rdma` alone in the same way. Both need x86_64 Linux and the nix dev shell, but no RDMA device, root or KVM. Without KVM the VM is emulated, so its numbers say nothing about performance.

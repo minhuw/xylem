@@ -26,6 +26,12 @@ name = "check"
 path = "tests/vm/check.rs"
 required-features = ["verbs"]
 
+# The server of tests/rdma, which boots it with xylem in a VM
+[[example]]
+name = "server"
+path = "../tests/rdma/server.rs"
+required-features = ["verbs"]
+
 [build-dependencies]
 cc = { version = "1", optional = true }
 pkg-config = { version = "0.3", optional = true }

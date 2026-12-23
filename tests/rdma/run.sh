@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end test of the RDMA transport over software RDMA (rdma_rxe) in a VM.
 #
-# Builds xylem with `--features rdma` and the server in this directory, boots them in
-# qemu and runs tests/rdma/guest.sh there as root. Exits 0 only if the guest
+# Builds xylem with `--features rdma` and this directory's server, an example
+# of xylem-rdma, boots them in qemu and runs tests/rdma/guest.sh there as root. Exits 0 only if the guest
 # reports that every case passed. Loads no module and changes no network
 # setting on the host; without /dev/kvm the VM is emulated.
 #
@@ -18,15 +18,15 @@ PROFILE="${RDMA_PROFILE:-release}"
 TARGET="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
 OUT="$(realpath -m "${RDMA_OUT:-$TARGET/rdma-test}")"
 case "$PROFILE" in
-release) XYLEM="$TARGET/release/xylem" ;;
-dev) XYLEM="$TARGET/debug/xylem" ;;
+release) BUILT="$TARGET/release" ;;
+dev) BUILT="$TARGET/debug" ;;
 *)
     echo "RDMA_PROFILE must be release or dev" >&2
     exit 2
     ;;
 esac
 
-for tool in cargo cc pkg-config python3 cpio gzip qemu-system-x86_64 jq ip rdma tc; do
+for tool in cargo python3 cpio gzip qemu-system-x86_64 jq ip rdma tc; do
     if ! command -v "$tool" >/dev/null; then
         echo "$tool not found: run this in the flake's devShell (nix develop) on x86_64 Linux" >&2
         exit 1
@@ -47,10 +47,8 @@ mkdir -p "$OUT" "$WORK"/{bin,modules,proc,sys,dev,tmp,out,nix/store}
 
 echo "Building xylem (--features rdma, $PROFILE) and the test server..."
 cargo build --quiet --locked --profile "$PROFILE" --features rdma -p xylem-cli
-cp "$XYLEM" "$WORK/xylem"
-# shellcheck disable=SC2046
-cc -O2 -Wall -Werror -D_GNU_SOURCE -o "$WORK/server" tests/rdma/{server,protocol}.c \
-    $(pkg-config --cflags --libs librdmacm) -lpthread
+cargo build --quiet --locked --profile "$PROFILE" --features verbs -p xylem-rdma --example server
+cp "$BUILT/xylem" "$BUILT/examples/server" "$WORK/"
 
 # crc32c_generic and crc32_generic: libcrc32c and rdma_rxe look them up by
 # name when they load, which modules.dep doesn't say

@@ -13,11 +13,9 @@
 # lateness of the run, and only if nothing but the CPU held a send back. Every
 # other threshold and validity check keeps its default there.
 #
-# The cases state how the transport behaves, whatever moves its bytes. Today
-# a stand-in does; ENGINE marks what that one leaves to be shown for its
-# successor. Until then this test FAILS NOW AND THEN, for two known faults of
-# the stand-in: a close that hangs after a lost packet (case b), and a server
-# that refuses a connect though it listens (1 of 30 servers; any case).
+# A connection's writes wait in the transport while the server has no slot
+# free, 64 KiB of them by default. The cases that need writes refused set a
+# small limit, SMALL_WAIT.
 
 CASES="${*:-a b c d e f g}"
 CLIENT=10.0.0.1
@@ -132,6 +130,8 @@ wait_xylem() {
             + {write_blocked: [.worker_threads[].write_blocked_sends],
                cap_blocked: [.worker_threads[].cap_blocked_sends],
                refused: [.worker_threads[].rdma.refused_writes],
+               joined: [.worker_threads[].rdma.joined_writes],
+               unconfirmed: [.worker_threads[].rdma | [.ended_data_unconfirmed, .ended_control_unconfirmed]],
                close_timeouts: [.worker_threads[].close_linger_timeouts],
                lost: [.traffic_groups[].lost_connections // empty]} | tojson)' "$json" ||
             fail "unreadable results"
@@ -166,6 +166,8 @@ LATE_OK='[validity]
 max_late_send_ratio = 1.0'
 FEW_UNSENT='max_unsent_ratio = 0.01'
 UNSENT_OK='max_unsent_ratio = 1.0'
+SMALL_WAIT='[rdma]
+wait_limit = 1024'
 RECORDS='[stats]
 include_records = true
 bucket_duration = "250ms"'
@@ -179,6 +181,11 @@ served_after() {
         [.records[] | select(.time_secs >= $1 and .request_count > 0) | [.thread_id, .connection_id]] as \$served
         | .traffic_groups[0].connection_addrs | length == 32 and all(.[];
             .bytes_received > .window_bytes_received or IN([.thread_id, .connection_id]; \$served[]))"
+}
+
+# closes_hung COUNT: this many closes, over both workers, were given up
+closes_hung() {
+    expect "$1 closes given up" "[.worker_threads[].close_linger_timeouts] | length == 2 and add == $1"
 }
 
 # answered RATE SECOND LIMIT: every connection was served until the end of the
@@ -196,7 +203,9 @@ answered() {
         | .global.requests.unsent <= $1 * \$late / 1e6"
     expect "every request answered" '.global.requests | .sent > 100 and .sent == .completed
         and .errors == 0 and .timed_out == 0 and .failed == 0'
-    expect "every connection closed" '[.worker_threads[].close_linger_timeouts] == [0, 0]'
+    closes_hung 0
+    expect "each worker names both sides' settings" 'all(.worker_threads[].rdma;
+        [.slots, .peer_slots, .max_message, .peer_max_message, .wait_limit] == [64, 64, 4096, 4096, 65536])'
     [ $packets -gt 1000 ] && pass "$packets RDMA packets" || fail "only $packets RDMA packets"
     if [ "$protocol" = http ]; then
         expect "every body verified" '.global.requests.completed as $n
@@ -235,10 +244,7 @@ netem_off() {
 case_a() { load_cases a 5; }
 
 case_b() {
-    # ENGINE: "every connection closed" must hold here every time. With the
-    # stand-in a close hung in 9 of 30 runs, mostly waiting for the end of its
-    # last send: probably the answer to it was lost, and the server, which had
-    # closed already, never repeats it
+    # Neither a lost end nor a lost confirmation of it may hang a close
     netem add 1%
     load_cases b 12
     tc -s qdisc show dev veth0 | grep -o 'dropped [0-9]*' | head -n 1
@@ -251,6 +257,7 @@ broken() {
     expect "all 32 connections lost, none of them at its end" '.traffic_groups[0].lost_connections
         | .count == 32 and all(.errors[]; .error | test("RDMA connection broke"))'
     expect_no_log "Connection closed by peer"
+    closes_hung 0
 }
 
 case_c() {
@@ -267,7 +274,7 @@ case_c() {
     # While writes are refused, a send can be the first to find out
     name=c-killed-full
     start_server redis slots=16 delay_us=20000
-    start_xylem redis "$(poisson 8000)" 1024 6s 3s "$LATE_OK" "$UNSENT_OK"
+    start_xylem redis "$(poisson 8000)" 1024 6s 3s "$LATE_OK" "$UNSENT_OK" "$SMALL_WAIT"
     sleep 4
     kill -9 $server_pid
     wait_xylem
@@ -277,13 +284,11 @@ case_c() {
 }
 
 # The run ended within its 1 s of start, 6 s of load, 3 s of drain, 2 s for
-# closing and 4 s to spare, and it says how many closes it gave up on.
-# ENGINE: no close may block. The stand-in's does in the last two cases, for
-# good; the transport hides that behind a thread for each close.
-ended_in_time() {
+# closing and 4 s to spare. A stopped server never ends its streams, so each
+# close is given up, but none blocks
+gave_up_in_time() {
     expect_within 16000
-    expect "each worker says how many closes it gave up" \
-        'all(.worker_threads[]; .close_linger_timeouts >= 0)'
+    closes_hung 32
 }
 
 case_d() {
@@ -296,32 +301,31 @@ case_d() {
     wait_xylem
     expect_status 2
     expect "open requests timed out" '.global.requests.timed_out == 32'
-    ended_in_time
+    gave_up_in_time
     # It read nothing, so requests fill its queues
     name=d-stopped-full
     start_server redis slots=64 stop_after=32
-    start_xylem redis "$(poisson 2000)" 1024 6s 3s "$LATE_OK" "$UNSENT_OK"
+    start_xylem redis "$(poisson 2000)" 1024 6s 3s "$LATE_OK" "$UNSENT_OK" "$SMALL_WAIT"
     wait_xylem
     expect_status 2
     expect "open requests timed out" '.global.requests.timed_out >= 32'
-    ended_in_time
-    # A host that vanished: not even its device answers
+    expect "each worker counts the writes refused" \
+        'all(.worker_threads[]; .rdma.refused_writes > 0)'
+    gave_up_in_time
+    # A host that vanished: not even its device answers. xylem's repeats a
+    # message for about 6 s, and then the connection is broken
     name=d-unreachable
     start_server redis
     netem add 0%
-    start_xylem redis "$(poisson 1000)" 64 6s 3s "$LATE_OK" "$UNSENT_OK"
+    start_xylem redis "$(poisson 1000)" 64 6s 10s "$LATE_OK" "$UNSENT_OK"
     sleep 4
     netem change 100%
     wait_xylem
     netem_off
-    # ENGINE: fail these connections once a message stays unanswered. The
-    # stand-in asks for 7 retries, which rxe takes for endless ones, so here
-    # the requests only time out
-    [ $status = 2 ] || [ $status = 3 ] && pass "exit status $status" || fail "exit status $status, not 2 or 3"
-    expect "no open request is forgotten" '.global.requests | .timed_out + .failed >= 32
-        and .sent == .completed + .timed_out + .failed'
-    expect_no_log "Connection closed by peer"
-    ended_in_time
+    broken
+    expect "every open request failed" '.global.requests | .failed >= 32 and .timed_out == 0
+        and .sent == .completed + .failed'
+    expect_within 16000
 }
 
 case_e() {
@@ -349,18 +353,17 @@ case_f() {
     # connection gets about 500 requests, too few to reach the cap
     name=f-small-queue
     start_server redis slots=16 delay_us=20000
-    start_xylem redis "$(poisson 8000)" 1024 2s 30s '[rdma]' 'slots = 100'
+    start_xylem redis "$(poisson 8000)" 1024 2s 30s "$SMALL_WAIT" 'slots = 100' 'max_message = 2048'
     wait_xylem
     expect_status 3
     expect "each worker counts sends the peer's queue held back" \
         'all(.worker_threads[]; .write_blocked_sends > 0)'
     expect "none counts as held back by the cap" \
         'all(.worker_threads[]; .cap_blocked_sends == 0 and .max_pending_depth < 1024)'
-    expect "each worker counts the writes refused and names its slots" \
-        'all(.worker_threads[]; .rdma.refused_writes > 0 and .rdma.slots == 100)'
-    # ENGINE: peer_slots must be 16 here. The stand-in isn't told, so null
-    expect "the server's slots are 16 or unknown" \
-        'all(.worker_threads[].rdma; has("peer_slots") and (.peer_slots == null or .peer_slots == 16))'
+    expect "each worker counts the writes joined and refused" \
+        'all(.worker_threads[]; .rdma.joined_writes > 0 and .rdma.refused_writes > 0)'
+    expect "each worker names both sides' settings" 'all(.worker_threads[].rdma;
+        [.slots, .peer_slots, .max_message, .peer_max_message, .wait_limit] == [100, 16, 2048, 4096, 1024])'
     # In the run above an arriving answer retries a refused write too. Here a
     # connection has one request, larger than all of the server's queue, so no
     # answer comes until the transport says that it takes writes again

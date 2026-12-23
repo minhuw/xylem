@@ -856,16 +856,22 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             }
             #[cfg(all(target_os = "linux", feature = "rdma"))]
             "rdma" => {
-                // The thread's groups share its connection group, whose
-                // queues hold what the deepest of them has in flight
-                let max_pending = groups_for_thread
-                    .iter()
-                    .map(|(_, meta)| meta.max_pending_per_connection)
-                    .max()
-                    .unwrap_or(1);
-                let slots = config_for_worker.rdma.as_ref().and_then(|rdma| rdma.slots);
-                let factory = xylem_transport::RdmaTransportFactory::new(max_pending)
-                    .with_slots(slots.map(|slots| slots.get().into()));
+                // The thread's groups share its connection group
+                let connections: usize =
+                    groups_for_thread.iter().map(|(_, meta)| meta.connections_per_thread).sum();
+                let connections = u32::try_from(connections).map_err(anyhow::Error::from)?;
+                let mut factory = xylem_transport::RdmaTransportFactory::new(connections);
+                if let Some(rdma) = &config_for_worker.rdma {
+                    if let Some(slots) = rdma.slots {
+                        factory = factory.slots(slots.get());
+                    }
+                    if let Some(bytes) = rdma.max_message {
+                        factory = factory.max_message(bytes);
+                    }
+                    if let Some(bytes) = rdma.wait_limit {
+                        factory = factory.wait_limit(bytes);
+                    }
+                }
                 let worker = Worker::new_multi_group_with_targets(
                     &factory,
                     protocols,

@@ -405,6 +405,10 @@ impl ProfileConfig {
             errors.push(anyhow!("stats.sampling_policy.compression must be > 0 for t-digest"));
         }
 
+        if let Some(Err(error)) = self.rdma.as_ref().map(RdmaConfig::validate) {
+            errors.push(error);
+        }
+
         let mut valid_transports = vec!["tcp", "udp", "unix"];
         if ntcp::SUPPORTED {
             valid_transports.push(ntcp::TRANSPORT);
@@ -2317,6 +2321,14 @@ file = "results/test.json"
     }
 
     #[test]
+    fn rdma_messages_fit_the_wire_format() {
+        let check = |text: &str| toml::from_str::<RdmaConfig>(text).unwrap().validate();
+        check("max_message = 64\nwait_limit = 0").unwrap();
+        let error = check("max_message = 63").unwrap_err().to_string();
+        assert!(error.contains("rdma.max_message is 63, but must be at least 64"), "{error}");
+    }
+
+    #[test]
     fn rdma_rejects_what_it_cannot_do() {
         if !rdma::SUPPORTED {
             return;
@@ -2330,14 +2342,11 @@ file = "results/test.json"
                 "max_requests_per_connection is only supported on the tcp and ntcp transports",
             ),
             (r#"request_timeout = "1s""#, "never times out requests"),
-            ("max_pending_per_connection = 65531", "at most 65530 requests"),
         ] {
             let error = udp_profile("xylem-echo", "rdma", line).unwrap_err().to_string();
             assert!(error.contains(message), "{line}: {error}");
         }
-        for line in [r#"timestamps = "user""#, "max_pending_per_connection = 65530"] {
-            udp_profile("xylem-echo", "rdma", line).unwrap();
-        }
+        udp_profile("xylem-echo", "rdma", r#"timestamps = "user""#).unwrap();
     }
 
     #[test]
@@ -3203,6 +3212,8 @@ endpoints = [{ ifname = "ntcp0", local_ip = "10.0.0.2" }]
 
 [rdma]
 slots = 512
+max_message = 8192
+wait_limit = 0
 
 [ntcp.dpdk]
 device = "0000:05:00.0"

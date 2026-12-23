@@ -5277,7 +5277,7 @@ pub(crate) mod test_support {
         /// Report ntcp counters (their defaults) at the window's edges
         pub ntcp: bool,
         /// Report RDMA counters: at the n-th read, 3n joined and 5n refused
-        /// writes
+        /// writes, and 7n and 11n ends without a confirmation
         pub rdma: bool,
         /// Reads of the RDMA counters
         pub rdma_reads: u64,
@@ -5641,9 +5641,14 @@ pub(crate) mod test_support {
             io.rdma_reads += 1;
             io.rdma.then_some(xylem_transport::RdmaCounters {
                 slots: 512,
-                peer_slots: Some(64),
+                peer_slots: 64,
+                max_message: 4096,
+                peer_max_message: 2048,
+                wait_limit: 1024,
                 joined_writes: 3 * io.rdma_reads,
                 refused_writes: 5 * io.rdma_reads,
+                ended_data_unconfirmed: 7 * io.rdma_reads,
+                ended_control_unconfirmed: 11 * io.rdma_reads,
             })
         }
 

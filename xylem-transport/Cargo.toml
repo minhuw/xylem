@@ -31,6 +31,8 @@ ntcp-io-af-xdp = { git = "https://github.com/minhuw/ntcp", rev = "278c8041c15627
 # ConnectX ports through ntcp's own mlx5 DevX driver (the `native` feature:
 # rdma-core's libmlx5 and libibverbs, from the flake's dev shell)
 ntcp-io-mlx5 = { git = "https://github.com/minhuw/ntcp", rev = "278c8041c1562798031f4a4182e6c02aa98e4367", optional = true }
+# Byte streams over RDMA
+xylem-rdma = { path = "../xylem-rdma", features = ["verbs"], optional = true }
 
 # Non-Linux: I/O multiplexing via mio (kqueue on macOS/BSD, IOCP on Windows)
 [target.'cfg(not(target_os = "linux"))'.dependencies]
@@ -48,8 +50,8 @@ ntcp-af-xdp = ["ntcp", "dep:ntcp-io-af-xdp", "ntcp-io-af-xdp/host"]
 # rdma-core)
 ntcp-mlx5 = ["ntcp", "dep:ntcp-io-mlx5", "ntcp-io-mlx5/native", "dep:cc"]
 # Byte streams over RDMA (Linux only, a no-op elsewhere; needs rdma-core's
-# librdmacm)
-rdma = ["dep:pkg-config"]
+# libibverbs and librdmacm)
+rdma = ["dep:xylem-rdma"]
 
 [dependencies.tracing]
 workspace = true

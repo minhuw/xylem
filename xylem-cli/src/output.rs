@@ -486,19 +486,31 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
     }
 }
 
-/// An RDMA worker's queue slots, and its writes over its measured load loop
+/// An RDMA worker's settings in effect, its writes over its measured load
+/// loop, and its connections' ends
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RdmaWindow {
     /// Messages each connection could hold for the server
     pub slots: usize,
     /// Messages the server could hold for a connection, the fewest of any
-    /// connection; null when the transport is not told
-    pub peer_slots: Option<usize>,
+    /// connection
+    pub peer_slots: usize,
+    /// Bytes of the largest message xylem received and sent, its 8-byte
+    /// header included, and of the largest one the server received
+    pub max_message: usize,
+    pub peer_max_message: usize,
+    /// Bytes of each connection's writes that could wait for a free slot
+    pub wait_limit: usize,
     /// Writes that waited in the transport for a free slot of the server and
     /// went out joined with others
     pub joined_writes: u64,
     /// Writes the transport took only a part of, or nothing
     pub refused_writes: u64,
+    /// Connections that ended in order, but without the confirmation of
+    /// their last messages: with bytes among them, which may be lost, or
+    /// without any
+    pub ended_data_unconfirmed: u64,
+    pub ended_control_unconfirmed: u64,
 }
 
 impl From<xylem_transport::RdmaCounters> for RdmaWindow {
@@ -506,8 +518,13 @@ impl From<xylem_transport::RdmaCounters> for RdmaWindow {
         Self {
             slots: window.slots,
             peer_slots: window.peer_slots,
+            max_message: window.max_message,
+            peer_max_message: window.peer_max_message,
+            wait_limit: window.wait_limit,
             joined_writes: window.joined_writes,
             refused_writes: window.refused_writes,
+            ended_data_unconfirmed: window.ended_data_unconfirmed,
+            ended_control_unconfirmed: window.ended_control_unconfirmed,
         }
     }
 }
@@ -1881,23 +1898,30 @@ mod ntcp_window_tests {
 mod rdma_window_tests {
     use super::*;
 
-    /// Unknown peer slots are null, never 0 or absent
     #[test]
-    fn rdma_workers_report_slots_and_writes_and_others_omit_them() {
+    fn rdma_workers_report_settings_and_counts_and_others_omit_them() {
         let mut thread = WorkerThread::new(2, xylem_core::threading::MemoryPolicy::none());
         assert!(serde_json::to_value(&thread).unwrap().get("rdma").is_none());
         let window = xylem_transport::RdmaCounters {
             slots: 512,
-            peer_slots: None,
+            peer_slots: 16,
+            max_message: 4096,
+            peer_max_message: 2048,
+            wait_limit: 65536,
             joined_writes: 3,
             refused_writes: 4,
+            ended_data_unconfirmed: 5,
+            ended_control_unconfirmed: 6,
         };
         thread.rdma = Some(window.into());
         let json = serde_json::to_value(&thread).unwrap();
         assert_eq!(
             json["rdma"],
             serde_json::json!({
-                "slots": 512, "peer_slots": null, "joined_writes": 3, "refused_writes": 4
+                "slots": 512, "peer_slots": 16,
+                "max_message": 4096, "peer_max_message": 2048, "wait_limit": 65536,
+                "joined_writes": 3, "refused_writes": 4,
+                "ended_data_unconfirmed": 5, "ended_control_unconfirmed": 6
             })
         );
         assert_eq!(serde_json::from_value::<WorkerThread>(json).unwrap(), thread);

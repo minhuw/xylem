@@ -1,202 +1,146 @@
 //! Byte streams over RDMA (Linux only, `rdma` feature)
 //!
 //! Each connection is a reliable RDMA connection that carries a byte stream
-//! like TCP's. The group never sleeps in [`ConnectionGroup::poll`]: it looks
-//! at every connection until one is ready or the timeout passes.
-
-mod rsocket;
+//! like TCP's. [`xylem_rdma`] does the work; a group is one of its contexts,
+//! whose completion queue tells about all connections at once. The group
+//! never sleeps in [`ConnectionGroup::poll`]: it looks until a connection is
+//! ready or the timeout passes.
 
 use crate::{
     Closer, ConnectionGroup, Error, RdmaCounters, RecvOutcome, Result, SendProgress, SendReceipt,
     Timestamp, TransportFactory,
 };
-use rsocket::{End, Socket};
-use std::io;
 use std::net::SocketAddr;
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
-
-/// How long `add_connection` waits for the handshake
-///
-/// The kernel's connection manager repeats a lost handshake packet only after
-/// 4.6 s, so TCP's 5 s would let one lost packet fail the run. This leaves
-/// room for three repeats.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+use xylem_rdma::{
+    Cause, Config, ConnId, Context, ContextError, Device, Event, Failure, OpenError, ReadError,
+    Received, WriteError,
+};
 
 /// How long `close_all` waits for the connections to close
 const CLOSE_LINGER: Duration = Duration::from_secs(2);
 
-/// Fewest message slots of a queue: the library's default
-const MIN_SLOTS: usize = 384;
-
-/// Most requests in flight a connection's queue has slots for
-pub const MAX_PENDING: usize = rsocket::MAX_SLOTS - rsocket::CONTROL_SLOTS;
-
-/// Message slots of each queue for `max_pending` requests in flight: one for
-/// each request and those the library keeps for itself
-fn slots(max_pending: usize) -> usize {
-    (max_pending + rsocket::CONTROL_SLOTS).max(MIN_SLOTS)
-}
-
-/// Fail if the connection got less of `what` than it asked for
-fn check_granted(what: &str, asked: usize, granted: usize) -> Result<()> {
-    if granted < asked {
-        return Err(Error::Config(format!(
-            "The RDMA device grants {granted} {what} of the {asked} asked for; lower \
-             max_pending_per_connection or rdma.slots"
-        )));
-    }
-    Ok(())
-}
-
-struct Conn {
-    id: usize,
-    socket: Socket,
-    /// The end of the stream was read
-    eof: bool,
-}
-
 /// A group of RDMA connections
 pub struct RdmaConnectionGroup {
-    /// Slots of each connection's queues: for what it sends, and for what it
-    /// holds for its peer
-    send_slots: usize,
-    receive_slots: usize,
+    config: Config,
+    /// Opened with the first connection, whose target tells the device
+    context: Option<Context>,
+    /// The engine's connection of each connection ID, `None` once closed. The
+    /// engine's events carry the connection ID as their tag.
+    conns: Vec<Option<ConnId>>,
+    open: usize,
+    events: Vec<Event>,
+    /// The fewest slots and the smallest `max_message` of any peer
+    peer_slots: usize,
+    peer_max_message: usize,
     /// Writes `try_send` took only a part of, or nothing
     refused_writes: u64,
-    /// The open connections, and what to poll each for, in the same order
-    conns: Vec<Conn>,
-    polled: Vec<rsocket::pollfd>,
-    /// Where each connection ID is in them, `None` once closed
-    index: Vec<Option<usize>>,
-    /// Closes under way, each on a thread of its own that reports here
-    closing: usize,
-    closed: (Sender<()>, Receiver<()>),
     /// Closes under way when `close_all` gave up on them
     close_linger_timeouts: u64,
 }
 
+/// The error of a connection that broke with `failure`, by the peer's end or
+/// by this side's
+fn broke(failure: &Failure) -> Error {
+    let text = format!("RDMA connection broke: {failure}");
+    if failure.by_peer() {
+        Error::Closed(Closer::Peer, text)
+    } else {
+        Error::Connection(text)
+    }
+}
+
+/// The error of a connect to `target` that failed with `failure`
+fn not_connected(target: &SocketAddr, failure: &Failure) -> Error {
+    let text = match failure.cause {
+        Cause::Refused => format!("Connection failed: {target}: Connection refused"),
+        _ => format!("Connection failed: {target}: {failure}"),
+    };
+    if failure.by_peer() {
+        Error::Closed(Closer::Peer, text)
+    } else {
+        Error::Connection(text)
+    }
+}
+
+fn not_opened(error: &OpenError) -> Error {
+    let text = format!("Cannot open the RDMA transport: {error}");
+    match error {
+        OpenError::Setting { .. } | OpenError::Limit { .. } => Error::Config(text),
+        OpenError::NoDevice(_) | OpenError::System { .. } => Error::Connection(text),
+    }
+}
+
+fn device_failed(error: ContextError) -> Error {
+    Error::Connection(format!("RDMA: {error}"))
+}
+
 impl RdmaConnectionGroup {
-    fn new(max_pending: usize, receive_slots: Option<usize>) -> Self {
-        let send_slots = slots(max_pending);
+    fn new(config: Config) -> Self {
         Self {
-            send_slots,
-            receive_slots: receive_slots.unwrap_or(send_slots),
-            refused_writes: 0,
+            config,
+            context: None,
             conns: Vec::new(),
-            polled: Vec::new(),
-            index: Vec::new(),
-            closing: 0,
-            closed: channel(),
+            open: 0,
+            events: Vec::new(),
+            peer_slots: usize::MAX,
+            peer_max_message: usize::MAX,
+            refused_writes: 0,
             close_linger_timeouts: 0,
         }
     }
 
-    fn position(&self, conn_id: usize) -> Result<usize> {
-        self.index
-            .get(conn_id)
-            .copied()
-            .flatten()
-            .ok_or_else(|| Error::Connection(format!("Connection {conn_id} not found")))
-    }
-
-    /// Wait until `socket` is connected to `target`, with the queues it
-    /// asked for
-    fn connect(&mut self, socket: &Socket, target: &SocketAddr, send_buffer: usize) -> Result<()> {
-        let failed = |e: io::Error| {
-            let hint = if e.raw_os_error() == Some(libc::ENOMEM) {
-                "; the buffers are locked memory, see `ulimit -l`"
-            } else {
-                ""
-            };
-            let error = io::Error::new(e.kind(), format!("{target}: {e}{hint}"));
-            Error::connect_failed(error)
-        };
-        socket.connect(target).map_err(failed)?;
-        let deadline = Instant::now() + CONNECT_TIMEOUT;
-        loop {
-            let mut fds = [socket.pollfd(libc::POLLOUT)];
-            rsocket::poll_now(&mut fds)?;
-            let events = fds[0].revents;
-            if events & libc::POLLERR != 0 {
-                return Err(failed(socket.take_error()?));
-            }
-            if events & libc::POLLHUP != 0 {
-                return Err(gone());
-            }
-            if events & libc::POLLOUT != 0 {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(Error::Connection(format!(
-                    "Connection failed: {target} did not answer within {CONNECT_TIMEOUT:?}"
-                )));
-            }
-            thread::sleep(Duration::from_micros(50));
+    fn get(&mut self, conn_id: usize) -> Result<(&mut Context, ConnId)> {
+        let conn = self.conns.get(conn_id).copied().flatten();
+        match (&mut self.context, conn) {
+            (Some(context), Some(conn)) => Ok((context, conn)),
+            _ => Err(Error::Connection(format!("Connection {conn_id} not found"))),
         }
-        let [send, receive, buffer] = socket.granted()?;
-        check_granted("send slots", self.send_slots, send)?;
-        check_granted("receive slots", self.receive_slots, receive)?;
-        // The library may round a small queue up
-        self.receive_slots = receive;
-        check_granted("send buffer bytes", send_buffer, buffer)
     }
 
-    fn write(&mut self, conn_id: usize, data: &[u8], spin: bool) -> Result<SendProgress> {
-        let conn = &self.conns[self.position(conn_id)?];
-        let mut accepted = 0;
-        while accepted < data.len() {
-            match conn.socket.send(&data[accepted..]) {
-                Ok(n) => accepted += n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock && spin => std::hint::spin_loop(),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(broke("send", e)),
+    /// Offer `data` once; returns how many bytes were taken
+    fn write(&mut self, conn_id: usize, data: &[u8]) -> Result<usize> {
+        let (context, conn) = self.get(conn_id)?;
+        match context.write(conn, data) {
+            Ok(taken) => Ok(taken),
+            Err(WriteError::Broken(failure)) => Err(broke(&failure)),
+            Err(error @ (WriteError::Ended | WriteError::Unknown)) => {
+                Err(Error::Connection(format!("Connection {conn_id}: {error}")))
             }
+            Err(_) => Ok(0),
         }
-        Ok(SendProgress {
-            accepted,
-            receipt: SendReceipt { timestamp: Timestamp::now(), tx: None },
-        })
-    }
-
-    /// Close `socket` on a thread of its own: closing blocks for as long as a
-    /// stopped peer leaves its queue full, and cannot be given a limit. Such
-    /// a thread sleeps until the process exits, which frees the connection.
-    fn start_close(&mut self, socket: Socket) -> Result<()> {
-        let done = self.closed.0.clone();
-        thread::Builder::new()
-            .name("rdma-close".to_string())
-            .stack_size(256 << 10)
-            .spawn(move || {
-                socket.close();
-                // The group may be gone already
-                let _ = done.send(());
-            })?;
-        self.closing += 1;
-        Ok(())
     }
 }
 
-/// The error of a connection that ended without an end of its stream
-fn gone() -> Error {
-    Error::Closed(
-        Closer::Peer,
-        "RDMA connection broke before the end of the stream: the peer died, or closed it \
-         without shutting down its sending side first"
-            .to_string(),
-    )
+/// Wait until `conn` is connected
+fn connected(
+    context: &mut Context,
+    conn: ConnId,
+    events: &mut Vec<Event>,
+) -> std::result::Result<(), Failure> {
+    loop {
+        // Whatever it reports of other connections, it will report again
+        if let Err(error) = context.wait(events, usize::MAX, Some(Duration::ZERO)) {
+            return Err(Failure {
+                cause: Cause::Local,
+                detail: error.to_string(),
+            });
+        }
+        if let Some(event) = events.iter().find(|event| event.conn == conn) {
+            if event.opened {
+                return Ok(());
+            }
+            if let Some(failure) = context.info(conn).and_then(|info| info.failure) {
+                return Err(failure);
+            }
+        }
+        thread::sleep(Duration::from_micros(50));
+    }
 }
 
-/// The error of a `call` that failed with `e`. A connection whose end shows
-/// there broke, as in [`gone`]: a read reports the end of a stream as such.
-fn broke(call: &str, e: io::Error) -> Error {
-    match Error::stream(call, e) {
-        Error::Closed(closer, cause) => {
-            Error::Closed(closer, format!("RDMA connection broke: {cause}"))
-        }
-        error => error,
-    }
+fn receipt() -> SendReceipt {
+    SendReceipt { timestamp: Timestamp::now(), tx: None }
 }
 
 impl ConnectionGroup for RdmaConnectionGroup {
@@ -205,127 +149,134 @@ impl ConnectionGroup for RdmaConnectionGroup {
     }
 
     fn add_connection(&mut self, target: &SocketAddr) -> Result<usize> {
-        let send_buffer = self.send_slots * rsocket::MESSAGE_BYTES;
-        let socket = Socket::open(target, self.send_slots, self.receive_slots, send_buffer)
-            .map_err(|e| Error::Connection(format!("Cannot open an RDMA socket: {e}")))?;
-        if let Err(e) = self.connect(&socket, target, send_buffer) {
-            self.start_close(socket)?;
-            return Err(e);
+        let context = match &mut self.context {
+            Some(context) => context,
+            none => {
+                let config = Config {
+                    device: Device::Toward(*target),
+                    ..self.config.clone()
+                };
+                none.insert(Context::open(&config).map_err(|error| not_opened(&error))?)
+            }
+        };
+        let id = self.conns.len();
+        let conn = context
+            .connect(*target, id as u64)
+            .map_err(|error| Error::Connection(format!("Connection failed: {target}: {error}")))?;
+        if let Err(failure) = connected(context, conn, &mut self.events) {
+            let _ = context.close(conn);
+            return Err(not_connected(target, &failure));
         }
-        let id = self.index.len();
-        self.index.push(Some(self.conns.len()));
-        self.polled.push(socket.pollfd(libc::POLLIN));
-        self.conns.push(Conn { id, socket, eof: false });
+        if let Some(info) = context.info(conn) {
+            self.peer_slots = self.peer_slots.min(info.peer_slots.into());
+            self.peer_max_message = self.peer_max_message.min(info.peer_max_message as usize);
+        }
+        self.conns.push(Some(conn));
+        self.open += 1;
         Ok(id)
     }
 
-    fn send(&mut self, conn_id: usize, data: &[u8]) -> Result<SendReceipt> {
-        Ok(self.write(conn_id, data, true)?.receipt)
+    fn send(&mut self, conn_id: usize, mut data: &[u8]) -> Result<SendReceipt> {
+        while !data.is_empty() {
+            let taken = self.write(conn_id, data)?;
+            data = &data[taken..];
+            if let (false, Some(context)) = (data.is_empty(), &mut self.context) {
+                // Work on, but leave every event for the next `poll`
+                let none = Some(Duration::ZERO);
+                context.wait(&mut self.events, 0, none).map_err(device_failed)?;
+            }
+        }
+        Ok(receipt())
     }
 
-    /// Takes nothing while the peer has no free slot or buffer, or while
-    /// this side's are in use by sends the peer's device has not taken yet
+    /// Takes bytes the peer has no free slot for up to the waiting limit, and
+    /// nothing beyond it
     fn try_send(&mut self, conn_id: usize, data: &[u8]) -> Result<SendProgress> {
-        let progress = self.write(conn_id, data, false)?;
-        self.refused_writes += u64::from(progress.accepted < data.len());
-        Ok(progress)
+        let accepted = self.write(conn_id, data)?;
+        self.refused_writes += u64::from(accepted < data.len());
+        Ok(SendProgress { accepted, receipt: receipt() })
     }
 
     fn set_write_interest(&mut self, conn_id: usize, interested: bool) -> Result<()> {
-        let position = self.position(conn_id)?;
-        self.polled[position].events = if interested {
-            libc::POLLIN | libc::POLLOUT
-        } else {
-            libc::POLLIN
-        };
-        Ok(())
+        let (context, conn) = self.get(conn_id)?;
+        context
+            .watch_writable(conn, interested)
+            .map_err(|error| Error::Connection(format!("Connection {conn_id}: {error}")))
     }
 
     fn recv(&mut self, conn_id: usize, buf: &mut [u8]) -> Result<RecvOutcome> {
-        let position = self.position(conn_id)?;
-        let conn = &mut self.conns[position];
-        if conn.eof {
-            return Ok(RecvOutcome::Eof);
-        }
-        match conn.socket.recv(buf) {
-            Ok(0) => match conn.socket.end()? {
-                End::Shutdown => {
-                    conn.eof = true;
-                    Ok(RecvOutcome::Eof)
-                }
-                End::Gone => Err(gone()),
-                // The library's error for a send that the peer's device did
-                // not take, however often this one repeated it
-                End::Failed(e) if e.raw_os_error() == Some(libc::EIO) => Err(Error::Closed(
-                    Closer::Peer,
-                    format!("RDMA connection broke: the peer stopped answering ({e})"),
-                )),
-                End::Failed(e) => Err(Error::Io(e)),
-            },
-            Ok(len) => Ok(RecvOutcome::Data { len, timestamp: Timestamp::now() }),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(RecvOutcome::WouldBlock),
-            Err(e) => Err(broke("recv", e)),
+        let (context, conn) = self.get(conn_id)?;
+        match context.read(conn, buf) {
+            Ok(Received::Bytes(len)) => Ok(RecvOutcome::Data { len, timestamp: Timestamp::now() }),
+            Ok(Received::End) => Ok(RecvOutcome::Eof),
+            Err(ReadError::Empty | ReadError::Connecting) => Ok(RecvOutcome::WouldBlock),
+            Err(ReadError::Broken(failure)) => Err(broke(&failure)),
+            Err(error @ ReadError::Unknown) => {
+                Err(Error::Connection(format!("Connection {conn_id}: {error}")))
+            }
         }
     }
 
     fn poll(&mut self, timeout: Duration, ready: &mut Vec<usize>) -> Result<()> {
         ready.clear();
-        let start = Instant::now();
-        while rsocket::poll_now(&mut self.polled)? == 0 {
-            if start.elapsed() >= timeout {
-                return Ok(());
-            }
-            std::hint::spin_loop();
-        }
-        let polled = self.conns.iter().zip(&self.polled);
-        ready.extend(polled.filter(|(_, fd)| fd.revents != 0).map(|(conn, _)| conn.id));
+        let Some(context) = &mut self.context else {
+            thread::sleep(timeout);
+            return Ok(());
+        };
+        context
+            .wait(&mut self.events, usize::MAX, Some(timeout))
+            .map_err(device_failed)?;
+        ready.extend(self.events.iter().map(|event| event.tag as usize));
         Ok(())
     }
 
     fn local_addr(&self, conn_id: usize) -> Option<SocketAddr> {
-        self.conns[self.position(conn_id).ok()?].socket.local_addr()
+        self.context.as_ref()?.local_addr((*self.conns.get(conn_id)?)?)
     }
 
     fn peer_addr(&self, conn_id: usize) -> Option<SocketAddr> {
-        self.conns[self.position(conn_id).ok()?].socket.peer_addr()
+        self.context.as_ref()?.peer_addr((*self.conns.get(conn_id)?)?)
     }
 
     fn len(&self) -> usize {
-        self.conns.len()
+        self.open
     }
 
+    /// Returns at once; `poll` and `close_all` do the rest
     fn close(&mut self, conn_id: usize) -> Result<()> {
         // Closed already, as for TCP
-        let Ok(position) = self.position(conn_id) else {
+        let Ok((context, conn)) = self.get(conn_id) else {
             return Ok(());
         };
-        self.index[conn_id] = None;
-        self.polled.swap_remove(position);
-        let conn = self.conns.swap_remove(position);
-        if let Some(moved) = self.conns.get(position) {
-            self.index[moved.id] = Some(position);
-        }
-        self.start_close(conn.socket)
+        context
+            .close(conn)
+            .map_err(|error| Error::Connection(format!("Connection {conn_id}: {error}")))?;
+        self.conns[conn_id] = None;
+        self.open -= 1;
+        Ok(())
     }
 
     fn close_all(&mut self) -> Result<()> {
-        while let Some(conn) = self.conns.last() {
-            self.close(conn.id)?;
+        for conn_id in 0..self.conns.len() {
+            self.close(conn_id)?;
         }
+        let Some(context) = &mut self.context else {
+            return Ok(());
+        };
         let deadline = Instant::now() + CLOSE_LINGER;
-        while self.closing > 0 {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if self.closed.1.recv_timeout(left).is_err() {
-                tracing::warn!(
-                    "RDMA: {} connection(s) still closing after {CLOSE_LINGER:?}; the peer takes \
-                     nothing from its queue",
-                    self.closing
-                );
-                break;
-            }
-            self.closing -= 1;
+        let mut closing = context.totals().closing;
+        while closing > 0 && Instant::now() < deadline {
+            let step = Some(Duration::from_millis(1));
+            context.wait(&mut self.events, usize::MAX, step).map_err(device_failed)?;
+            closing = context.totals().closing;
         }
-        self.close_linger_timeouts = self.closing as u64;
+        if closing > 0 {
+            tracing::warn!(
+                "RDMA: {closing} connection(s) still closing after {CLOSE_LINGER:?}; the peer \
+                 doesn't end its stream"
+            );
+        }
+        self.close_linger_timeouts = closing.into();
         Ok(())
     }
 
@@ -333,14 +284,20 @@ impl ConnectionGroup for RdmaConnectionGroup {
         Some(self.close_linger_timeouts)
     }
 
-    /// The library sends what it takes at once, so it joins no writes, and
-    /// it doesn't tell the peer's slots
     fn rdma_counters(&self) -> Option<RdmaCounters> {
+        let context = self.context.as_ref()?;
+        let config = context.config();
+        let counters = context.totals().counters;
         Some(RdmaCounters {
-            slots: self.receive_slots,
-            peer_slots: None,
-            joined_writes: 0,
+            slots: config.slots.into(),
+            peer_slots: self.peer_slots,
+            max_message: config.max_message as usize,
+            peer_max_message: self.peer_max_message,
+            wait_limit: config.wait_limit as usize,
+            joined_writes: counters.writes_joined,
             refused_writes: self.refused_writes,
+            ended_data_unconfirmed: counters.ended_data_unconfirmed,
+            ended_control_unconfirmed: counters.ended_control_unconfirmed,
         })
     }
 }
@@ -348,21 +305,36 @@ impl ConnectionGroup for RdmaConnectionGroup {
 /// Factory for RDMA connection groups
 #[derive(Debug, Clone)]
 pub struct RdmaTransportFactory {
-    max_pending: usize,
-    slots: Option<usize>,
+    config: Config,
 }
 
 impl RdmaTransportFactory {
-    /// Connections whose own queue takes `max_pending` requests of up to
-    /// 2 KiB each before it holds one back; at most [`MAX_PENDING`]
-    pub fn new(max_pending: usize) -> Self {
-        Self { max_pending, slots: None }
+    /// Groups of up to `connections` connections
+    pub fn new(connections: u32) -> Self {
+        let config = Config {
+            max_connections: connections,
+            // `close_all` gives up first, and counts what is left
+            close_timeout: 2 * CLOSE_LINGER,
+            ..Config::default()
+        };
+        Self { config }
     }
 
-    /// Connections that hold up to `slots` messages for their peer until
-    /// they are read; without it, as many as they can have in flight
-    pub fn with_slots(mut self, slots: Option<usize>) -> Self {
-        self.slots = slots;
+    /// Hold up to `slots` messages for a peer until they are read
+    pub fn slots(mut self, slots: u16) -> Self {
+        self.config.slots = slots;
+        self
+    }
+
+    /// Send and receive messages of up to `bytes`, 8 of them the header
+    pub fn max_message(mut self, bytes: u32) -> Self {
+        self.config.max_message = bytes;
+        self
+    }
+
+    /// Let up to `bytes` of a connection's writes wait for a free slot
+    pub fn wait_limit(mut self, bytes: u32) -> Self {
+        self.config.wait_limit = bytes;
         self
     }
 }
@@ -370,15 +342,9 @@ impl RdmaTransportFactory {
 impl TransportFactory for RdmaTransportFactory {
     type Group = RdmaConnectionGroup;
 
+    /// Needs no device yet: the first connection's target tells which
     fn create_group(&self) -> Result<Self::Group> {
-        if self.max_pending > MAX_PENDING {
-            return Err(Error::Config(format!(
-                "An RDMA connection has queue slots for at most {MAX_PENDING} requests in \
-                 flight, not {}",
-                self.max_pending
-            )));
-        }
-        Ok(RdmaConnectionGroup::new(self.max_pending, self.slots))
+        Ok(RdmaConnectionGroup::new(self.config.clone()))
     }
 }
 
@@ -386,31 +352,30 @@ impl TransportFactory for RdmaTransportFactory {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_queue_has_a_slot_for_every_pending_request() {
-        assert_eq!(slots(1), MIN_SLOTS);
-        assert_eq!(slots(1024), 1024 + rsocket::CONTROL_SLOTS);
-        assert_eq!(slots(MAX_PENDING), rsocket::MAX_SLOTS);
-        assert!(RdmaTransportFactory::new(MAX_PENDING).create_group().is_ok());
-        assert!(RdmaTransportFactory::new(MAX_PENDING + 1).create_group().is_err());
+    fn failure(cause: Cause) -> Failure {
+        Failure { cause, detail: "why".to_string() }
     }
 
     #[test]
-    fn the_slots_setting_sizes_only_what_is_held_for_the_peer() {
-        let factory = RdmaTransportFactory::new(1024);
-        let derived = factory.create_group().unwrap();
-        assert_eq!((derived.send_slots, derived.receive_slots), (1028, 1028));
-        let set = factory.with_slots(Some(64)).create_group().unwrap();
-        assert_eq!((set.send_slots, set.receive_slots), (1028, 64));
-        let counters = set.rdma_counters().unwrap();
-        assert_eq!((counters.slots, counters.peer_slots), (64, None));
+    fn a_broken_connection_says_so_and_whose_end_it_was() {
+        for cause in [Cause::Disconnected, Cause::NotAnswering, Cause::NoBuffer] {
+            let error = broke(&failure(cause));
+            assert!(matches!(&error, Error::Closed(Closer::Peer, _)), "{error:?}");
+            assert!(error.to_string().contains("RDMA connection broke: why"), "{error}");
+        }
+        let error = broke(&failure(Cause::Local));
+        assert!(matches!(&error, Error::Connection(_)), "{error:?}");
     }
 
     #[test]
-    fn a_smaller_queue_than_asked_for_is_an_error() {
-        check_granted("send slots", 1028, 1028).unwrap();
-        let error = check_granted("send slots", 1028, 1027).unwrap_err().to_string();
-        assert!(error.contains("grants 1027 send slots of the 1028"), "{error}");
+    fn a_failed_connect_names_its_target() {
+        let target = "10.0.0.2:7000".parse().unwrap();
+        let refused = not_connected(&target, &failure(Cause::Refused));
+        assert!(matches!(&refused, Error::Closed(Closer::Peer, _)), "{refused:?}");
+        assert!(refused.to_string().contains("10.0.0.2:7000: Connection refused"), "{refused}");
+        let timeout = not_connected(&target, &failure(Cause::ConnectTimeout));
+        assert!(matches!(&timeout, Error::Connection(_)), "{timeout:?}");
+        assert!(timeout.to_string().contains("10.0.0.2:7000: why"), "{timeout}");
     }
 
     #[test]
@@ -418,8 +383,10 @@ mod tests {
         let mut group = RdmaTransportFactory::new(1).create_group().unwrap();
         assert!(matches!(group.try_send(0, b"x"), Err(Error::Connection(_))));
         assert!(matches!(group.recv(0, &mut [0]), Err(Error::Connection(_))));
+        assert_eq!((group.local_addr(0), group.peer_addr(0)), (None, None));
         group.close(0).unwrap();
         group.close_all().unwrap();
         assert_eq!((group.len(), group.close_linger_timeouts()), (0, Some(0)));
+        assert_eq!(group.rdma_counters(), None);
     }
 }
