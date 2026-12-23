@@ -85,9 +85,10 @@ impl Returns {
 pub enum Drain {
     /// The device still receives for the connection
     Receiving,
-    /// It has stopped, but completions may still be in the queue
-    Stopped,
-    /// The queue was found empty after that
+    /// It has stopped, but completions may still be in the queue: among the
+    /// next `left` ones at most
+    Stopped { left: usize },
+    /// All that was in the queue then was processed
     Emptied,
 }
 
@@ -96,18 +97,24 @@ pub enum Drain {
 pub struct Drained(());
 
 impl Drain {
-    /// The device takes no more receive buffers for the connection
-    pub fn stopped(&mut self) {
+    /// The device takes no more receive buffers for the connection. The
+    /// completion queue never holds more than `entries`.
+    pub fn stopped(&mut self, entries: usize) {
         if *self == Drain::Receiving {
-            *self = Drain::Stopped;
+            *self = Drain::Stopped { left: entries };
         }
     }
 
     /// The completion queue was asked for `asked` completions and gave `got`,
-    /// which were all processed: empty, if it gave fewer
+    /// which were all processed. It was empty if it gave fewer. Under constant
+    /// load it never is, but it gives the oldest first: once it gave as many as
+    /// it can hold, none is left from before.
     pub fn polled(&mut self, got: usize, asked: usize) {
-        if *self == Drain::Stopped && got < asked {
-            *self = Drain::Emptied;
+        if let Drain::Stopped { left } = self {
+            *left = left.saturating_sub(got);
+            if got < asked || *left == 0 {
+                *self = Drain::Emptied;
+            }
         }
     }
 

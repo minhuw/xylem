@@ -38,6 +38,7 @@ const CASES: &[Case] = &[
     ("ends-unconfirmed", ends_unconfirmed),
     ("backlog", backlog),
     ("burst-of-connects", burst_of_connects),
+    ("overload", overload),
     ("one-send-buffer-each", one_send_buffer_each),
     ("pause", pause),
     // The rest of the interface
@@ -706,6 +707,74 @@ fn burst_of_connects() {
     }
     println!("{calls} calls, echoes while they came and left: {echoes:?}");
     assert!(echoes.iter().all(|count| *count > 20), "{echoes:?}");
+}
+
+/// A server that is always behind: whenever it looks, more completions wait
+/// than one round takes. It still hears soon of a client that aborts.
+fn overload() {
+    const CONNS: u32 = 160;
+    const LIMIT: Duration = Duration::from_secs(2);
+    let config = config(16, 256, 8192, CONNS);
+    let mut server = open(SERVER, &config);
+    let address = listen(&mut server);
+    let (abort, aborted) = std::sync::mpsc::channel();
+    let start = Instant::now();
+    let client = thread::spawn(move || {
+        let mut client = open(CLIENT, &config);
+        let conns: Vec<_> =
+            (0..CONNS).map(|n| client.connect(address, n.into()).unwrap()).collect();
+        let (mut busy, mut buffer) = (None, [0; 8192]);
+        let mut opened = 0;
+        // 8 small messages of each connection are always under way
+        loop {
+            for event in wait(&mut client) {
+                let mut again = 0;
+                if event.opened {
+                    opened += 1;
+                    again = 8;
+                }
+                if event.readable {
+                    match client.read(event.conn, &mut buffer) {
+                        Ok(Received::Bytes(bytes)) => again = bytes / 32,
+                        // The server is done
+                        _ => return,
+                    }
+                }
+                for _ in 0..again {
+                    let _ = client.write(event.conn, &[1; 32]);
+                }
+            }
+            if opened == CONNS && busy.is_none() {
+                busy = Some(Instant::now());
+            }
+            if busy.is_some_and(|since| since.elapsed() > Duration::from_secs(3)) {
+                client.abort(conns[0]).unwrap();
+                abort.send(Instant::now()).unwrap();
+                busy = Some(Instant::now() + side::STUCK);
+            }
+        }
+    });
+    let mut buffer = [0; 8192];
+    let mut heard = None;
+    while heard.is_none() {
+        assert!(start.elapsed() < side::STUCK, "{:?}", server.totals());
+        for event in wait(&mut server) {
+            if event.broken {
+                heard = Some(Instant::now());
+            } else if event.readable {
+                if let Ok(Received::Bytes(bytes)) = server.read(event.conn, &mut buffer) {
+                    let _ = server.write(event.conn, &buffer[..bytes]);
+                }
+            }
+        }
+        // The application's work for up to 64 events
+        thread::sleep(Duration::from_millis(5));
+    }
+    let took = heard.unwrap() - aborted.recv().unwrap();
+    println!("heard of it after {took:?}");
+    drop(server);
+    client.join().unwrap();
+    assert!(took < LIMIT);
 }
 
 /// Point 7: with one send buffer for each connection, a caller that writes to

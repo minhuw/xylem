@@ -861,12 +861,22 @@ fn a_connection_is_drained_only_in_order() {
     // An empty queue before the device has stopped proves nothing
     drain.polled(0, 32);
     assert_eq!(drain, Drain::Receiving);
-    drain.stopped();
+    drain.stopped(100);
     assert!(drain.finish(&pair.0[0].stream).is_none());
     drain.polled(32, 32);
     assert!(drain.finish(&pair.0[0].stream).is_none());
     drain.polled(31, 32);
     assert!(drain.finish(&pair.0[0].stream).is_some());
+    // A queue that is never found empty has given all from before after as
+    // many completions as it can hold, and not one earlier
+    let mut busy = Drain::Receiving;
+    busy.polled(32, 32);
+    busy.stopped(65);
+    busy.polled(32, 32);
+    busy.polled(32, 32);
+    assert!(busy.finish(&pair.0[0].stream).is_none());
+    busy.polled(32, 32);
+    assert!(busy.finish(&pair.0[0].stream).is_some());
     // Neither does one while a send is outstanding
     pair.write(0, 1);
     assert!(drain.finish(&pair.0[0].stream).is_none());

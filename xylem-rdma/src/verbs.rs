@@ -633,6 +633,11 @@ impl Queues {
         (0..self.recv.count).map(RecvBuf).collect()
     }
 
+    /// The most completions the queue ever holds
+    pub fn entries(&self) -> usize {
+        self.sizes.entries() as usize
+    }
+
     /// Append up to [`BATCH`] completions to `out` and return their number;
     /// fewer only if the queue was found empty
     pub fn poll(&self, out: &mut Vec<Completion>) -> Call<usize> {
@@ -740,12 +745,17 @@ impl Queues {
 }
 
 impl Sizes {
+    /// Completions there can be at once: one for each work request
+    fn entries(&self) -> u64 {
+        u64::from(self.recv_buffers) + u64::from(self.connections) * u64::from(self.sends)
+    }
+
     /// Hold them against the device's limits. Returns the entries the
     /// completion queue needs: it must never overflow, which would lose the
     /// whole context.
     fn check(&self, limits: &Limits) -> Result<c_int, OpenError> {
         let connections = u64::from(self.connections);
-        let entries = u64::from(self.recv_buffers) + connections * u64::from(self.sends);
+        let entries = self.entries();
         let memory = Buffers::bytes(self.recv_buffers, self.max_message)
             .max(Buffers::bytes(self.send_buffers, self.send_message));
         for (limit, needed, available, settings) in [

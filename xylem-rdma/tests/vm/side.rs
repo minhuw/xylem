@@ -59,7 +59,8 @@ impl Context {
         max: usize,
         timeout: Option<Duration>,
     ) -> Result<(), ContextError> {
-        let allowed = timeout.expect("the checks never wait without a limit");
+        // Without a limit, a check waits only for what is there already
+        let allowed = timeout.unwrap_or_default();
         timed("wait", allowed, || (**self).wait(events, max, timeout))
     }
 

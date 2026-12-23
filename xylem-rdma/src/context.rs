@@ -1241,7 +1241,8 @@ impl Context {
         match (kind, conn) {
             (verbs::LAST_BUFFER, Some(index)) => {
                 // Its completions can still be in the queue: `poll` goes on
-                self.conns[index as usize].drain.stopped();
+                let entries = self.shared.queues.entries();
+                self.conns[index as usize].drain.stopped(entries);
                 self.start_draining(index);
             }
             (
@@ -1914,7 +1915,7 @@ impl Context {
         let conn = &self.conns[index as usize];
         let finished = match (conn.drain, &conn.stream) {
             (Drain::Receiving, _) => false,
-            (Drain::Stopped, _) => true,
+            (Drain::Stopped { .. }, _) => true,
             // Then the sends must have failed or arrived as well
             (Drain::Emptied, Some(stream)) => conn.drain.finish(stream).is_some(),
             (Drain::Emptied, None) => true,
