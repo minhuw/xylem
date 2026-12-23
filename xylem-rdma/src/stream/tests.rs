@@ -518,6 +518,21 @@ fn a_write_goes_out_at_once_and_waits_only_without_a_slot() {
     assert_eq!(pair.0[1].read, 157);
 }
 
+/// A confirmation makes room, and a write comes before the waiting bytes have
+/// used it
+#[test]
+fn bytes_that_wait_go_out_before_newer_ones() {
+    let mut pair = Pair::new(&Setup { queue: 1, ..setup(4, 200) });
+    assert_eq!(pair.write(0, 156), (156, None));
+    let Side { stream, memory, .. } = &mut pair.0[0];
+    memory.free.extend(memory.sending.pop_front().unwrap());
+    stream.sent();
+    assert_eq!(pair.write(0, 1), (1, None));
+    assert_eq!(pair.0[0].memory.out.len(), 1);
+    pair.settle();
+    assert_eq!((pair.0[1].read, pair.0[0].stream.counters().data_sent), (157, 3));
+}
+
 #[test]
 fn each_refusal_has_its_reason() {
     let mut pair = Pair::new(&Setup { queue: 1, ..setup(2, 0) });
