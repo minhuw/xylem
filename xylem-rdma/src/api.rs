@@ -88,6 +88,11 @@ pub struct Config {
     /// Limit for a handshake, on both sides. The kernel's connection manager
     /// repeats a lost packet only after more than 4 s, so with less than about
     /// 5 s one lost packet fails a connect.
+    ///
+    /// A server that gives up before the client's confirmation has arrived
+    /// refuses the client, but only once. If that packet is lost as well, the
+    /// client's connection stays open until it sends something, just as with a
+    /// peer whose host has died (see [`Cause::NotAnswering`]).
     pub connect_timeout: Duration,
     /// Limit for what a close still has to do
     pub close_timeout: Duration,
@@ -289,7 +294,9 @@ pub enum Cause {
     /// The peer disconnected without ending its stream: it aborted, or its
     /// process is gone
     Disconnected,
-    /// The peer's device doesn't answer any more
+    /// The peer's device doesn't answer any more. This is noticed only while a
+    /// message is on its way to it: there is no keepalive yet. So a caller that
+    /// waits for an answer needs a time limit of its own.
     NotAnswering,
     /// The peer had no buffer posted for a message it had a slot for
     NoBuffer,
@@ -505,6 +512,11 @@ pub struct ContextInfo {
     /// The pools' accounts. `recv_posted + recv_held` is always
     /// `recv_buffers`; without connections `recv_held` is 0 and `send_free`
     /// is `send_buffers`.
+    ///
+    /// Software RDMA (Linux 6.12) loses a posted buffer each time a connection
+    /// stops in the middle of a message of several packets, and doesn't say so:
+    /// it still counts as posted here. After enough of them, messages find
+    /// none ([`Cause::NoBuffer`]).
     pub recv_buffers: u32,
     pub recv_posted: u32,
     pub recv_held: u32,

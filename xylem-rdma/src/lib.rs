@@ -15,8 +15,13 @@
 //! slots back, time limits, and what a [`close`](Context::close) left to do. So
 //! call `wait` regularly while there are connections, closing ones included.
 //!
-//! No peer can cause a panic: whatever it does breaks its own connection at
-//! most, with a [`Failure`] that names the reason, and the others go on.
+//! No peer can cause a panic. What it does wrong breaks its own connection,
+//! with a [`Failure`] that names the reason, and the others go on. There is one
+//! exception, because all connections of a context share its receive buffers: a
+//! peer that sends more messages than it has slots for, while this side doesn't
+//! look, takes buffers that belong to others. A connection that keeps every
+//! rule can then break as well: its peer reports [`Cause::NoBuffer`], and this
+//! side that the peer disconnected.
 //!
 //! ```no_run
 //! # #[cfg(all(target_os = "linux", feature = "verbs"))]

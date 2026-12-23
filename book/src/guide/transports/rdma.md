@@ -73,7 +73,7 @@ Both count as [lost connections](../thresholds.md#lost-connections) and make the
 
 A server process that hangs ends nothing: its open requests count in `requests.timed_out` once `experiment.drain_timeout` passes. It doesn't end its streams either, so xylem gives up closing the connections to it after 2 s. `close_linger_timeouts` of the [worker threads](../output-formats.md#worker-threads) counts them.
 
-A host that vanished is noticed only while a message is on its way to it: its connections count as broken after about 6 s without an answer.
+A host that vanished is noticed only while a message is on its way to it: its connections count as broken after about 6 s without an answer. A connection that only waits for an answer then stays open, since there is no keepalive, and its request ends in `requests.timed_out` too. The same can happen if the server gives a connection up before it was complete, and the packet that says so is lost.
 
 At the end of a run, xylem and the server both end their streams and disconnect. The last confirmation can get lost with that. It isn't an error, but `ended_data_unconfirmed` and `ended_control_unconfirmed` count such ends.
 
