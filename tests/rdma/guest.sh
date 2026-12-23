@@ -1,0 +1,307 @@
+# The RDMA test's cases, run as root in the VM by tests/rdma/init.
+#
+# usage: guest.sh [CASE...]   (a b c d e f g; default: all)
+#
+# Two software RDMA devices on the ends of a veth pair, in one network
+# namespace. Routing rules hide each address from the other side, so that
+# packets cross the veth instead of staying in the kernel.
+#
+# xylem runs with 2 threads of 16 connections. An emulated CPU is late for
+# nearly every send, so cases a and b accept late sends; every other
+# threshold and validity check keeps its default.
+
+CASES="${*:-a b c d e f g}"
+CLIENT=10.0.0.1
+SERVER=10.0.0.2
+failures=0
+
+die() { echo "FAIL setup: $*"; exit 1; }
+pass() { echo "PASS $name: $*"; }
+fail() { echo "FAIL $name: $*"; failures=$((failures + 1)); }
+
+ip link set lo up || die lo
+ip link add veth0 type veth peer name veth1 || die veth
+for i in all veth0 veth1; do
+    echo 0 >/proc/sys/net/ipv4/conf/$i/rp_filter
+    echo 1 >/proc/sys/net/ipv4/conf/$i/accept_local
+done
+ip addr add $CLIENT/24 dev veth0 && ip addr add $SERVER/24 dev veth1 || die addresses
+ip link set veth0 up && ip link set veth1 up || die links
+ip route add local $CLIENT dev veth0 table 11 && ip route add local $SERVER dev veth1 table 12 &&
+    ip route add $SERVER dev veth0 src $CLIENT table 100 &&
+    ip route add $CLIENT dev veth1 src $SERVER table 100 &&
+    ip rule add pref 10 iif veth0 lookup 11 && ip rule add pref 11 iif veth1 lookup 12 &&
+    ip rule add pref 20 lookup 100 && ip rule add pref 1000 lookup local && ip rule del pref 0 ||
+    die routes
+rdma link add rxe0 type rxe netdev veth0 && rdma link add rxe1 type rxe netdev veth1 || die rxe
+sleep 1
+
+rxe_packets() { cat /sys/class/infiniband/rxe0/ports/1/hw_counters/sent_pkts; }
+tcp_segments() { awk '/^Tcp: [0-9]/ { print $11 + $12 }' /proc/net/snmp; }
+milliseconds() { awk '{ printf "%d", $1 * 1000 }' /proc/uptime; }
+
+server_pid=
+stop_server() {
+    [ -n "$server_pid" ] && kill -9 $server_pid 2>/dev/null
+    wait $server_pid 2>/dev/null
+    server_pid=
+}
+# start_server PROTOCOL [OPTION...]: a new port each time, in $port
+port=7000
+start_server() {
+    stop_server
+    port=$((port + 1))
+    /server "$1" $SERVER $port $(shift; echo "$@") >/tmp/server.log 2>&1 &
+    server_pid=$!
+    for _ in $(seq 100); do
+        grep -q listening /tmp/server.log && return
+        sleep 0.1
+    done
+    cat /tmp/server.log
+    die "the server does not listen"
+}
+
+# start_xylem PROTOCOL POLICY CAP DURATION DRAIN [SETTING...]: results in $json
+start_xylem() {
+    protocol=$1 policy=$2 cap=$3 duration=$4 drain=$5
+    shift 5
+    json=/out/$name.json
+    if [ "$protocol" = http ]; then
+        config='method = "GET"
+path = "/obj/"
+keys = { strategy = "round-robin", max = 64, value_size = 64, prefix = "k" }
+verify = true
+verify_seed = 42
+verify_body_size = 200000'
+    else
+        config='keys = { strategy = "round-robin", max = 1000, value_size = 64 }'
+    fi
+    cat >/tmp/profile.toml <<PROFILE
+[experiment]
+name = "$name"
+duration = "$duration"
+drain_timeout = "$drain"
+seed = 1
+
+[[traffic_groups]]
+name = "main"
+transport = "rdma"
+protocol = "$protocol"
+target = "$SERVER:$port"
+threads = [0, 1]
+connections_per_thread = 16
+max_pending_per_connection = $cap
+traffic_policy = $policy
+
+[traffic_groups.protocol_config]
+$config
+
+[output]
+format = "json"
+file = "$json"
+
+$(printf '%s\n' "$@")
+PROFILE
+    packets=$(rxe_packets) segments=$(tcp_segments) started=$(milliseconds)
+    NO_COLOR=1 timeout -s KILL 100 /xylem -P /tmp/profile.toml >/out/$name.log 2>&1 &
+    xylem_pid=$!
+}
+
+# wait_xylem: its exit status in $status, its run time in $took (ms), and
+# one line of its counts, summed over the workers, per worker after it
+wait_xylem() {
+    wait $xylem_pid
+    status=$?
+    took=$(($(milliseconds) - started))
+    packets=$(($(rxe_packets) - packets)) segments=$(($(tcp_segments) - segments))
+    echo "== $name: exit $status after $took ms; $packets rxe packets sent, $segments TCP segments"
+    if [ -e "$json" ]; then
+        jq -r '"== \(input_filename | split("/")[-1]): " + ({verdict: (.verdict.status? // .verdict)}
+            + (.global.requests | {sent, completed, errors, timed_out, failed, unsent, late_sends})
+            + {write_blocked: [.worker_threads[].write_blocked_sends],
+               cap_blocked: [.worker_threads[].cap_blocked_sends],
+               close_timeouts: [.worker_threads[].close_linger_timeouts],
+               lost: [.traffic_groups[].lost_connections // empty]} | tojson)' "$json" ||
+            fail "unreadable results"
+    fi
+    [ $segments = 0 ] || fail "$segments TCP segments during an RDMA run"
+    [ $status != 137 ] || fail "xylem hung and was killed"
+}
+
+# expect DESCRIPTION JQ_CONDITION, on the results
+expect() {
+    if [ -e "$json" ] && jq -e "$2" "$json" >/dev/null 2>&1; then
+        pass "$1"
+    else
+        fail "$1"
+    fi
+}
+expect_status() {
+    [ $status = "$1" ] && pass "exit status $1" || { fail "exit status $status, not $1"; tail -n 5 /out/$name.log; }
+}
+expect_within() {
+    [ $took -le "$1" ] && pass "ended after $took ms, limit $1" || fail "ended after $took ms, limit $1"
+}
+expect_log() {
+    grep -q "$1" /out/$name.log && pass "says '$1'" || { fail "does not say '$1'"; tail -n 5 /out/$name.log; }
+}
+expect_no_log() {
+    grep -q "$1" /out/$name.log && fail "says '$1'" || pass "does not say '$1'"
+}
+
+CLOSED='{ type = "closed-loop" }'
+LATE_OK='[validity]
+max_late_send_ratio = 1.0'
+poisson() { echo "{ type = \"poisson\", rate = $1 }"; }
+
+answered() {
+    expect_status 0
+    expect "every request answered" '.global.requests | .sent > 100 and .sent == .completed
+        and .errors == 0 and .timed_out == 0 and .failed == 0'
+    expect "every connection closed" '[.worker_threads[].close_linger_timeouts] == [0, 0]'
+    [ $packets -gt 1000 ] && pass "$packets RDMA packets" || fail "only $packets RDMA packets"
+    if [ "$protocol" = http ]; then
+        expect "every body verified" '.global.requests.completed as $n
+            | .traffic_groups[0].verification | .verified >= $n and .failures == 0'
+    fi
+}
+
+load_cases() {
+    for protocol in redis http; do
+        start_server $protocol
+        # A 200 kB answer takes an emulated device about a thousand times
+        # as long as a 64-byte one
+        [ $protocol = redis ] && rate=1000 || rate=40
+        name=$1-$protocol-closed
+        start_xylem $protocol "$CLOSED" 1 5s 20s "$LATE_OK"
+        wait_xylem
+        answered
+        name=$1-$protocol-poisson
+        start_xylem $protocol "$(poisson $rate)" 64 5s 20s "$LATE_OK"
+        wait_xylem
+        answered
+    done
+}
+
+netem() {
+    for i in veth0 veth1; do tc qdisc $1 dev $i root netem loss $2 || die "netem $*"; done
+}
+netem_off() {
+    for i in veth0 veth1; do tc qdisc del dev $i root || die "netem off"; done
+}
+
+case_a() { load_cases a; }
+
+case_b() {
+    netem add 1%
+    load_cases b
+    tc -s qdisc show dev veth0 | grep -o 'dropped [0-9]*' | head -n 1
+    netem_off
+}
+
+# broken PATTERN: the run is invalid, and says so for all 32 connections
+broken() {
+    expect_status 3
+    expect "all 32 connections lost, none of them at its end" '.traffic_groups[0].lost_connections
+        | .count == 32 and all(.errors[]; .error | test("RDMA connection broke"))'
+    expect_no_log "Connection closed by peer"
+}
+
+case_c() {
+    for policy in closed poisson; do
+        name=c-killed-$policy
+        start_server redis
+        [ $policy = closed ] && load=$CLOSED cap=1 || { load=$(poisson 1000) cap=64; }
+        start_xylem redis "$load" $cap 6s 3s "$LATE_OK"
+        sleep 4
+        kill -9 $server_pid
+        wait_xylem
+        broken
+    done
+}
+
+UNSENT_OK='max_unsent_ratio = 1.0'
+# timed_out CLOSE_TIMEOUTS: open requests timed out, and the run ended within
+# its 1 s of start, 6 s of load, 3 s of drain, 2 s for closing and 4 s to
+# spare, with that many closes per worker given up
+timed_out() {
+    expect_status 2
+    expect "open requests timed out" '.global.requests.timed_out >= 32'
+    expect "$1 closes per worker given up" "[.worker_threads[].close_linger_timeouts] == [$1, $1]"
+    expect_within 16000
+}
+
+case_d() {
+    # The stopped server's device still takes what its queues have room for
+    name=d-stopped
+    start_server redis
+    start_xylem redis "$CLOSED" 1 6s 3s
+    sleep 4
+    kill -STOP $server_pid
+    wait_xylem
+    timed_out 0
+    # It read nothing, so requests fill its queues, and closing waits for room
+    name=d-stopped-full
+    start_server redis slots=64 stop_after=32
+    start_xylem redis "$(poisson 2000)" 1024 6s 3s "$LATE_OK" "$UNSENT_OK"
+    wait_xylem
+    timed_out 16
+    # A host that vanished: not even its device answers. A card gives up
+    # after 7 retries and fails the connection; rxe retries forever
+    name=d-unreachable
+    start_server redis
+    netem add 0%
+    start_xylem redis "$(poisson 1000)" 64 6s 3s "$LATE_OK" "$UNSENT_OK"
+    sleep 4
+    netem change 100%
+    wait_xylem
+    netem_off
+    timed_out 16
+}
+
+case_e() {
+    name=e-closed
+    start_server redis close_after=20
+    start_xylem redis "$CLOSED" 1 4s 3s
+    wait_xylem
+    expect_status 3
+    expect "all 32 connections closed by the peer" '.traffic_groups[0].lost_connections
+        | .count == 32 and [.errors[].error] == ["Connection closed by peer"]'
+    expect_no_log "RDMA connection broke"
+}
+
+case_f() {
+    name=f-small-queue
+    start_server redis slots=64 delay_us=5000
+    start_xylem redis "$(poisson 16000)" 1024 1s 20s
+    wait_xylem
+    expect_status 3
+    expect "each worker counts sends the peer's queue held back" \
+        'all(.worker_threads[]; .write_blocked_sends > 0)'
+    expect "none counts as held back by the cap" \
+        'all(.worker_threads[]; .cap_blocked_sends == 0 and .max_pending_depth < 1024)'
+    expect "invalid for the sends that never went out" \
+        'any(.validity[]; .check == "unsent" and (.ok | not))'
+}
+
+case_g() {
+    name=g-nobody
+    stop_server
+    port=$((port + 1))
+    start_xylem redis "$CLOSED" 1 2s 1s
+    wait_xylem
+    expect_status 1
+    expect_log "$SERVER:$port: Connection refused"
+    expect_within 8000
+}
+
+for case in $CASES; do
+    case $case in
+    [a-g]) ;;
+    *) die "no case '$case'" ;;
+    esac
+    case_$case
+done
+stop_server
+echo "== $failures checks failed"
+[ $failures = 0 ]

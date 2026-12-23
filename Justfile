@@ -54,6 +54,12 @@ test-ntcp:
     @echo "🧪 Running the ntcp TUN end-to-end test..."
     tests/ntcp/tun_netns.sh
 
+# Run the RDMA transport's end-to-end test over software RDMA in a VM; needs
+# no root, no RDMA card and no KVM (x86_64 Linux only)
+test-rdma:
+    @echo "🧪 Running the RDMA end-to-end test in a VM..."
+    tests/rdma/run.sh
+
 # Run Redis-related integration tests
 test-redis:
     @echo "🎯 Running Redis integration tests..."

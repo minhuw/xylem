@@ -1,0 +1,26 @@
+#!/bin/busybox sh
+# The VM's init: loads the modules, mounts the host's store and the results
+# directory, runs the test and powers off
+/bin/busybox --install -s /bin 2>/dev/null
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+status=0
+for module in $(cat /modules/order); do
+    insmod "/modules/$module.ko" || { echo "FAIL cannot load $module"; status=1; }
+done
+for share in store:/nix/store out:/out; do
+    mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 "${share%%:*}" "${share#*:}" ||
+        { echo "FAIL cannot mount ${share%%:*}"; status=1; }
+done
+if [ $status = 0 ]; then
+    sh /guest.sh $(cat /cases)
+    status=$?
+fi
+if dmesg | grep -E 'Oops|BUG:|soft lockup|hung task|Out of memory|rcu.*stall'; then
+    echo "FAIL the guest's kernel reported a problem"
+    status=1
+fi
+echo "GUEST EXIT $status"
+poweroff -f

@@ -122,6 +122,11 @@
           pkgs.zstd
         ];
 
+        # The VM of tests/rdma: software RDMA needs kernel modules and locked
+        # memory that no test may ask of its host. The kernel is only booted
+        # in the VM; its modules are a separate output.
+        rdmaTestKernel = pkgs.linux_6_12;
+
         # The package is built with upstream Rust, whose prebuilt standard library has line tables
         # (nixpkgs' rustc builds it without), so profilers can resolve std code to source lines.
         rustVersion = "1.99.1";
@@ -251,6 +256,11 @@
           ] ++ dpdkInputs ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             # The `ntcp-af-xdp` feature links libbpf
             pkgs.libbpf
+          ] ++ pkgs.lib.optionals (system == "x86_64-linux") [
+            # tests/rdma/run.sh boots a VM and packs its initial filesystem
+            pkgs.qemu_kvm
+            pkgs.cpio
+            pkgs.jq
           ];
 
           inherit nativeBuildInputs;
@@ -295,6 +305,11 @@
           NTCP_BPF_CFLAGS = "-isystem ${pkgs.linuxHeaders}/include";
           # The SPDK target of the NVMe/TCP integration tests
           XYLEM_NVMF_TGT = "${pkgs.spdk}/bin/nvmf_tgt";
+        } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          # What tests/rdma/run.sh boots
+          XYLEM_RDMA_KERNEL = "${rdmaTestKernel}/bzImage";
+          XYLEM_RDMA_MODULES = "${rdmaTestKernel.modules}";
+          XYLEM_RDMA_BUSYBOX = "${pkgs.pkgsStatic.busybox}/bin/busybox";
         });
 
         lib = { inherit packagesFor; };
