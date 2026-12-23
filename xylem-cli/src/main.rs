@@ -857,8 +857,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             #[cfg(all(target_os = "linux", feature = "rdma"))]
             "rdma" => {
                 // The thread's groups share its connection group
-                let connections: usize =
-                    groups_for_thread.iter().map(|(_, meta)| meta.connections_per_thread).sum();
+                let connections = member_max_connections(&config_for_worker, groups_for_thread)?;
                 let connections = u32::try_from(connections).map_err(anyhow::Error::from)?;
                 let mut factory = xylem_transport::RdmaTransportFactory::new(connections);
                 if let Some(rdma) = &config_for_worker.rdma {
@@ -1317,11 +1316,14 @@ where
 /// without a free slot fails the run.
 const RECONNECT_SPARE_SLOTS: usize = 256;
 
-/// Connection slots the stack of an ntcp thread needs: one for each
-/// connection it opens, including protocol control connections
-/// (`Protocol::connection_roles`), and if any reconnect, another for each
-/// that does and [`RECONNECT_SPARE_SLOTS`]
-#[cfg_attr(not(all(target_os = "linux", feature = "ntcp")), allow(dead_code))]
+/// Connection slots the stack of an ntcp thread or the context of an RDMA
+/// thread needs: one for each connection it opens, including protocol control
+/// connections (`Protocol::connection_roles`), and if any reconnect, another
+/// for each that does and [`RECONNECT_SPARE_SLOTS`]
+#[cfg_attr(
+    not(all(target_os = "linux", any(feature = "ntcp", feature = "rdma"))),
+    allow(dead_code)
+)]
 fn member_max_connections(
     config: &ProfileConfig,
     groups: &[(usize, xylem_core::traffic_group::TrafficGroup)],

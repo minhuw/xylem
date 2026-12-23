@@ -19,7 +19,7 @@
 # free, 64 KiB of them by default. The cases that need writes refused set a
 # small limit, SMALL_WAIT.
 
-CASES="${*:-a b c d e f g}"
+CASES="${*:-a b c d e f g h}"
 CLIENT=10.0.0.1
 SERVER=10.0.0.2
 failures=0
@@ -84,6 +84,8 @@ keys = { strategy = "round-robin", max = 64, value_size = 64, prefix = "k" }
 verify = true
 verify_seed = 42
 verify_body_size = 200000'
+    elif [ "$protocol" = nvme-tcp ]; then
+        config='subnqn = "nqn.2016-06.io.spdk:test"'
     else
         config='keys = { strategy = "round-robin", max = 1000, value_size = 64 }'
     fi
@@ -409,9 +411,21 @@ case_g() {
     expect_within 8000
 }
 
+# NVMe/TCP opens an admin connection on each thread beside the 16 for its
+# commands. The server only knows Redis and dies of the first message, which
+# xylem sends once all of them are open: that far it must get
+case_h() {
+    name=h-control-connection
+    start_server redis
+    start_xylem nvme-tcp "$CLOSED" 1 2s 1s
+    wait_xylem
+    expect_status 1
+    expect_log "(nvme-tcp): connection closed during setup"
+}
+
 for case in $CASES; do
     case $case in
-    [a-g]) ;;
+    [a-h]) ;;
     *) die "no case '$case'" ;;
     esac
     case_$case
