@@ -94,7 +94,11 @@ pub struct Config {
     /// client's connection stays open until it sends something, just as with a
     /// peer whose host has died (see [`Cause::NotAnswering`]).
     pub connect_timeout: Duration,
-    /// Limit for what a close still has to do
+    /// Limit for what a close still has to do. It is also how long a break of
+    /// this side's waits for the peer to answer its disconnect. The kernel
+    /// repeats a lost one only after about 4 s: with a shorter limit, a peer
+    /// that only waits then never hears of the break (see
+    /// [`Cause::NotAnswering`]).
     pub close_timeout: Duration,
     /// How often a [`wait`](crate::Context::wait) looks for what only a system
     /// call tells: handshakes, disconnects and time limits. Zero: every time.

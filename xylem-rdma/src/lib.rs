@@ -1,4 +1,5 @@
-//! Byte streams over RDMA with two-sided SEND and RECV (format version 1)
+//! Byte streams over RDMA with two-sided SEND and RECV (format version 1, see
+//! the crate's `FORMAT.md`)
 //!
 //! A [`Context`] belongs to one thread and owns everything: the device's
 //! completion queue, one shared receive queue with its pool of registered
