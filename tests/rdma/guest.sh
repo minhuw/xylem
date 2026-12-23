@@ -12,7 +12,9 @@
 #
 # The cases state how the transport behaves, whatever moves its bytes. Today
 # a stand-in does; ENGINE marks what that one leaves to be shown for its
-# successor.
+# successor. Until then this test FAILS NOW AND THEN, for two known faults of
+# the stand-in: a close that hangs after a lost packet (case b), and a server
+# that refuses a connect though it listens (1 of 30 servers; any case).
 
 CASES="${*:-a b c d e f g}"
 CLIENT=10.0.0.1
@@ -55,13 +57,14 @@ port=7000
 start_server() {
     stop_server
     port=$((port + 1))
-    /server "$1" $SERVER $port $(shift; echo "$@") >/tmp/server.log 2>&1 &
+    server_log=/out/server-$port.log
+    /server "$1" $SERVER $port $(shift; echo "$@") >$server_log 2>&1 &
     server_pid=$!
     for _ in $(seq 100); do
-        grep -q listening /tmp/server.log && return
+        grep -q listening $server_log && return
         sleep 0.1
     done
-    cat /tmp/server.log
+    cat $server_log
     die "the server does not listen"
 }
 
@@ -200,8 +203,9 @@ case_a() { load_cases a; }
 
 case_b() {
     # ENGINE: "every connection closed" must hold here every time. With the
-    # stand-in a close hangs now and then (1 of 12 runs), probably when the
-    # answer to its last message is lost and the server is gone already
+    # stand-in a close hung in 9 of 30 runs, mostly waiting for the end of its
+    # last send: probably the answer to it was lost, and the server, which had
+    # closed already, never repeats it
     netem add 1%
     load_cases b
     tc -s qdisc show dev veth0 | grep -o 'dropped [0-9]*' | head -n 1
