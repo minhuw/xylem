@@ -326,6 +326,21 @@ pub struct NtcpCounters {
     pub dpdk_port_tx: Option<(u16, Option<u64>)>,
 }
 
+/// An RDMA group's queue slots and its cumulative counts of writes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RdmaCounters {
+    /// Messages each connection can hold for its peer until they are read
+    pub slots: usize,
+    /// Messages a peer can hold for its connection, the fewest of any
+    /// connection; `None` if the transport is not told
+    pub peer_slots: Option<usize>,
+    /// Writes the transport took in full, but kept until the peer had a
+    /// slot free and then sent joined with others
+    pub joined_writes: u64,
+    /// Writes the transport took only a part of, or nothing
+    pub refused_writes: u64,
+}
+
 /// A NIC counter's reading: its count, or why the NIC does not measure it
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NicCount {
@@ -560,6 +575,12 @@ pub trait ConnectionGroup {
 
     /// Cumulative counters at a measurement boundary, for an ntcp worker.
     fn ntcp_counters(&self) -> Option<NtcpCounters> {
+        None
+    }
+
+    /// Queue slots and cumulative counts of writes at a measurement boundary,
+    /// for an RDMA worker.
+    fn rdma_counters(&self) -> Option<RdmaCounters> {
         None
     }
 

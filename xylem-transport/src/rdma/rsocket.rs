@@ -74,9 +74,14 @@ pub(super) enum End {
 pub(super) struct Socket(c_int);
 
 impl Socket {
-    /// A socket with `slots` queue slots for messages in each direction and
-    /// a send buffer of `send_buffer` bytes
-    pub(super) fn open(target: &SocketAddr, slots: usize, send_buffer: usize) -> io::Result<Self> {
+    /// A socket with queue slots for `send_slots` and `receive_slots`
+    /// messages and a send buffer of `send_buffer` bytes
+    pub(super) fn open(
+        target: &SocketAddr,
+        send_slots: usize,
+        receive_slots: usize,
+        send_buffer: usize,
+    ) -> io::Result<Self> {
         let domain = if target.is_ipv4() {
             libc::AF_INET
         } else {
@@ -85,8 +90,8 @@ impl Socket {
         // SAFETY: no pointers
         let fd = check(unsafe { rsocket(domain, libc::SOCK_STREAM, 0) } as isize)?;
         let socket = Self(fd as c_int);
-        socket.set(SOL_RDMA, RDMA_SQSIZE, slots)?;
-        socket.set(SOL_RDMA, RDMA_RQSIZE, slots)?;
+        socket.set(SOL_RDMA, RDMA_SQSIZE, send_slots)?;
+        socket.set(SOL_RDMA, RDMA_RQSIZE, receive_slots)?;
         // The library doubles the value, as the kernel does for TCP
         socket.set(libc::SOL_SOCKET, libc::SO_SNDBUF, send_buffer.div_ceil(2))?;
         // Not SOCK_NONBLOCK in `rsocket`, which leaves the connection

@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xylem_common::{ConnectionRole, FastHashMap, Outbox, Parsed, Protocol};
 use xylem_transport::{
-    Closer, ConnectionGroup, NicCount, NicRxDrops, NtcpCounters, TransportFactory,
+    Closer, ConnectionGroup, NicCount, NicRxDrops, NtcpCounters, RdmaCounters, TransportFactory,
 };
 
 fn unix_time_us() -> Option<u64> {
@@ -421,6 +421,8 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     window_closed_ns: Option<u64>,
     /// Cumulative ntcp counters bracketing this worker's load loop.
     ntcp_window: Option<(NtcpCounters, NtcpCounters)>,
+    /// An RDMA group's slots, and its writes over this worker's load loop
+    rdma_window: Option<RdmaCounters>,
     /// This thread's run and run-queue wait over its load loop; Linux only
     window_schedstat: Option<ThreadSchedstat>,
     /// The NIC port's TX counter read before the window opened (see
@@ -593,6 +595,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             deferred: Vec::new(),
             window_closed_ns: None,
             ntcp_window: None,
+            rdma_window: None,
             window_schedstat: None,
             nic_tx_start: None,
             nic_rx_start: None,
@@ -965,6 +968,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         }
 
         let ntcp_start = self.pool.ntcp_counters();
+        let rdma_start = self.pool.rdma_counters();
         self.stats.start_measurement(measure_start_ns);
         let t0 = timing::time_ns();
         let actual_start_us = wall_clock_us();
@@ -1080,6 +1084,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.window_closed_ns = Some(now_closed_ns);
         self.stats.end_measurement(actual_end_ns);
         self.ntcp_window = ntcp_start.zip(self.pool.ntcp_counters());
+        self.rdma_window =
+            rdma_start.zip(self.pool.rdma_counters()).map(|(start, end)| RdmaCounters {
+                joined_writes: end.joined_writes - start.joined_writes,
+                refused_writes: end.refused_writes - start.refused_writes,
+                ..end
+            });
         self.record_unsent(actual_end_ns);
         // Where the stats' window ends: the load loop's end, before the drain
         self.pool.snapshot_window_end();
@@ -2636,6 +2646,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// from before the window opened and after its responses drained.
     pub fn take_ntcp_window(&mut self) -> Option<(NtcpCounters, NtcpCounters)> {
         self.ntcp_window.take()
+    }
+
+    /// An RDMA worker's queue slots, and its writes over the load loop; none
+    /// for other transports
+    pub fn rdma_window(&self) -> Option<RdmaCounters> {
+        self.rdma_window
     }
 
     /// The connections whose peer ended them after setup, by traffic group
@@ -7785,6 +7801,25 @@ mod tests {
         worker.record_unsent(timing::time_ns() + 1_000_000);
         assert_eq!(worker.cap_blocked_sends(), 0);
         assert_eq!(worker.max_pending_depth(), 4);
+    }
+
+    #[test]
+    fn rdma_window_has_the_slots_and_the_writes_between_its_edges() {
+        for rdma in [true, false] {
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().rdma = rdma;
+            let mut worker =
+                fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+            assert_eq!(worker.rdma_window(), None);
+            worker.run().unwrap();
+            let window = RdmaCounters {
+                slots: 512,
+                peer_slots: Some(64),
+                joined_writes: 3,
+                refused_writes: 5,
+            };
+            assert_eq!(worker.rdma_window(), rdma.then_some(window));
+        }
     }
 
     #[test]

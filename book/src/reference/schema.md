@@ -197,7 +197,8 @@ type = "unlimited"
   - Unix socket: `"/path/to/socket"`
 - `transport` (string, default `"tcp"`): `"tcp"`, `"udp"`, `"unix"`, `"ntcp"`
   (user-space TCP, needs the top-level `[ntcp]` section) or `"rdma"` (byte
-  streams over [RDMA](../guide/transports/rdma.md))
+  streams over [RDMA](../guide/transports/rdma.md), with an optional top-level
+  `[rdma]` section)
 - `timestamps` (default `"user"`): timestamp source, `"user"`, `"kernel"`,
   `{ hardware = "<interface>" }` (`tcp` and `udp` on Linux only), or `"nic"`
   (`ntcp` with the DPDK backend only); the same for groups sharing a thread. See

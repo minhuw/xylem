@@ -486,6 +486,32 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
     }
 }
 
+/// An RDMA worker's queue slots, and its writes over its measured load loop
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdmaWindow {
+    /// Messages each connection could hold for the server
+    pub slots: usize,
+    /// Messages the server could hold for a connection, the fewest of any
+    /// connection; null when the transport is not told
+    pub peer_slots: Option<usize>,
+    /// Writes that waited in the transport for a free slot of the server and
+    /// went out joined with others
+    pub joined_writes: u64,
+    /// Writes the transport took only a part of, or nothing
+    pub refused_writes: u64,
+}
+
+impl From<xylem_transport::RdmaCounters> for RdmaWindow {
+    fn from(window: xylem_transport::RdmaCounters) -> Self {
+        Self {
+            slots: window.slots,
+            peer_slots: window.peer_slots,
+            joined_writes: window.joined_writes,
+            refused_writes: window.refused_writes,
+        }
+    }
+}
+
 /// One worker thread of the run
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerThread {
@@ -509,6 +535,9 @@ pub struct WorkerThread {
     /// Present for each measured ntcp worker, including when periodic logging is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ntcp_counters: Option<NtcpWindow>,
+    /// Present for each measured RDMA worker
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdma: Option<RdmaWindow>,
     /// Connections whose close linger expired during this worker's teardown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_linger_timeouts: Option<u64>,
@@ -549,6 +578,7 @@ impl WorkerThread {
             completed: None,
             send_lag: None,
             ntcp_counters: None,
+            rdma: None,
             close_linger_timeouts: None,
             cap_blocked_sends: 0,
             write_blocked_sends: 0,
@@ -1844,6 +1874,33 @@ mod ntcp_window_tests {
             };
             assert_eq!(NtcpWindow::from((start(), end)).dpdk_port_tx_packets, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod rdma_window_tests {
+    use super::*;
+
+    /// Unknown peer slots are null, never 0 or absent
+    #[test]
+    fn rdma_workers_report_slots_and_writes_and_others_omit_them() {
+        let mut thread = WorkerThread::new(2, xylem_core::threading::MemoryPolicy::none());
+        assert!(serde_json::to_value(&thread).unwrap().get("rdma").is_none());
+        let window = xylem_transport::RdmaCounters {
+            slots: 512,
+            peer_slots: None,
+            joined_writes: 3,
+            refused_writes: 4,
+        };
+        thread.rdma = Some(window.into());
+        let json = serde_json::to_value(&thread).unwrap();
+        assert_eq!(
+            json["rdma"],
+            serde_json::json!({
+                "slots": 512, "peer_slots": null, "joined_writes": 3, "refused_writes": 4
+            })
+        );
+        assert_eq!(serde_json::from_value::<WorkerThread>(json).unwrap(), thread);
     }
 }
 

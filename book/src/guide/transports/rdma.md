@@ -20,7 +20,7 @@ The server must take its connections over RDMA too, in the same byte-stream form
 
 ## Configuration
 
-`target` is the numeric `"ip:port"` or `"[ipv6]:port"` of an address on an RDMA device. The transport has no settings of its own:
+`target` is the numeric `"ip:port"` or `"[ipv6]:port"` of an address on an RDMA device. The `[rdma]` section is optional:
 
 ```toml
 [[traffic_groups]]
@@ -37,7 +37,12 @@ traffic_policy = { type = "closed-loop" }
 strategy = "round-robin"
 max = 1000
 value_size = 64
+
+[rdma]
+slots = 512
 ```
+
+- `slots` (integer, 1 to 65,535): how many messages each connection can hold for the server until xylem reads them. When all are taken, the server has to wait with its answers. Left out, xylem derives it from `max_pending_per_connection`. The results report the value in effect, which can be higher for very small values.
 
 Each connection's buffers are locked memory. If connecting fails with `Cannot allocate memory`, raise the limit on locked memory (`ulimit -l`).
 
@@ -61,6 +66,8 @@ A server that stops answering ends nothing: its open requests count in `requests
 ## Sends the transport holds back
 
 A server that is slow to read makes the transport refuse further bytes. The requests this holds back count in the worker's `write_blocked_sends`, apart from `cap_blocked_sends`, which counts those that found `max_pending_per_connection` requests pending. Neither count makes a run invalid by itself. With a rate-driven policy, such requests go out late or not at all, which the `late_sends` and `unsent` [validity checks](../thresholds.md#validity) judge. A closed loop has no such check, so look at the count.
+
+Each worker thread also reports [`rdma`](../output-formats.md#worker-threads): the slots of both sides, and how many writes the transport joined or refused while the server had no slot free.
 
 ## Testing
 

@@ -18,6 +18,7 @@ mod keys;
 pub mod ntcp;
 pub mod rdma;
 pub use ntcp::{NtcpBackend, NtcpConfig, NtcpEndpoint};
+pub use rdma::RdmaConfig;
 
 /// Top-level profile configuration
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -36,6 +37,9 @@ pub struct ProfileConfig {
     /// User-space TCP settings, required when a group uses transport "ntcp"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ntcp: Option<NtcpConfig>,
+    /// Settings of the groups with transport "rdma"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdma: Option<RdmaConfig>,
     /// Pass/fail limits on the results: a metric, optionally filtered to a
     /// traffic group, and its expressions, as in
     /// `"latency{group=api}" = ["p99 < 250us"]`
@@ -2303,6 +2307,16 @@ file = "results/test.json"
     }
 
     #[test]
+    fn rdma_slots_fit_the_wire_format() {
+        let slots = |value: &str| toml::from_str::<RdmaConfig>(&format!("slots = {value}"));
+        assert_eq!(toml::from_str::<RdmaConfig>("").unwrap().slots, None);
+        assert_eq!(slots("65535").unwrap().slots.unwrap().get(), 65535);
+        for value in ["0", "65536", "-1"] {
+            assert!(slots(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
     fn rdma_rejects_what_it_cannot_do() {
         if !rdma::SUPPORTED {
             return;
@@ -3187,6 +3201,9 @@ rotation = { size = 1024 }
 [ntcp]
 endpoints = [{ ifname = "ntcp0", local_ip = "10.0.0.2" }]
 
+[rdma]
+slots = 512
+
 [ntcp.dpdk]
 device = "0000:05:00.0"
 eal_args = ["--in-memory"]
@@ -3320,6 +3337,7 @@ protocol_config = {}
             ("request_dump.rotation", "in request_dump.rotation"),
             ("ntcp", "in ntcp"),
             ("ntcp.endpoints.0", "in ntcp.endpoints[0]"),
+            ("rdma", "in rdma"),
             ("validity", "in validity"),
             ("traffic_groups.0", "in traffic_groups[0]"),
             // A struct variant and a unit variant of each tagged enum

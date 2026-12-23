@@ -125,6 +125,7 @@ wait_xylem() {
             + (.global.requests | {sent, completed, errors, timed_out, failed, unsent, late_sends})
             + {write_blocked: [.worker_threads[].write_blocked_sends],
                cap_blocked: [.worker_threads[].cap_blocked_sends],
+               refused: [.worker_threads[].rdma.refused_writes],
                close_timeouts: [.worker_threads[].close_linger_timeouts],
                lost: [.traffic_groups[].lost_connections // empty]} | tojson)' "$json" ||
             fail "unreadable results"
@@ -302,13 +303,18 @@ case_f() {
     # connection gets about 500 requests, too few to reach the cap
     name=f-small-queue
     start_server redis slots=16 delay_us=20000
-    start_xylem redis "$(poisson 8000)" 1024 2s 30s
+    start_xylem redis "$(poisson 8000)" 1024 2s 30s '[rdma]' 'slots = 100'
     wait_xylem
     expect_status 3
     expect "each worker counts sends the peer's queue held back" \
         'all(.worker_threads[]; .write_blocked_sends > 0)'
     expect "none counts as held back by the cap" \
         'all(.worker_threads[]; .cap_blocked_sends == 0 and .max_pending_depth < 1024)'
+    expect "each worker counts the writes refused and names its slots" \
+        'all(.worker_threads[]; .rdma.refused_writes > 0 and .rdma.slots == 100)'
+    # ENGINE: peer_slots must be 16 here. The stand-in isn't told, so null
+    expect "the server's slots are 16 or unknown" \
+        'all(.worker_threads[].rdma; has("peer_slots") and (.peer_slots == null or .peer_slots == 16))'
 }
 
 case_g() {

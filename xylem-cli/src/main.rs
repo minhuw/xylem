@@ -673,6 +673,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         struct WorkerDiagnostics {
             send_lag: Option<output::WorkerSendLag>,
             ntcp_counters: Option<output::NtcpWindow>,
+            rdma: Option<output::RdmaWindow>,
             close_linger_timeouts: Option<u64>,
             cap_blocked_sends: u64,
             write_blocked_sends: u64,
@@ -743,6 +744,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             let diag = WorkerDiagnostics {
                 send_lag: worker.send_lag_summary().map(output::WorkerSendLag::from),
                 ntcp_counters: worker.take_ntcp_window().map(output::NtcpWindow::from),
+                rdma: worker.rdma_window().map(output::RdmaWindow::from),
                 close_linger_timeouts: worker.close_linger_timeouts(),
                 cap_blocked_sends: worker.cap_blocked_sends(),
                 write_blocked_sends: worker.write_blocked_sends(),
@@ -861,7 +863,9 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                     .map(|(_, meta)| meta.max_pending_per_connection)
                     .max()
                     .unwrap_or(1);
-                let factory = xylem_transport::RdmaTransportFactory::new(max_pending);
+                let slots = config_for_worker.rdma.as_ref().and_then(|rdma| rdma.slots);
+                let factory = xylem_transport::RdmaTransportFactory::new(max_pending)
+                    .with_slots(slots.map(|slots| slots.get().into()));
                 let worker = Worker::new_multi_group_with_targets(
                     &factory,
                     protocols,
@@ -1065,6 +1069,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             worker_thread.completed = Some(stats.window_requests());
             worker_thread.send_lag = diag.send_lag;
             worker_thread.ntcp_counters = diag.ntcp_counters;
+            worker_thread.rdma = diag.rdma;
             worker_thread.close_linger_timeouts = diag.close_linger_timeouts;
             worker_thread.cap_blocked_sends = diag.cap_blocked_sends;
             worker_thread.write_blocked_sends = diag.write_blocked_sends;

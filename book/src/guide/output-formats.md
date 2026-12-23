@@ -535,6 +535,18 @@ On a NIC that does not measure `rx_missed`, `nic_rx_drops` reads:
   deadline expired during worker teardown. Each ntcp and RDMA worker reports this
   count, including zero. Other transports omit the field. The global threshold of
   the same name compares the sum across workers and defaults to zero.
+- `rdma` (optional): for each worker on the
+  [RDMA transport](./transports/rdma.md), its queue slots, and its writes
+  over the measurement window. With:
+  - `slots`: messages each connection could hold for the server.
+  - `peer_slots`: messages the server could hold for a connection, the fewest
+    of any connection; `null` when the transport isn't told.
+  - `joined_writes`: writes that waited in the transport for a free slot of
+    the server and went out joined with others. xylem takes such a request
+    for sent before it goes out, so its latency includes the wait.
+  - `refused_writes`: writes the transport took only a part of, or nothing.
+    One request can be refused several times, or share a write with others,
+    so this differs from `write_blocked_sends`, which counts requests.
 
 Each ntcp worker records TCP fast-path measurements under `worker_threads[].ntcp_counters`. The `_start` and `_end` fields sample the load-loop boundaries. `fast_path_supported` reports network support, and `fast_path_active` is true when at least one flow is eligible for the fast path. `active_flows` and `sync_pending_flows` give the flow counts at each boundary. `graduations` counts entries into the fast path during the window. `exits` and `graduate_rejects` count exits and rejected entry attempts by reason during that window, including zero for each unused reason. `tx_fast_write_fraction` is the fraction of successful native writes admitted by the fast path. `drops` counts the packets the network discarded during the window, by ntcp drop reason, and lists only the reasons that counted any. `tcp` counts the stack's TCP segments, retransmits, timeouts, loss probes and recoveries during the window, under their log names (`out_segments`, `retransmitted_segments`, `timeout_retransmitted_segments`, `timeouts`, `loss_probes`, `loss_probe_recoveries`, `sack_recoveries`, `reno_recoveries`, `dsack_received`), including zero for each that did not move. Other transports omit the object. See [TCP fast-path counters](transports/ntcp.md#tcp-fast-path-counters).
 
