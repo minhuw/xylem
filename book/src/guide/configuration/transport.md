@@ -8,6 +8,7 @@ Each `[[traffic_groups]]` section specifies its own `transport` and `target`. Tr
 - `udp` - UDP connections
 - `unix` - Unix domain sockets
 - `ntcp` - User-space TCP over a TUN device; needs the `ntcp` build feature and an `[ntcp]` section (see [ntcp](../transports/ntcp.md))
+- `rdma` - Byte streams over RDMA; needs the `rdma` build feature (see [RDMA](../transports/rdma.md))
 
 ## Configuration
 
@@ -100,7 +101,7 @@ A response that arrives later is dropped by request ID and counted in
 a timeout only frees the slot that a full pipeline was waiting on, and the
 delay still shows as send lag and `unsent`. Timeouts also run during the
 drain, and warmup requests time out without being counted. Stream transports
-(`tcp`, `unix`, `ntcp`) retransmit, never time out requests, and reject
+(`tcp`, `unix`, `ntcp`, `rdma`) retransmit, never time out requests, and reject
 `request_timeout`.
 
 ## Timestamps
@@ -186,9 +187,9 @@ user-space timestamps without saying so:
   the NIC's `hwstamp_ctl` RX filter. A group that split only some logs a
   warning with the counts.
 
-- `unix` groups reject anything but `"user"`, and `ntcp` groups anything but
-  `"user"` and (with the DPDK backend) `"nic"`: neither has kernel packet
-  timestamps.
+- `unix` and `rdma` groups reject anything but `"user"`, and `ntcp` groups
+  anything but `"user"` and (with the DPDK backend) `"nic"`: none has kernel
+  packet timestamps.
 - Traffic groups that share a thread share its connection group, whose
   sockets are configured alike, so they must use the same `timestamps`.
 - Kernel timestamps cost an error-queue read per poll for each connection

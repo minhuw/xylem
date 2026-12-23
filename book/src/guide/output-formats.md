@@ -532,8 +532,8 @@ On a NIC that does not measure `rx_missed`, `nic_rx_drops` reads:
   delay, which counts every task queued there, they show whether this
   load thread was starved. Omitted on other operating systems.
 - `close_linger_timeouts` counts connections still closing when the linger
-  deadline expired during worker teardown. Each ntcp worker reports this count,
-  including zero. Other transports omit the field. The global threshold of
+  deadline expired during worker teardown. Each ntcp and RDMA worker reports this
+  count, including zero. Other transports omit the field. The global threshold of
   the same name compares the sum across workers and defaults to zero.
 
 Each ntcp worker records TCP fast-path measurements under `worker_threads[].ntcp_counters`. The `_start` and `_end` fields sample the load-loop boundaries. `fast_path_supported` reports network support, and `fast_path_active` is true when at least one flow is eligible for the fast path. `active_flows` and `sync_pending_flows` give the flow counts at each boundary. `graduations` counts entries into the fast path during the window. `exits` and `graduate_rejects` count exits and rejected entry attempts by reason during that window, including zero for each unused reason. `tx_fast_write_fraction` is the fraction of successful native writes admitted by the fast path. `drops` counts the packets the network discarded during the window, by ntcp drop reason, and lists only the reasons that counted any. `tcp` counts the stack's TCP segments, retransmits, timeouts, loss probes and recoveries during the window, under their log names (`out_segments`, `retransmitted_segments`, `timeout_retransmitted_segments`, `timeouts`, `loss_probes`, `loss_probe_recoveries`, `sack_recoveries`, `reno_recoveries`, `dsack_received`), including zero for each that did not move. Other transports omit the object. See [TCP fast-path counters](transports/ntcp.md#tcp-fast-path-counters).
