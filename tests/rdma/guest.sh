@@ -7,11 +7,13 @@
 # packets cross the veth instead of staying in the kernel.
 #
 # xylem runs with 2 threads of 16 connections. An emulated CPU is late for
-# nearly every send, so cases a and b accept late sends. 5 ms of lateness at
-# the window's end leave 0.1 % of the sends over, which is xylem's limit, so
-# they accept up to 1 %, but only as many as came due within the longest
-# lateness of the run, and only if nothing but the CPU held a send back. Every
-# other threshold and validity check keeps its default there.
+# nearly every send, so cases a and b accept late sends, and sends left over at
+# the window's end: as many as came due within the longest lateness of the run,
+# and only if nothing but the CPU held a send back. How late that is depends on
+# the host: with both threads of one core, a worker waited for a CPU for 3.4 s
+# of the 5 s. That no call of the engine sleeps, which would be lateness too, is
+# checked in xylem-rdma/tests/vm (never-sleeps). Every other threshold and
+# validity check keeps its default there.
 #
 # A connection's writes wait in the transport while the server has no slot
 # free, 64 KiB of them by default. The cases that need writes refused set a
@@ -164,7 +166,6 @@ expect_no_log() {
 CLOSED='{ type = "closed-loop" }'
 LATE_OK='[validity]
 max_late_send_ratio = 1.0'
-FEW_UNSENT='max_unsent_ratio = 0.01'
 UNSENT_OK='max_unsent_ratio = 1.0'
 SMALL_WAIT='[rdma]
 wait_limit = 1024'
@@ -201,7 +202,7 @@ answered() {
     expect "no more sends left over than the CPU was late for" "
         ([.worker_threads[].send_lag.max_us // 0] | max) as \$late
         | .global.requests.unsent <= $1 * \$late / 1e6"
-    expect "every request answered" '.global.requests | .sent > 100 and .sent == .completed
+    expect "every request answered" '.global.requests | .sent >= 32 and .sent == .completed
         and .errors == 0 and .timed_out == 0 and .failed == 0'
     closes_hung 0
     expect "each worker names both sides' settings" 'all(.worker_threads[].rdma;
@@ -228,7 +229,7 @@ load_cases() {
         name=$1-$protocol-poisson
         # The cap leaves room for the requests of 8 s, longer than a lost
         # packet holds a connection up
-        start_xylem $protocol "$(poisson $rate)" 256 5s 20s "$LATE_OK" "$FEW_UNSENT" "$RECORDS"
+        start_xylem $protocol "$(poisson $rate)" 256 5s 20s "$LATE_OK" "$UNSENT_OK" "$RECORDS"
         wait_xylem
         answered $rate $since $2
     done

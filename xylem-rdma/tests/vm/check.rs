@@ -64,6 +64,7 @@ const CASES: &[Case] = &[
     ("one-way-loss", one_way_loss),
     ("loss", loss),
     ("loss-short", loss_short),
+    ("never-sleeps", never_sleeps),
     ("loss-sleeping", loss_sleeping),
 ];
 
@@ -1696,6 +1697,42 @@ fn loss() {
     netem("veth1", Some("1%"));
     let config = config(8, 2048, 8192, 16);
     exchange([&config, &config], 16, Plan::new(60_000, 60_000), [1, 1]);
+}
+
+/// How often this thread gave up the CPU by itself
+fn sleeps() -> libc::c_long {
+    // SAFETY: plain numbers, for which zero is valid
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: room for one
+    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &raw mut usage) }, 0);
+    usage.ru_nvcsw
+}
+
+/// While data flows, no call sleeps, not even for a moment, although packets
+/// get lost: the thread's other connections would wait as well
+fn never_sleeps() {
+    let config = config(8, 2048, 8192, 1);
+    let mut pair = Pair::new(&config, &config);
+    let conns = pair.connect();
+    netem("veth0", Some("1%"));
+    netem("veth1", Some("1%"));
+    let (mut buffer, mut got) = ([0; 5000], [0; 2]);
+    let before = sleeps();
+    pair.until("done", |pair| {
+        for (n, context) in [&mut pair.client, &mut pair.server].into_iter().enumerate() {
+            context.wait(&mut pair.events, 1, Some(Duration::from_millis(1))).unwrap();
+            match context.write(conns[n], &[1; 3000]) {
+                Ok(_)
+                | Err(WriteError::NoSlot | WriteError::QueueFull | WriteError::NoSendBuffer) => {}
+                Err(other) => panic!("{other}"),
+            }
+            if let Ok(Received::Bytes(bytes)) = context.read(conns[n], &mut buffer) {
+                got[n] += bytes;
+            }
+        }
+        (got[0].min(got[1]) > 3_000_000).then_some(())
+    });
+    assert_eq!(sleeps() - before, 0, "{got:?}");
 }
 
 /// Many short connections whose sides end at about the same time
