@@ -16,6 +16,7 @@ use xylem_core::traffic_group::{PolicyConfig, TimestampSourceConfig};
 
 mod keys;
 pub mod ntcp;
+pub mod rdma;
 pub use ntcp::{NtcpBackend, NtcpConfig, NtcpEndpoint};
 
 /// Top-level profile configuration
@@ -400,11 +401,13 @@ impl ProfileConfig {
             errors.push(anyhow!("stats.sampling_policy.compression must be > 0 for t-digest"));
         }
 
-        let valid_transports: &[&str] = if ntcp::SUPPORTED {
-            &["tcp", "udp", "unix", ntcp::TRANSPORT]
-        } else {
-            &["tcp", "udp", "unix"]
-        };
+        let mut valid_transports = vec!["tcp", "udp", "unix"];
+        if ntcp::SUPPORTED {
+            valid_transports.push(ntcp::TRANSPORT);
+        }
+        if rdma::SUPPORTED {
+            valid_transports.push(rdma::TRANSPORT);
+        }
 
         // Traffic groups validation
         if self.traffic_groups.is_empty() {
@@ -442,6 +445,9 @@ impl ProfileConfig {
 
             // Validate transport
             if let Err(error) = ntcp::check_supported(group, i) {
+                errors.push(error);
+            }
+            if let Err(error) = rdma::validate(group, i) {
                 errors.push(error);
             }
             let valid_transport = valid_transports.contains(&group.transport.as_str());
@@ -843,13 +849,18 @@ fn validate_timestamps(
     }
     if group.timestamps == TimestampSourceConfig::Nic {
         if group.transport != ntcp::TRANSPORT {
+            let instead = if group.transport == rdma::TRANSPORT {
+                "has none, only \"user\""
+            } else {
+                "takes { hardware = \"INTERFACE\" } for NIC timestamps"
+            };
             errors.push(anyhow!(
                 "Traffic group {} '{}' sets timestamps = \"nic\", which only transport 'ntcp' \
-                 with backend \"dpdk\" supports; transport '{}' takes {{ hardware = \
-                 \"INTERFACE\" }} for NIC timestamps",
+                 with backend \"dpdk\" supports; transport '{}' {}",
                 index,
                 group.name,
-                group.transport
+                group.transport,
+                instead
             ));
         }
         return;
@@ -2276,6 +2287,42 @@ file = "results/test.json"
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("only transport 'ntcp' with backend \"dpdk\""), "{error}");
+        }
+    }
+
+    #[test]
+    fn rdma_needs_its_feature() {
+        let result = udp_profile("xylem-echo", "rdma", "");
+        if rdma::SUPPORTED {
+            assert_eq!(result.unwrap().traffic_groups[0].transport, "rdma");
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("built without RDMA support"), "{error}");
+            assert!(error.contains("--features rdma"), "{error}");
+        }
+    }
+
+    #[test]
+    fn rdma_rejects_what_it_cannot_do() {
+        if !rdma::SUPPORTED {
+            return;
+        }
+        for (line, message) in [
+            (KERNEL, "'rdma' has no kernel timestamps"),
+            (HARDWARE, "'rdma' has no kernel timestamps"),
+            (r#"timestamps = "nic""#, "transport 'rdma' has none, only \"user\""),
+            (
+                "max_requests_per_connection = 5",
+                "max_requests_per_connection is only supported on the tcp and ntcp transports",
+            ),
+            (r#"request_timeout = "1s""#, "never times out requests"),
+            ("max_pending_per_connection = 65531", "at most 65530 requests"),
+        ] {
+            let error = udp_profile("xylem-echo", "rdma", line).unwrap_err().to_string();
+            assert!(error.contains(message), "{line}: {error}");
+        }
+        for line in [r#"timestamps = "user""#, "max_pending_per_connection = 65530"] {
+            udp_profile("xylem-echo", "rdma", line).unwrap();
         }
     }
 

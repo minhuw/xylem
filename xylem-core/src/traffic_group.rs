@@ -31,7 +31,8 @@ pub struct TrafficGroupConfig {
     pub protocol: String,
     /// Target address for this group (e.g., "127.0.0.1:6379" or "/var/run/redis.sock")
     pub target: String,
-    /// Transport layer: tcp, udp, unix (defaults to "tcp")
+    /// Transport layer: tcp, udp, unix, ntcp or rdma (defaults to "tcp"); the
+    /// last two need a build with the feature of that name
     #[serde(default = "default_transport")]
     pub transport: String,
     /// Thread IDs this group runs on

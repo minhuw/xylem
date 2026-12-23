@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
-use xylem_cli::config::{ntcp, NtcpBackend, ProfileConfig};
+use xylem_cli::config::{ntcp, rdma, NtcpBackend, ProfileConfig};
 use xylem_cli::multi_protocol::MultiProtocol;
 
 /// Load `profile` as `xylem -P` does: unknown keys, parsing, validation.
-/// A profile for an ntcp backend this build lacks is only parsed, and
-/// returns None.
+/// A profile for an ntcp backend or a transport this build lacks is only
+/// parsed, and returns None.
 fn load(profile: &str, dir: &Path) -> anyhow::Result<Option<ProfileConfig>> {
     let file = dir.join("profile.toml");
     std::fs::write(&file, profile)?;
@@ -19,7 +19,8 @@ fn load(profile: &str, dir: &Path) -> anyhow::Result<Option<ProfileConfig>> {
         Some(NtcpBackend::Mlx5) => ntcp::SUPPORTED_MLX5,
         _ => ntcp::SUPPORTED || config.traffic_groups.iter().all(|g| g.transport != "ntcp"),
     };
-    if !built {
+    let rdma = config.traffic_groups.iter().any(|g| g.transport == rdma::TRANSPORT);
+    if !built || (rdma && !rdma::SUPPORTED) {
         return Ok(None);
     }
     config.validate()?;

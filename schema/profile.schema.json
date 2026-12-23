@@ -1196,7 +1196,7 @@
           "$ref": "#/$defs/PolicyConfig"
         },
         "transport": {
-          "description": "Transport layer: tcp, udp, unix (defaults to \"tcp\")",
+          "description": "Transport layer: tcp, udp, unix, ntcp or rdma (defaults to \"tcp\"); the\nlast two need a build with the feature of that name",
           "type": "string",
           "default": "tcp"
         }

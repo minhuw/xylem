@@ -47,6 +47,9 @@ ntcp-af-xdp = ["ntcp", "dep:ntcp-io-af-xdp", "ntcp-io-af-xdp/host"]
 # The ntcp transport over ntcp's native mlx5 driver (Linux only; needs
 # rdma-core)
 ntcp-mlx5 = ["ntcp", "dep:ntcp-io-mlx5", "ntcp-io-mlx5/native", "dep:cc"]
+# Byte streams over RDMA (Linux only, a no-op elsewhere; needs rdma-core's
+# librdmacm)
+rdma = ["dep:pkg-config"]
 
 [dependencies.tracing]
 workspace = true

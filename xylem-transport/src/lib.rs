@@ -14,6 +14,8 @@
 //!   (Linux only, `ntcp` feature), a DPDK port (`ntcp-dpdk` feature),
 //!   AF_XDP sockets (`ntcp-af-xdp` feature) or a ConnectX port driven by
 //!   ntcp's own mlx5 driver (`ntcp-mlx5` feature)
+//! - **RDMA**: Byte streams over reliable RDMA connections (Linux only,
+//!   `rdma` feature)
 //!
 //! ## Kernel Timestamping (Linux only)
 //!
@@ -685,6 +687,10 @@ pub mod hw_timestamp;
 #[cfg(all(target_os = "linux", feature = "ntcp"))]
 pub mod ntcp;
 
+// Byte streams over RDMA (Linux only, opt-in)
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+pub mod rdma;
+
 // =============================================================================
 // Re-exports
 // =============================================================================
@@ -704,6 +710,8 @@ pub use ntcp::dpdk::{NtcpDpdkConfig, NtcpDpdkFactory, NtcpDpdkMember, NtcpDpdkPo
 pub use ntcp::mlx5::{NtcpMlx5Config, NtcpMlx5Factory, NtcpMlx5Member, NtcpMlx5Port};
 #[cfg(all(target_os = "linux", feature = "ntcp"))]
 pub use ntcp::{NtcpBackend, NtcpConnectionGroup, NtcpTunFactory};
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+pub use rdma::{RdmaConnectionGroup, RdmaTransportFactory};
 pub use tcp::{TcpConnectionGroup, TcpTransportFactory};
 pub use udp::{UdpConnectionGroup, UdpTransportFactory};
 #[cfg(unix)]

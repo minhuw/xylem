@@ -852,6 +852,37 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                     start,
                 )
             }
+            #[cfg(all(target_os = "linux", feature = "rdma"))]
+            "rdma" => {
+                // The thread's groups share its connection group, whose
+                // queues hold what the deepest of them has in flight
+                let max_pending = groups_for_thread
+                    .iter()
+                    .map(|(_, meta)| meta.max_pending_per_connection)
+                    .max()
+                    .unwrap_or(1);
+                let factory = xylem_transport::RdmaTransportFactory::new(max_pending);
+                let worker = Worker::new_multi_group_with_targets(
+                    &factory,
+                    protocols,
+                    stats,
+                    worker_config,
+                    groups_config,
+                )?;
+                run_worker(
+                    worker,
+                    request_dumper_for_worker.as_ref(),
+                    thread_idx,
+                    &request_timeouts,
+                    &on_errors,
+                    &max_requests_per_connection,
+                    &config_for_worker.experiment,
+                    idle_hold_barrier,
+                    measurement_hook,
+                    &accounts_for_worker,
+                    start,
+                )
+            }
             #[cfg(all(target_os = "linux", feature = "ntcp"))]
             "ntcp" => {
                 use config::ntcp::NtcpBackend;

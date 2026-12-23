@@ -23,4 +23,9 @@ fn main() {
         }
         build.compile("xylem_nic_diagnostics");
     }
+    #[cfg(feature = "rdma")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        pkg_config::probe_library("librdmacm")
+            .expect("rdma needs pkg-config and librdmacm (rdma-core)");
+    }
 }

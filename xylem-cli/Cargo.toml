@@ -64,6 +64,9 @@ ntcp-af-xdp = ["ntcp", "xylem-transport/ntcp-af-xdp"]
 # ntcp over ntcp's native mlx5 (ConnectX DevX) driver (Linux only; needs the
 # nix dev shell's rdma-core)
 ntcp-mlx5 = ["ntcp", "xylem-transport/ntcp-mlx5"]
+# Byte streams over RDMA, transport "rdma" (Linux only; needs the nix dev
+# shell's rdma-core)
+rdma = ["xylem-transport/rdma"]
 
 [dev-dependencies]
 tempfile = { workspace = true }
