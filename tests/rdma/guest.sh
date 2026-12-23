@@ -235,12 +235,11 @@ load_cases() {
     done
 }
 
-# netem add|change LOSS: both sides in one call, since a busy VM can take
-# seconds to start a program
-netem() {
-    printf 'qdisc %s dev %s root netem loss %s\n' $1 veth0 $2 $1 veth1 $2 | tc -batch - ||
-        die "netem $*"
+# netem_lines add|change LOSS: for tc -batch, both sides
+netem_lines() {
+    printf 'qdisc %s dev %s root netem loss %s\n' $1 veth0 $2 $1 veth1 $2
 }
+netem() { netem_lines add $1 | tc -batch - || die "netem $1"; }
 netem_off() {
     for i in veth0 veth1; do tc qdisc del dev $i root || die "netem off"; done
 }
@@ -249,7 +248,7 @@ case_a() { load_cases a 5; }
 
 case_b() {
     # Neither a lost end nor a lost confirmation of it may hang a close
-    netem add 1%
+    netem 1%
     load_cases b 12
     tc -s qdisc show dev veth0 | grep -o 'dropped [0-9]*' | head -n 1
     netem_off
@@ -320,15 +319,24 @@ case_d() {
     # message for about 6 s, and then the connection is broken
     name=d-unreachable
     start_server redis
-    netem add 0%
+    netem 0%
+    # Under load the VM takes up to 3 s to start a program, and the outage
+    # came after the load's end. So tc starts now, and waits for its lines
+    rm -f /tmp/outage
+    mkfifo /tmp/outage || die mkfifo
+    tc -batch /tmp/outage &
+    tc_pid=$!
     start_xylem redis "$(poisson 1000)" 64 6s 10s "$LATE_OK" "$UNSENT_OK"
     sleep 4
     before=$(milliseconds)
-    netem change 100%
-    vanished=$(milliseconds)
+    netem_lines change 100% >/tmp/outage
+    wait $tc_pid || die "the outage"
+    vanished=$(milliseconds) vanished_unix=$(date +%s)
     echo "== $name: gone $((vanished - started)) ms after the start, set within $((vanished - before)) ms"
     wait_xylem
     netem_off
+    expect "the outage began during the load" \
+        ".experiment.actual_load_loop_end_unix_us / 1e6 >= $vanished_unix + 1"
     broken
     expect "every open request failed" '.global.requests | .failed >= 32 and .timed_out == 0
         and .sent == .completed + .failed'
