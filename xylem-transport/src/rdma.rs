@@ -151,7 +151,7 @@ impl RdmaConnectionGroup {
                 Ok(n) => accepted += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && spin => std::hint::spin_loop(),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(Error::stream("send", e)),
+                Err(e) => return Err(broke("send", e)),
             }
         }
         Ok(SendProgress {
@@ -186,6 +186,17 @@ fn gone() -> Error {
          without shutting down its sending side first"
             .to_string(),
     )
+}
+
+/// The error of a `call` that failed with `e`. A connection whose end shows
+/// there broke, as in [`gone`]: a read reports the end of a stream as such.
+fn broke(call: &str, e: io::Error) -> Error {
+    match Error::stream(call, e) {
+        Error::Closed(closer, cause) => {
+            Error::Closed(closer, format!("RDMA connection broke: {cause}"))
+        }
+        error => error,
+    }
 }
 
 impl ConnectionGroup for RdmaConnectionGroup {
@@ -253,7 +264,7 @@ impl ConnectionGroup for RdmaConnectionGroup {
             },
             Ok(len) => Ok(RecvOutcome::Data { len, timestamp: Timestamp::now() }),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(RecvOutcome::WouldBlock),
-            Err(e) => Err(Error::stream("recv", e)),
+            Err(e) => Err(broke("recv", e)),
         }
     }
 

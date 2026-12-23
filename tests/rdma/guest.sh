@@ -165,6 +165,7 @@ CLOSED='{ type = "closed-loop" }'
 LATE_OK='[validity]
 max_late_send_ratio = 1.0'
 FEW_UNSENT='max_unsent_ratio = 0.01'
+UNSENT_OK='max_unsent_ratio = 1.0'
 RECORDS='[stats]
 include_records = true
 bucket_duration = "250ms"'
@@ -263,9 +264,18 @@ case_c() {
         wait_xylem
         broken
     done
+    # While writes are refused, a send can be the first to find out
+    name=c-killed-full
+    start_server redis slots=16 delay_us=20000
+    start_xylem redis "$(poisson 8000)" 1024 6s 3s "$LATE_OK" "$UNSENT_OK"
+    sleep 4
+    kill -9 $server_pid
+    wait_xylem
+    broken
+    expect "each worker counts the writes refused" \
+        'all(.worker_threads[]; .rdma.refused_writes > 0)'
 }
 
-UNSENT_OK='max_unsent_ratio = 1.0'
 # The run ended within its 1 s of start, 6 s of load, 3 s of drain, 2 s for
 # closing and 4 s to spare, and it says how many closes it gave up on.
 # ENGINE: no close may block. The stand-in's does in the last two cases, for
