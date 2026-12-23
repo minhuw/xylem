@@ -163,7 +163,20 @@ CLOSED='{ type = "closed-loop" }'
 LATE_OK='[validity]
 max_late_send_ratio = 1.0'
 FEW_UNSENT='max_unsent_ratio = 0.01'
+RECORDS='[stats]
+include_records = true
+bucket_duration = "250ms"'
 poisson() { echo "{ type = \"poisson\", rate = $1 }"; }
+
+# served_after SECOND: each connection got an answer from this second of the
+# window on, or after the window to its last request. One that got stuck
+# before has neither
+served_after() {
+    expect "every connection served after second $1" "
+        [.records[] | select(.time_secs >= $1 and .request_count > 0) | [.thread_id, .connection_id]] as \$served
+        | .traffic_groups[0].connection_addrs | length == 32 and all(.[];
+            .bytes_received > .window_bytes_received or IN([.thread_id, .connection_id]; \$served[]))"
+}
 
 answered() {
     expect_status 0
@@ -321,6 +334,21 @@ case_f() {
     # ENGINE: peer_slots must be 16 here. The stand-in isn't told, so null
     expect "the server's slots are 16 or unknown" \
         'all(.worker_threads[].rdma; has("peer_slots") and (.peer_slots == null or .peer_slots == 16))'
+    # In the run above an arriving answer retries a refused write too. Here a
+    # connection has one request, larger than all of the server's queue, so no
+    # answer comes until the transport says that it takes writes again
+    name=f-large-request
+    start_server redis slots=16
+    start_xylem redis "$CLOSED" 1 5s 20s "$RECORDS" \
+        '[traffic_groups.protocol_config.operations]' 'strategy = "fixed"' 'operation = "set"' \
+        '[traffic_groups.protocol_config.value_size]' 'strategy = "fixed"' 'size = 600000'
+    wait_xylem
+    expect_status 0
+    expect "every request answered" '.global.requests | .sent >= 32 and .sent == .completed
+        and .errors == 0 and .timed_out == 0 and .failed == 0'
+    served_after 3
+    expect "each worker counts the writes refused" \
+        'all(.worker_threads[]; .rdma.refused_writes > 0)'
 }
 
 case_g() {
