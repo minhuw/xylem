@@ -274,6 +274,7 @@ on who ended it, as its transport tells:
 |---|---|---|
 | `tcp`, `unix` | EOF (the peer's FIN); a read, write or reconnect failing with `ECONNRESET`, `EPIPE`, `ECONNREFUSED` or `ETIMEDOUT`; a reconnect that does not connect within its connect timeout | Any other error |
 | `ntcp` | Close reason `Reset` (the peer's RST), `Normal` (its FIN) or `TimedOut` (the stack retransmitted until R2, the user timeout, or the SYN limit or keepalive gave up on a silent peer) | Close reason `Aborted` (an abort of the client's stack, such as the fast path's fail-closed sync, `FAST_PATH_RX_REWIND`), a stopped network, out of memory, a backend I/O error; `NetworkError` (a hard ICMP error or a failed neighbour) or no reason, as undetermined |
+| `rdma` | The end of the peer's stream; a connection that broke, because the peer died, closed it without ending its stream, or stopped taking what was sent | Any other error |
 
 A lost connection's pending measured requests count as `failed`, its unsent
 ones as `unsent`, and xylem logs `Connection disconnected: <error>` (WARN).

@@ -7,8 +7,8 @@
 mod rsocket;
 
 use crate::{
-    Closer, ConnectionGroup, Error, RecvOutcome, Result, SendProgress, SendReceipt, Timestamp,
-    TransportFactory,
+    Closer, ConnectionGroup, Error, RdmaCounters, RecvOutcome, Result, SendProgress, SendReceipt,
+    Timestamp, TransportFactory,
 };
 use rsocket::{End, Socket};
 use std::io;
@@ -17,8 +17,12 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How long `add_connection` waits for the handshake, as for TCP
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `add_connection` waits for the handshake
+///
+/// The kernel's connection manager repeats a lost handshake packet only after
+/// 4.6 s, so TCP's 5 s would let one lost packet fail the run. This leaves
+/// room for three repeats.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long `close_all` waits for the connections to close
 const CLOSE_LINGER: Duration = Duration::from_secs(2);
@@ -39,8 +43,8 @@ fn slots(max_pending: usize) -> usize {
 fn check_granted(what: &str, asked: usize, granted: usize) -> Result<()> {
     if granted < asked {
         return Err(Error::Config(format!(
-            "The RDMA device grants {granted} {what} of the {asked} that \
-             max_pending_per_connection needs; lower it"
+            "The RDMA device grants {granted} {what} of the {asked} asked for; lower \
+             max_pending_per_connection or rdma.slots"
         )));
     }
     Ok(())
@@ -55,8 +59,12 @@ struct Conn {
 
 /// A group of RDMA connections
 pub struct RdmaConnectionGroup {
-    /// Slots of each connection's queues
-    slots: usize,
+    /// Slots of each connection's queues: for what it sends, and for what it
+    /// holds for its peer
+    send_slots: usize,
+    receive_slots: usize,
+    /// Writes `try_send` took only a part of, or nothing
+    refused_writes: u64,
     /// The open connections, and what to poll each for, in the same order
     conns: Vec<Conn>,
     polled: Vec<rsocket::pollfd>,
@@ -70,9 +78,12 @@ pub struct RdmaConnectionGroup {
 }
 
 impl RdmaConnectionGroup {
-    fn new(max_pending: usize) -> Self {
+    fn new(max_pending: usize, receive_slots: Option<usize>) -> Self {
+        let send_slots = slots(max_pending);
         Self {
-            slots: slots(max_pending),
+            send_slots,
+            receive_slots: receive_slots.unwrap_or(send_slots),
+            refused_writes: 0,
             conns: Vec::new(),
             polled: Vec::new(),
             index: Vec::new(),
@@ -92,7 +103,7 @@ impl RdmaConnectionGroup {
 
     /// Wait until `socket` is connected to `target`, with the queues it
     /// asked for
-    fn connect(&self, socket: &Socket, target: &SocketAddr, send_buffer: usize) -> Result<()> {
+    fn connect(&mut self, socket: &Socket, target: &SocketAddr, send_buffer: usize) -> Result<()> {
         let failed = |e: io::Error| {
             let hint = if e.raw_os_error() == Some(libc::ENOMEM) {
                 "; the buffers are locked memory, see `ulimit -l`"
@@ -125,8 +136,10 @@ impl RdmaConnectionGroup {
             thread::sleep(Duration::from_micros(50));
         }
         let [send, receive, buffer] = socket.granted()?;
-        check_granted("send slots", self.slots, send)?;
-        check_granted("receive slots", self.slots, receive)?;
+        check_granted("send slots", self.send_slots, send)?;
+        check_granted("receive slots", self.receive_slots, receive)?;
+        // The library may round a small queue up
+        self.receive_slots = receive;
         check_granted("send buffer bytes", send_buffer, buffer)
     }
 
@@ -138,7 +151,7 @@ impl RdmaConnectionGroup {
                 Ok(n) => accepted += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && spin => std::hint::spin_loop(),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(Error::stream("send", e)),
+                Err(e) => return Err(broke("send", e)),
             }
         }
         Ok(SendProgress {
@@ -175,14 +188,25 @@ fn gone() -> Error {
     )
 }
 
+/// The error of a `call` that failed with `e`. A connection whose end shows
+/// there broke, as in [`gone`]: a read reports the end of a stream as such.
+fn broke(call: &str, e: io::Error) -> Error {
+    match Error::stream(call, e) {
+        Error::Closed(closer, cause) => {
+            Error::Closed(closer, format!("RDMA connection broke: {cause}"))
+        }
+        error => error,
+    }
+}
+
 impl ConnectionGroup for RdmaConnectionGroup {
     fn user_timestamped_stream(&self) -> bool {
         true
     }
 
     fn add_connection(&mut self, target: &SocketAddr) -> Result<usize> {
-        let send_buffer = self.slots * rsocket::MESSAGE_BYTES;
-        let socket = Socket::open(target, self.slots, send_buffer)
+        let send_buffer = self.send_slots * rsocket::MESSAGE_BYTES;
+        let socket = Socket::open(target, self.send_slots, self.receive_slots, send_buffer)
             .map_err(|e| Error::Connection(format!("Cannot open an RDMA socket: {e}")))?;
         if let Err(e) = self.connect(&socket, target, send_buffer) {
             self.start_close(socket)?;
@@ -202,7 +226,9 @@ impl ConnectionGroup for RdmaConnectionGroup {
     /// Takes nothing while the peer has no free slot or buffer, or while
     /// this side's are in use by sends the peer's device has not taken yet
     fn try_send(&mut self, conn_id: usize, data: &[u8]) -> Result<SendProgress> {
-        self.write(conn_id, data, false)
+        let progress = self.write(conn_id, data, false)?;
+        self.refused_writes += u64::from(progress.accepted < data.len());
+        Ok(progress)
     }
 
     fn set_write_interest(&mut self, conn_id: usize, interested: bool) -> Result<()> {
@@ -238,7 +264,7 @@ impl ConnectionGroup for RdmaConnectionGroup {
             },
             Ok(len) => Ok(RecvOutcome::Data { len, timestamp: Timestamp::now() }),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(RecvOutcome::WouldBlock),
-            Err(e) => Err(Error::stream("recv", e)),
+            Err(e) => Err(broke("recv", e)),
         }
     }
 
@@ -306,19 +332,38 @@ impl ConnectionGroup for RdmaConnectionGroup {
     fn close_linger_timeouts(&self) -> Option<u64> {
         Some(self.close_linger_timeouts)
     }
+
+    /// The library sends what it takes at once, so it joins no writes, and
+    /// it doesn't tell the peer's slots
+    fn rdma_counters(&self) -> Option<RdmaCounters> {
+        Some(RdmaCounters {
+            slots: self.receive_slots,
+            peer_slots: None,
+            joined_writes: 0,
+            refused_writes: self.refused_writes,
+        })
+    }
 }
 
 /// Factory for RDMA connection groups
 #[derive(Debug, Clone)]
 pub struct RdmaTransportFactory {
     max_pending: usize,
+    slots: Option<usize>,
 }
 
 impl RdmaTransportFactory {
     /// Connections whose own queue takes `max_pending` requests of up to
     /// 2 KiB each before it holds one back; at most [`MAX_PENDING`]
     pub fn new(max_pending: usize) -> Self {
-        Self { max_pending }
+        Self { max_pending, slots: None }
+    }
+
+    /// Connections that hold up to `slots` messages for their peer until
+    /// they are read; without it, as many as they can have in flight
+    pub fn with_slots(mut self, slots: Option<usize>) -> Self {
+        self.slots = slots;
+        self
     }
 }
 
@@ -333,7 +378,7 @@ impl TransportFactory for RdmaTransportFactory {
                 self.max_pending
             )));
         }
-        Ok(RdmaConnectionGroup::new(self.max_pending))
+        Ok(RdmaConnectionGroup::new(self.max_pending, self.slots))
     }
 }
 
@@ -348,6 +393,17 @@ mod tests {
         assert_eq!(slots(MAX_PENDING), rsocket::MAX_SLOTS);
         assert!(RdmaTransportFactory::new(MAX_PENDING).create_group().is_ok());
         assert!(RdmaTransportFactory::new(MAX_PENDING + 1).create_group().is_err());
+    }
+
+    #[test]
+    fn the_slots_setting_sizes_only_what_is_held_for_the_peer() {
+        let factory = RdmaTransportFactory::new(1024);
+        let derived = factory.create_group().unwrap();
+        assert_eq!((derived.send_slots, derived.receive_slots), (1028, 1028));
+        let set = factory.with_slots(Some(64)).create_group().unwrap();
+        assert_eq!((set.send_slots, set.receive_slots), (1028, 64));
+        let counters = set.rdma_counters().unwrap();
+        assert_eq!((counters.slots, counters.peer_slots), (64, None));
     }
 
     #[test]

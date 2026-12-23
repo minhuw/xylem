@@ -2010,6 +2010,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         self.group.ntcp_counters()
     }
 
+    /// See [`ConnectionGroup::rdma_counters`].
+    pub(crate) fn rdma_counters(&self) -> Option<xylem_transport::RdmaCounters> {
+        self.group.rdma_counters()
+    }
+
     /// See [`ConnectionGroup::nic_tx_packets`].
     pub fn nic_tx_packets(&self) -> Option<(u16, Option<u64>)> {
         self.group.nic_tx_packets()
@@ -5271,6 +5276,11 @@ pub(crate) mod test_support {
         pub transport_info_queries: Vec<usize>,
         /// Report ntcp counters (their defaults) at the window's edges
         pub ntcp: bool,
+        /// Report RDMA counters: at the n-th read, 3n joined and 5n refused
+        /// writes
+        pub rdma: bool,
+        /// Reads of the RDMA counters
+        pub rdma_reads: u64,
         /// Publish this NIC port's TX counter: the sends made so far
         pub nic_tx_port: Option<u16>,
         /// How long each `nic_tx_packets` read takes
@@ -5346,6 +5356,8 @@ pub(crate) mod test_support {
                 transport_info: HashMap::new(),
                 transport_info_queries: Vec::new(),
                 ntcp: false,
+                rdma: false,
+                rdma_reads: 0,
                 nic_tx_port: None,
                 nic_tx_delay: Duration::ZERO,
                 nic_tx_reads: Vec::new(),
@@ -5622,6 +5634,17 @@ pub(crate) mod test_support {
 
         fn ntcp_counters(&self) -> Option<xylem_transport::NtcpCounters> {
             self.io.lock().unwrap().ntcp.then(Default::default)
+        }
+
+        fn rdma_counters(&self) -> Option<xylem_transport::RdmaCounters> {
+            let mut io = self.io.lock().unwrap();
+            io.rdma_reads += 1;
+            io.rdma.then_some(xylem_transport::RdmaCounters {
+                slots: 512,
+                peer_slots: Some(64),
+                joined_writes: 3 * io.rdma_reads,
+                refused_writes: 5 * io.rdma_reads,
+            })
         }
 
         fn local_addr(&self, conn_id: usize) -> Option<SocketAddr> {

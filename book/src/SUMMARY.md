@@ -30,6 +30,7 @@
   - [UDP](./guide/transports/udp.md)
   - [Unix Domain Sockets](./guide/transports/unix.md)
   - [ntcp (User-Space TCP)](./guide/transports/ntcp.md)
+  - [RDMA](./guide/transports/rdma.md)
 - [Output Formats](./guide/output-formats.md)
 - [Thresholds and Validity](./guide/thresholds.md)
 

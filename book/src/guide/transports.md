@@ -8,6 +8,7 @@ Xylem supports multiple transport layers for network communication.
 - **[UDP](./transports/udp.md)** - Unreliable datagram transport
 - **[Unix Domain Sockets](./transports/unix.md)** - Local inter-process communication
 - **[ntcp](./transports/ntcp.md)** - User-space TCP over a TUN device, a DPDK port, AF_XDP sockets or a ConnectX port driven by ntcp's own mlx5 driver (Linux, `ntcp`, `ntcp-dpdk`, `ntcp-af-xdp` and `ntcp-mlx5` build features)
+- **[RDMA](./transports/rdma.md)** - Byte streams over reliable RDMA connections (Linux, `rdma` build feature)
 
 ## Transport Selection
 

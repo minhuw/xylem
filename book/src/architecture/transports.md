@@ -44,6 +44,9 @@ TX timestamps arrive later than the send that caused them, and are matched to se
   (Linux, `ntcp`, `ntcp-dpdk` and `ntcp-af-xdp` build features). With DPDK, NIC RX timestamps are converted to
   xylem's clock by a per-thread calibration, and TX timestamps are the time
   the stack queued a request to the NIC.
+- **RDMA** - Byte streams over reliable RDMA connections (Linux, `rdma` build
+  feature). A group checks every connection in user space and never sleeps.
+  Only `xylem-transport/src/rdma/` knows the RDMA library behind it.
 
 Detailed documentation for each transport is available in the [Transports](../guide/transports.md) section of the User Guide.
 

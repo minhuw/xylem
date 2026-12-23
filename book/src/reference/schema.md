@@ -145,10 +145,10 @@ reported it before it built its worker; see
 
 ## Transport and Target
 
-Each traffic group specifies its own `transport` (`"tcp"`, `"udp"`, `"unix"`, or
-`"ntcp"` in builds with the `ntcp` feature)
+Each traffic group specifies its own `transport` (`"tcp"`, `"udp"`, `"unix"`, or,
+in builds with the feature of that name, `"ntcp"` or `"rdma"`)
 and `target`. Transport defaults to `"tcp"`; there is no global `[target]` section.
-Groups sharing a thread must use the same transport. TCP and UDP targets must be
+Groups sharing a thread must use the same transport. TCP, UDP and RDMA targets must be
 numeric socket addresses, such as `"127.0.0.1:6379"` or `"[::1]:6379"`; hostname
 resolution is not supported. Unix targets are filesystem paths.
 
@@ -193,10 +193,12 @@ type = "unlimited"
   - `"memcached-ascii"`
   - `"xylem-echo"` (testing only)
 - `target` (string, required): Target address for this group. Format depends on transport:
-  - TCP/UDP: numeric `"ip:port"` or `"[ipv6]:port"`
+  - TCP/UDP/RDMA: numeric `"ip:port"` or `"[ipv6]:port"`
   - Unix socket: `"/path/to/socket"`
-- `transport` (string, default `"tcp"`): `"tcp"`, `"udp"`, `"unix"`, or `"ntcp"`
-  (user-space TCP, needs the top-level `[ntcp]` section)
+- `transport` (string, default `"tcp"`): `"tcp"`, `"udp"`, `"unix"`, `"ntcp"`
+  (user-space TCP, needs the top-level `[ntcp]` section) or `"rdma"` (byte
+  streams over [RDMA](../guide/transports/rdma.md), with an optional top-level
+  `[rdma]` section)
 - `timestamps` (default `"user"`): timestamp source, `"user"`, `"kernel"`,
   `{ hardware = "<interface>" }` (`tcp` and `udp` on Linux only), or `"nic"`
   (`ntcp` with the DPDK backend only); the same for groups sharing a thread. See
