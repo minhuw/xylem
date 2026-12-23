@@ -1647,7 +1647,15 @@ impl Context {
                 self.touch(index);
             }
             Stage::Accepted | Stage::Open => self.stop(index, failure),
-            Stage::Free | Stage::Stopping | Stage::Gone => {}
+            // What arrived before the connection went is still looked at. The
+            // first rule found broken is the reason then, whatever came first.
+            Stage::Stopping => {
+                let names_rule = |failure: &Failure| matches!(failure.cause, Cause::Violation(_));
+                if names_rule(&failure) && !conn.pending.as_ref().is_some_and(names_rule) {
+                    conn.pending = Some(failure);
+                }
+            }
+            Stage::Free | Stage::Gone => {}
         }
     }
 
