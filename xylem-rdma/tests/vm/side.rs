@@ -3,13 +3,16 @@
 //! It acts only on what `wait` reports. It reads after `readable`, and after a
 //! refused write it writes again only after `writable`. So a report that is
 //! missing shows as a connection that gets no further.
+//!
+//! No call of the engine may wait for a peer, so each is timed as well.
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::ops::{Deref, DerefMut};
 use std::time::{Duration, Instant};
 use xylem_rdma::{
-    Config, ConnId, Context, Counters, Device, Event, Failure, Listener, ReadError, Received,
-    WriteError,
+    Config, ConnId, ConnectError, ContextError, Counters, Device, Event, Failure, Listener,
+    OpenError, ReadError, Received, Unknown, WriteError,
 };
 
 pub const CLIENT: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
@@ -17,6 +20,100 @@ pub const SERVER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 
 /// Without any progress for this long, something is stuck
 pub const STUCK: Duration = Duration::from_secs(25);
+
+/// Longer than this, a call has held up all connections of its thread
+const CALL_LIMIT: Duration = Duration::from_secs(1);
+
+/// The engine's context, but any call that takes too long fails the case
+#[derive(Debug)]
+pub struct Context(Option<xylem_rdma::Context>);
+
+/// `call`, which may take `allowed` longer than any other
+fn timed<T>(what: &str, allowed: Duration, call: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = call();
+    let took = start.elapsed();
+    assert!(took < CALL_LIMIT + allowed, "one {what} took {took:?}; {}", repeated());
+    result
+}
+
+/// What the kernels' connection managers had to send again so far
+pub fn repeated() -> String {
+    let count = |device, kind| {
+        let path = format!("/sys/class/infiniband/{device}/ports/1/cm_tx_retries/{kind}");
+        std::fs::read_to_string(path).map_or("?".to_string(), |text| text.trim().to_string())
+    };
+    let of =
+        |device| format!("{device}: {} REP, {} DREQ", count(device, "rep"), count(device, "dreq"));
+    format!("sent again by {}; {}", of("rxe0"), of("rxe1"))
+}
+
+impl Context {
+    pub fn open(config: &Config) -> Result<Self, OpenError> {
+        xylem_rdma::Context::open(config).map(|context| Self(Some(context)))
+    }
+
+    pub fn wait(
+        &mut self,
+        events: &mut Vec<Event>,
+        max: usize,
+        timeout: Option<Duration>,
+    ) -> Result<(), ContextError> {
+        let allowed = timeout.expect("the checks never wait without a limit");
+        timed("wait", allowed, || (**self).wait(events, max, timeout))
+    }
+
+    pub fn arm(&mut self) -> Result<bool, ContextError> {
+        timed("arm", Duration::ZERO, || (**self).arm())
+    }
+
+    pub fn connect(&mut self, peer: SocketAddr, tag: u64) -> Result<ConnId, ConnectError> {
+        timed("connect", Duration::ZERO, || (**self).connect(peer, tag))
+    }
+
+    pub fn read(&mut self, conn: ConnId, buffer: &mut [u8]) -> Result<Received, ReadError> {
+        timed("read", Duration::ZERO, || (**self).read(conn, buffer))
+    }
+
+    pub fn write(&mut self, conn: ConnId, data: &[u8]) -> Result<usize, WriteError> {
+        timed("write", Duration::ZERO, || (**self).write(conn, data))
+    }
+
+    pub fn shutdown(&mut self, conn: ConnId) -> Result<(), Unknown> {
+        timed("shutdown", Duration::ZERO, || (**self).shutdown(conn))
+    }
+
+    pub fn close(&mut self, conn: ConnId) -> Result<(), Unknown> {
+        timed("close", Duration::ZERO, || (**self).close(conn))
+    }
+
+    pub fn abort(&mut self, conn: ConnId) -> Result<(), Unknown> {
+        timed("abort", Duration::ZERO, || (**self).abort(conn))
+    }
+}
+
+impl Deref for Context {
+    type Target = xylem_rdma::Context;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("only `drop` takes it")
+    }
+}
+
+impl DerefMut for Context {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("only `drop` takes it")
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        let inner = self.0.take();
+        if !std::thread::panicking() {
+            timed("drop of a context", Duration::ZERO, || drop(inner));
+        }
+    }
+}
 
 pub struct Random(pub u64);
 

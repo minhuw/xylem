@@ -132,7 +132,9 @@ pub struct Event {
     /// New from a listener, and the caller's to close. Every connection whose
     /// handshake was complete is reported, also one that has ended or broken
     /// since: then together with `readable` or `broken`, and what it sent can be
-    /// read.
+    /// read. If the handshake's last packet is lost, it comes only once the
+    /// kernels have repeated that, after about 4 s; what the client sends
+    /// meanwhile is kept.
     pub accepted: bool,
     /// A read returns bytes, the end or the failure. For bytes it holds until
     /// all of them were read. For the end and the failure it holds until

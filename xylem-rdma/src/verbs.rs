@@ -138,7 +138,6 @@ extern "C" {
     fn rdma_listen(id: *mut RawId, backlog: c_int) -> c_int;
     fn rdma_establish(id: *mut RawId) -> c_int;
     fn rdma_reject(id: *mut RawId, data: *const c_void, bytes: u8) -> c_int;
-    fn rdma_notify(id: *mut RawId, event: c_uint) -> c_int;
     fn rdma_disconnect(id: *mut RawId) -> c_int;
     fn rdma_migrate_id(id: *mut RawId, channel: *mut RawChannel) -> c_int;
 }
@@ -992,8 +991,9 @@ unsafe impl Sync for CmId {}
 
 impl Drop for CmId {
     fn drop(&mut self) {
-        // Waits only for events that weren't acknowledged, and `next` does
-        // that at once
+        // Waits for events that weren't acknowledged, and `next` does that at
+        // once. The kernel also waits for its own messages to the peer. It
+        // cancels them here, but for one case: see `Context::complete`.
         // SAFETY: created by the connection manager, and destroyed only here
         unsafe { rdma_destroy_id(self.raw.as_ptr()) };
     }
@@ -1066,15 +1066,6 @@ impl CmId {
     pub fn establish(&self) -> Call<()> {
         // SAFETY: a valid ID without a queue pair of its own
         minus_one("rdma_establish", unsafe { rdma_establish(self.raw.as_ptr()) })
-    }
-
-    /// Tell the connection manager that the peer's first message came before
-    /// its answer to the acceptance
-    pub fn notify_established(&self) -> Call<()> {
-        const COMMUNICATION_ESTABLISHED: c_uint = 4;
-        // SAFETY: a valid ID
-        let result = unsafe { rdma_notify(self.raw.as_ptr(), COMMUNICATION_ESTABLISHED) };
-        minus_one("rdma_notify", result)
     }
 
     /// Ask the peer to disconnect, or answer its request. The queue pair is

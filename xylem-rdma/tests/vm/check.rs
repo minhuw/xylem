@@ -1,13 +1,16 @@
 //! Checks of the engine over software RDMA; run by `xylem-rdma/tests/vm/run.sh`
 //!
-//! usage: check [CASE...]
+//! usage: check [CASE[=RUNS]...]
 //!
 //! Each case runs in a process of its own with a time limit. It needs root and
 //! the devices and addresses that guest.sh sets up.
 
 mod side;
 
-use side::{byte, compare, finish, listen, open, Peer, Plan, Random, Side, Watch, CLIENT, SERVER};
+use side::{
+    byte, compare, finish, listen, open, repeated, Context, Peer, Plan, Random, Side, Watch,
+    CLIENT, SERVER,
+};
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
@@ -15,8 +18,8 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use xylem_rdma::{
-    Cause, Config, ConnId, ConnectError, Context, Counters, Device, Event, Listener, OpenError,
-    ReadError, Received, WriteError,
+    Cause, Config, ConnId, ConnectError, Counters, Device, Event, Listener, OpenError, ReadError,
+    Received, WriteError,
 };
 
 type Case = (&'static str, fn());
@@ -31,6 +34,8 @@ const CASES: &[Case] = &[
     ("broken-can-be-muted", broken_can_be_muted),
     ("wait-without-events", wait_without_events),
     ("quick-client-is-accepted", quick_client_is_accepted),
+    ("early-messages", early_messages),
+    ("ends-unconfirmed", ends_unconfirmed),
     ("backlog", backlog),
     ("burst-of-connects", burst_of_connects),
     ("one-send-buffer-each", one_send_buffer_each),
@@ -60,7 +65,7 @@ const CASES: &[Case] = &[
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["run", name] => run(name),
+        ["run", name, _] => run(name),
         ["serve"] => serve(),
         ["memlock"] => memlock_child(),
         _ => check_all(&args),
@@ -72,6 +77,11 @@ fn run(name: &str) {
     case();
 }
 
+/// Which run of its case this is, from 0 on
+fn round() -> u64 {
+    std::env::args().nth(3).unwrap().parse().unwrap()
+}
+
 fn me(args: &[&str]) -> Command {
     let mut command = Command::new("/proc/self/exe");
     command.args(args);
@@ -81,15 +91,24 @@ fn me(args: &[&str]) -> Command {
 fn check_all(wanted: &[String]) {
     const LIMIT: Duration = Duration::from_secs(240);
     let mut failed = 0;
-    for name in wanted {
+    let wanted: Vec<(&str, u64)> = wanted
+        .iter()
+        .map(|text| match text.split_once('=') {
+            Some((name, runs)) => (name, runs.parse().unwrap()),
+            None => (text.as_str(), 1),
+        })
+        .collect();
+    for (name, _) in &wanted {
         assert!(CASES.iter().any(|(other, _)| other == name), "no case '{name}'");
     }
-    for (name, _) in CASES {
-        if !wanted.is_empty() && !wanted.iter().any(|other| other == name) {
-            continue;
-        }
+    let runs = CASES.iter().flat_map(|(name, _)| {
+        let wish = wanted.iter().find(|(other, _)| other == name);
+        let runs = wish.map_or(u64::from(wanted.is_empty()), |(_, runs)| *runs);
+        (0..runs).map(move |round| (name, round.to_string()))
+    });
+    for (name, round) in runs {
         let start = Instant::now();
-        let mut child = me(&["run", name]).spawn().unwrap();
+        let mut child = me(&["run", name, &round]).spawn().unwrap();
         let outcome = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status.to_string();
@@ -284,6 +303,27 @@ impl Pair {
         [here, there.conn]
     }
 
+    /// Connect, but lose the packet that tells the server's kernel so. The
+    /// kernels repeat the handshake's end after about 4 s.
+    fn connect_unconfirmed(&mut self) -> ConnId {
+        let here = self.client.connect(self.address, 1).unwrap();
+        // The client doesn't look any more once the server has accepted
+        self.until("accepted", |pair| {
+            assert!(wait(&mut pair.server).is_empty());
+            if pair.server.totals().open == 1 {
+                return Some(());
+            }
+            assert!(wait(&mut pair.client).is_empty(), "opened too early for this check");
+            None
+        });
+        thread::sleep(Duration::from_millis(50));
+        netem("veth0", Some("100%"));
+        self.until("opened", |pair| wait(&mut pair.client).pop().filter(|event| event.opened));
+        thread::sleep(Duration::from_millis(50));
+        netem("veth0", None);
+        here
+    }
+
     /// Repeat `step` until it returns something
     fn until<T>(&mut self, what: &str, mut step: impl FnMut(&mut Self) -> Option<T>) -> T {
         let start = Instant::now();
@@ -475,6 +515,88 @@ fn quick_client_is_accepted() {
         }
         assert_eq!(pair.server.totals().handshakes_failed, 0);
     }
+}
+
+/// The packet that completes the handshake is lost, so what the client sends
+/// arrives before the server's ESTABLISHED. The server keeps it, reports
+/// nothing and sends nothing until the kernels have repeated the handshake.
+fn early_messages() {
+    let config = config(4, 1024, 0, 2);
+    let mut pair = Pair::new(&config, &config);
+    let here = pair.connect_unconfirmed();
+    // All of its slots, and its end
+    for data in [b"1", b"2", b"3", b"4"] {
+        assert_eq!(pair.client.write(here, data), Ok(1));
+    }
+    pair.client.shutdown(here).unwrap();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        let early = wait(&mut pair.server);
+        assert!(early.is_empty(), "{early:?} after {:?}", start.elapsed());
+        assert!(wait(&mut pair.client).is_empty());
+    }
+    // The peer's device has them all
+    let info = pair.client.info(here).unwrap();
+    assert_eq!((info.sends_in_flight, info.end_sent, info.free_slots), (0, true, 0));
+    let totals = pair.server.totals();
+    let sent = totals.counters;
+    assert_eq!((sent.data_sent, sent.credit_sent, sent.end_sent), (0, 0, 0));
+    assert_eq!((totals.accepted, totals.handshakes_failed), (0, 0));
+    let event = pair.until("accepted", |pair| {
+        wait(&mut pair.client);
+        wait(&mut pair.server).pop()
+    });
+    println!("established after {:?}", start.elapsed());
+    assert!(event.accepted && event.readable && !event.broken, "{event:?}");
+    let mut buffer = [0; 9];
+    assert_eq!(pair.server.read(event.conn, &mut buffer), Ok(Received::Bytes(4)));
+    assert_eq!(&buffer[..4], b"1234");
+    assert_eq!(pair.server.read(event.conn, &mut buffer), Ok(Received::End));
+    assert_eq!(pair.server.write(event.conn, b"late"), Ok(4));
+    pair.server.close(event.conn).unwrap();
+    pair.until("answered", |pair| {
+        wait(&mut pair.server);
+        wait(&mut pair.client).into_iter().find(|event| event.readable)
+    });
+    assert_eq!(pair.client.read(here, &mut buffer), Ok(Received::Bytes(4)));
+    assert_eq!(&buffer[..4], b"late");
+}
+
+/// As above, but the connection ends before the handshake is repeated: the
+/// server's context is dropped, or the client aborts. That holds up no call,
+/// and the other side hears of it.
+fn ends_unconfirmed() {
+    let config = config(4, 1024, 0, 2);
+    for round in 0..10 {
+        let mut pair = Pair::new(&config, &config);
+        let here = pair.connect_unconfirmed();
+        assert_eq!(pair.client.write(here, b"x"), Ok(1));
+        pair.until("arrived", |pair| {
+            assert!(wait(&mut pair.server).is_empty());
+            let totals = pair.server.totals();
+            (totals.recv_posted < totals.recv_buffers).then_some(())
+        });
+        if round % 2 == 0 {
+            let Pair { mut client, server, .. } = pair;
+            drop(server);
+            let start = Instant::now();
+            while !wait(&mut client).iter().any(|event| event.broken) {
+                assert!(start.elapsed() < Duration::from_secs(3), "{:?}", client.info(here));
+            }
+            let failure = client.info(here).unwrap().failure.unwrap();
+            assert_eq!(failure.cause, Cause::Disconnected);
+        } else {
+            pair.client.abort(here).unwrap();
+            let event = pair.until("accepted and broken", |pair| {
+                wait(&mut pair.client);
+                wait(&mut pair.server).pop().filter(|event| event.broken)
+            });
+            assert!(event.readable);
+            let mut buffer = [0; 9];
+            assert_eq!(pair.server.read(event.conn, &mut buffer), Ok(Received::Bytes(1)));
+        }
+    }
+    println!("{}", repeated());
 }
 
 /// Point 5
@@ -931,7 +1053,7 @@ fn descriptors() -> usize {
 fn reconnects() {
     let config = config(3, 256, 1000, 8);
     let mut pair = Pair::new(&config, &config);
-    let mut random = Random(9);
+    let mut random = Random(9 + round());
     let mut old: Vec<ConnId> = Vec::new();
     let (mut started, mut before) = (0u64, 0);
     let mut buffer = [0; 2000];
@@ -978,6 +1100,7 @@ fn reconnects() {
         let [a, b] = [pair.client.totals(), pair.server.totals()];
         (a.closing + b.closing + a.open + b.open == 0).then_some(())
     });
+    println!("{}", repeated());
     assert!(descriptors() <= before, "{before} descriptors became {}", descriptors());
     for context in [&pair.client, &pair.server] {
         let totals = context.totals();

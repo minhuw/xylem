@@ -1313,14 +1313,12 @@ impl Context {
         let mut broken = None;
         match work {
             Work::Received(buffer, arrived) if status.is_ok() => {
-                if conn.stage == Stage::Accepted && !stream.has_received() {
-                    // Faster than the peer's confirmation, which may be lost.
-                    // It is kept, and the connection manager takes our word:
-                    // `Established` follows. An error means that it knows.
-                    if let Some(id) = &conn.id {
-                        let _ = id.notify_established();
-                    }
-                }
+                // It may be faster than the peer's confirmation of the
+                // handshake, and is kept until that comes. `rdma_notify` must
+                // not hurry it: if the connection ends right after that call,
+                // the kernel (6.12, `cm_establish_handler`) never cancels its
+                // own answer to the peer, repeats it for more than a minute,
+                // and `rdma_destroy_id` blocks for as long.
                 if let Err(rule) = stream.receive(buffer, arrived, &mut self.returns) {
                     let detail = format!("the peer broke the format: {rule}");
                     broken = Some(Failure { cause: Cause::Violation(rule), detail });
@@ -1441,7 +1439,9 @@ impl Context {
                 let detail = format!("{what} ({})", reason(status));
                 Err(Failure { cause: Cause::Unreachable, detail })
             }
-            (CmKind::Disconnected, _) => {
+            // Refused after all: the peer ended it before it had this side's
+            // confirmation
+            (CmKind::Disconnected | CmKind::Rejected, _) => {
                 self.disconnected(index);
                 Ok(())
             }
@@ -1665,6 +1665,9 @@ impl Context {
     /// [`Self::gone`] follows once the device has finished.
     fn stop(&mut self, index: u32, failure: Failure) {
         let conn = &mut self.conns[index as usize];
+        // Without the peer's confirmation there is nothing to disconnect and
+        // no answer to wait for: destroying the ID refuses the peer
+        conn.disconnected |= conn.stage == Stage::Accepted;
         conn.stage = Stage::Stopping;
         conn.pending = Some(failure);
         if let Some(stream) = &mut conn.stream {
