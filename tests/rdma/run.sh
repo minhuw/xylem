@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test of the RDMA transport over software RDMA (rdma_rxe) in a VM.
 #
-# Builds xylem with `--features rdma` and tests/rdma/server.c, boots them in
+# Builds xylem with `--features rdma` and the server in this directory, boots them in
 # qemu and runs tests/rdma/guest.sh there as root. Exits 0 only if the guest
 # reports that every case passed. Loads no module and changes no network
 # setting on the host; without /dev/kvm the VM is emulated.
@@ -49,7 +49,7 @@ echo "Building xylem (--features rdma, $PROFILE) and the test server..."
 cargo build --quiet --locked --profile "$PROFILE" --features rdma -p xylem-cli
 cp "$XYLEM" "$WORK/xylem"
 # shellcheck disable=SC2046
-cc -O2 -Wall -Werror -D_GNU_SOURCE -o "$WORK/server" tests/rdma/server.c \
+cc -O2 -Wall -Werror -D_GNU_SOURCE -o "$WORK/server" tests/rdma/{server,protocol}.c \
     $(pkg-config --cflags --libs librdmacm) -lpthread
 
 # crc32c_generic and crc32_generic: libcrc32c and rdma_rxe look them up by
