@@ -534,7 +534,9 @@ On a NIC that does not measure `rx_missed`, `nic_rx_drops` reads:
   load thread was starved. Omitted on other operating systems.
 - `close_linger_timeouts` counts connections still closing when the linger
   deadline expired during worker teardown. Each ntcp and RDMA worker reports this
-  count, including zero. Other transports omit the field. The global threshold of
+  count, including zero. For RDMA these are the closes that were given up because
+  the server didn't end its stream within 2 s, or that broke before it had.
+  Other transports omit the field. The global threshold of
   the same name compares the sum across workers and defaults to zero.
 - `rdma` (optional): for each worker on the
   [RDMA transport](./transports/rdma.md), the settings in effect, its writes

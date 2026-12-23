@@ -18,7 +18,7 @@ use xylem_rdma::{
     Received, WriteError,
 };
 
-/// How long `close_all` waits for the connections to close
+/// How long a closed connection may take until both sides' streams have ended
 const CLOSE_LINGER: Duration = Duration::from_secs(2);
 
 /// A group of RDMA connections
@@ -36,7 +36,8 @@ pub struct RdmaConnectionGroup {
     peer_max_message: usize,
     /// Writes `try_send` took only a part of, or nothing
     refused_writes: u64,
-    /// Closes under way when `close_all` gave up on them
+    /// Closes given up because the peer didn't end its stream in time, or cut
+    /// short by a break
     close_linger_timeouts: u64,
 }
 
@@ -263,20 +264,25 @@ impl ConnectionGroup for RdmaConnectionGroup {
         let Some(context) = &mut self.context else {
             return Ok(());
         };
-        let deadline = Instant::now() + CLOSE_LINGER;
-        let mut closing = context.totals().closing;
-        while closing > 0 && Instant::now() < deadline {
+        // The engine gives each close up in time. If it ever didn't, the run's
+        // results must not be lost to it.
+        let deadline = Instant::now() + 2 * CLOSE_LINGER;
+        let mut totals = context.totals();
+        while totals.closing > 0 && Instant::now() < deadline {
             let step = Some(Duration::from_millis(1));
             context.wait(&mut self.events, usize::MAX, step).map_err(device_failed)?;
-            closing = context.totals().closing;
+            totals = context.totals();
         }
-        if closing > 0 {
+        // Not the closes that only lack the answer to their disconnect: both
+        // streams have ended, or the connection was broken before
+        self.close_linger_timeouts = totals.closes_cut + u64::from(totals.closing);
+        if self.close_linger_timeouts > 0 {
             tracing::warn!(
-                "RDMA: {closing} connection(s) still closing after {CLOSE_LINGER:?}; the peer \
-                 doesn't end its stream"
+                "RDMA: {} connection(s) did not close in order; the last: {}",
+                self.close_linger_timeouts,
+                totals.last_cut.as_deref().unwrap_or("still closing")
             );
         }
-        self.close_linger_timeouts = closing.into();
         Ok(())
     }
 
@@ -313,8 +319,7 @@ impl RdmaTransportFactory {
     pub fn new(connections: u32) -> Self {
         let config = Config {
             max_connections: connections,
-            // `close_all` gives up first, and counts what is left
-            close_timeout: 2 * CLOSE_LINGER,
+            close_timeout: CLOSE_LINGER,
             ..Config::default()
         };
         Self { config }
