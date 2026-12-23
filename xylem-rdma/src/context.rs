@@ -1934,12 +1934,25 @@ impl Context {
         self.draining.retain(|other| *other != index);
         let conn = &mut self.conns[index as usize];
         conn.draining = false;
+        // The queue comes first: some drivers (mlx5) take a queue pair's
+        // completions out with it, and messages and buffers would be lost
+        self.collect_all()?;
         // Without the queue pair it adds no completion. Those in the queue are
         // still found by its number, which can't be another's until then.
-        conn.qp = None;
-        while self.collect()? == BATCH {}
+        self.conns[index as usize].qp = None;
+        self.collect_all()?;
         self.gone(index, Drain::give_up());
         self.settle()
+    }
+
+    /// Process all that the completion queue holds now, even if others keep it
+    /// from ever being empty
+    fn collect_all(&mut self) -> Result<(), ContextError> {
+        let mut left = self.shared.queues.entries();
+        while left > 0 && self.collect()? == BATCH {
+            left = left.saturating_sub(BATCH);
+        }
+        Ok(())
     }
 }
 
