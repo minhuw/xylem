@@ -60,6 +60,12 @@ test-rdma:
     @echo "🧪 Running the RDMA end-to-end test in a VM..."
     tests/rdma/run.sh
 
+# Run the RDMA engine's checks over software RDMA in a VM, all or the named
+# ones; needs what test-rdma needs
+test-rdma-engine *CASES:
+    @echo "🧪 Running the RDMA engine's checks in a VM..."
+    xylem-rdma/tests/vm/run.sh {{CASES}}
+
 # Run Redis-related integration tests
 test-redis:
     @echo "🎯 Running Redis integration tests..."
