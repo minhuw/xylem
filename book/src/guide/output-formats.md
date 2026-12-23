@@ -503,9 +503,10 @@ On a NIC that does not measure `rx_missed`, `nic_rx_drops` reads:
   when due; `0` for closed-loop threads and for late sends caused by client
   stalls while slots were available.
 - `write_blocked_sends`: count of measured requests during the measurement
-  window (including unsent queued requests abandoned at window end) that hit
-  transport write backpressure (`WouldBlock` or a partial write leaving bytes
-  queued waiting for the connection to become writable).
+  window (including unsent queued requests abandoned at window end, except a
+  closed loop's) that hit transport write backpressure (`WouldBlock` or a
+  partial write leaving bytes queued waiting for the connection to become
+  writable).
 - `max_pending_depth`: highest `pending_count` observed on any connection of
   this thread during the measurement window.
 - `nic_rx_drops` (optional): the client NIC's receive drops over the
@@ -543,7 +544,8 @@ On a NIC that does not measure `rx_missed`, `nic_rx_drops` reads:
     of any connection; `null` when the transport isn't told.
   - `joined_writes`: writes that waited in the transport for a free slot of
     the server and went out joined with others. xylem takes such a request
-    for sent before it goes out, so its latency includes the wait.
+    for sent before it goes out, so its latency includes the wait, but
+    `late_sends`, `unsent` and `write_blocked_sends` don't show it.
   - `refused_writes`: writes the transport took only a part of, or nothing.
     One request can be refused several times, or share a write with others,
     so this differs from `write_blocked_sends`, which counts requests.

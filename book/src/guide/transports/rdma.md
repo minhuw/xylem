@@ -65,9 +65,15 @@ A server that stops answering ends nothing: its open requests count in `requests
 
 ## Sends the transport holds back
 
-A server that is slow to read makes the transport refuse further bytes. The requests this holds back count in the worker's `write_blocked_sends`, apart from `cap_blocked_sends`, which counts those that found `max_pending_per_connection` requests pending. Neither count makes a run invalid by itself. With a rate-driven policy, such requests go out late or not at all, which the `late_sends` and `unsent` [validity checks](../thresholds.md#validity) judge. A closed loop has no such check, so look at the count.
+A server that is slow to read makes the transport refuse further bytes. The requests this holds back count in the worker's `write_blocked_sends`. `cap_blocked_sends` counts those that found `max_pending_per_connection` requests pending. One request can count in both, and once the requests held back fill the cap, later ones count as blocked by the cap. Neither count makes a run invalid by itself. With a rate-driven policy, such requests go out late or not at all, which the `late_sends` and `unsent` [validity checks](../thresholds.md#validity) judge.
 
-Each worker thread also reports [`rdma`](../output-formats.md#worker-threads): the slots of both sides, and how many writes the transport joined or refused while the server had no slot free.
+A closed loop has no such check. A request that is still held back when its window ends is in no count of requests, not even `write_blocked_sends`.
+
+Each worker thread also reports [`rdma`](../output-formats.md#worker-threads): the slots of both sides, and how many writes the transport joined or refused while the server had no slot free. A write that waits in the transport to be joined counts as sent. Total latency includes the wait, but it looks like time the server took, and `late_sends`, `unsent` and `write_blocked_sends` don't see it. `joined_writes` above zero is the sign of such waits.
+
+## Slow connects
+
+A connect may take up to 15 s, because the kernel repeats a lost handshake packet only after more than 4 s. [`experiment.setup_timeout`](../../reference/schema.md) (10 s by default) starts with each connect too, and runs on while the other connections open. It applies to protocols that set up a connection first, such as Redis with AUTH or HTTP/2, so there a slow connect can fail the run sooner. Raise it if the network loses packets.
 
 ## Testing
 
