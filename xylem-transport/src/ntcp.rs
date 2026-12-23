@@ -2203,6 +2203,7 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         tracing::warn!(
             connection_id = conn_id,
             fast_path = ?self.network.connection_fast_path_state(conn),
+            send_progress = ?self.network.send_progress(conn),
             transport = ?info,
             "ntcp state of a connection with pending requests"
         );
