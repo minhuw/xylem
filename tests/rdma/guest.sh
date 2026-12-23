@@ -7,8 +7,9 @@
 # packets cross the veth instead of staying in the kernel.
 #
 # xylem runs with 2 threads of 16 connections. An emulated CPU is late for
-# nearly every send, so cases a and b accept late sends; every other
-# threshold and validity check keeps its default.
+# nearly every send, so cases a and b accept late sends, and 1 % of the sends
+# left over at the window's end instead of 0.1 %: 5 ms of lateness exceed
+# that. Every other threshold and validity check keeps its default there.
 #
 # The cases state how the transport behaves, whatever moves its bytes. Today
 # a stand-in does; ENGINE marks what that one leaves to be shown for its
@@ -161,6 +162,7 @@ expect_no_log() {
 CLOSED='{ type = "closed-loop" }'
 LATE_OK='[validity]
 max_late_send_ratio = 1.0'
+FEW_UNSENT='max_unsent_ratio = 0.01'
 poisson() { echo "{ type = \"poisson\", rate = $1 }"; }
 
 answered() {
@@ -182,11 +184,11 @@ load_cases() {
         # as long as a 64-byte one
         [ $protocol = redis ] && rate=1000 || rate=40
         name=$1-$protocol-closed
-        start_xylem $protocol "$CLOSED" 1 5s 20s "$LATE_OK"
+        start_xylem $protocol "$CLOSED" 1 5s 20s "$LATE_OK" "$FEW_UNSENT"
         wait_xylem
         answered
         name=$1-$protocol-poisson
-        start_xylem $protocol "$(poisson $rate)" 64 5s 20s "$LATE_OK"
+        start_xylem $protocol "$(poisson $rate)" 64 5s 20s "$LATE_OK" "$FEW_UNSENT"
         wait_xylem
         answered
     done
