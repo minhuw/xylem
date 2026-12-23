@@ -1358,7 +1358,8 @@ fn sleep_timer() {
     pair.work(A_WHILE);
     let start = Instant::now();
     while pair.server.totals().closing > 0 {
-        if pair.server.arm().unwrap() {
+        // `arm` may finish the close itself, and then nothing is left to wake
+        if pair.server.arm().unwrap() && pair.server.totals().closing > 0 {
             let events = libc::POLLIN;
             let mut entry = libc::pollfd {
                 fd: pair.server.fd().as_raw_fd(),

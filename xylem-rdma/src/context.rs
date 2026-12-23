@@ -730,6 +730,10 @@ impl Context {
     /// to do already: call [`wait`](Self::wait) instead. After waking up, call
     /// `wait`, which may have nothing to report. Calls on connections between
     /// `arm` and the sleep are allowed, but `arm` again after them.
+    ///
+    /// `arm` does the work that is due, like `wait`. A caller that sleeps until
+    /// [`totals`](Self::totals) say something, such as that no close is under
+    /// way, must look at them after `arm`: what is done by then wakes nobody.
     pub fn arm(&mut self) -> Result<bool, ContextError> {
         // First ask, then look: a completion causes a notification only if it
         // comes after the request, so one from before would be slept through.
