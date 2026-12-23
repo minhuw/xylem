@@ -463,6 +463,11 @@ impl Status {
     pub const NO_ANSWER: u32 = 12;
     pub const NO_BUFFER: u32 = 13;
 
+    #[cfg(test)]
+    pub fn of(code: u32) -> Self {
+        Self { code, vendor: 0 }
+    }
+
     pub fn code(self) -> u32 {
         self.code
     }

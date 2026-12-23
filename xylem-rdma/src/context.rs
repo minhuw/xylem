@@ -2110,4 +2110,24 @@ mod tests {
             assert_eq!(rejection(status, data).cause, cause);
         }
     }
+
+    #[test]
+    fn a_failed_message_says_whose_fault_it_is() {
+        for (code, cause) in [
+            (Status::NO_ANSWER, Cause::NotAnswering),
+            (Status::NO_BUFFER, Cause::NoBuffer),
+            (Status::REMOTE_INVALID, Cause::NoBuffer),
+            (Status::FLUSHED, Cause::Local),
+        ] {
+            assert_eq!(send_failure(Status::of(code)).cause, cause);
+        }
+        for (code, cause) in [
+            (Status::TOO_LONG, Cause::Violation(Rule::TooLong)),
+            (Status::LOCAL_OPERATION, Cause::Violation(Rule::TooLong)),
+            (Status::REMOTE_INVALID, Cause::Violation(Rule::TooLong)),
+            (Status::FLUSHED, Cause::Local),
+        ] {
+            assert_eq!(receive_failure(Status::of(code)).cause, cause);
+        }
+    }
 }
