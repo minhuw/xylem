@@ -85,15 +85,21 @@ pub struct Config {
     /// is allowed, down to `max_connections`: one is kept for each, so that
     /// a connection whose peer doesn't read can't stop the others.
     pub send_buffers: Option<u32>,
-    /// Limit for a handshake, on both sides
+    /// Limit for a handshake, on both sides. The kernel's connection manager
+    /// repeats a lost packet only after more than 4 s, so with less than about
+    /// 5 s one lost packet fails a connect.
     pub connect_timeout: Duration,
     /// Limit for what a close still has to do
     pub close_timeout: Duration,
+    /// How often a [`wait`](crate::Context::wait) looks for what only a system
+    /// call tells: handshakes, disconnects and time limits. Zero: every time.
+    pub check_interval: Duration,
 }
 
 impl Default for Config {
     /// The only device, 64 slots of 4,096 bytes, 64 KiB waiting, 64
-    /// connections, 5 s to connect and 2 s to close
+    /// connections, 15 s to connect, 2 s to close, and a look for handshakes
+    /// every 50 us
     fn default() -> Self {
         Self {
             device: Device::Only,
@@ -105,8 +111,9 @@ impl Default for Config {
             max_connections: 64,
             recv_buffers: None,
             send_buffers: None,
-            connect_timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(15),
             close_timeout: Duration::from_secs(2),
+            check_interval: Duration::from_micros(50),
         }
     }
 }
@@ -122,18 +129,23 @@ pub struct Event {
     pub tag: u64,
     /// A [`connect`](crate::Context::connect) succeeded
     pub opened: bool,
-    /// New from a listener, connected, and the caller's to close
+    /// New from a listener, and the caller's to close. Every connection whose
+    /// handshake was complete is reported, also one that has ended or broken
+    /// since: then together with `readable` or `broken`, and what it sent can be
+    /// read.
     pub accepted: bool,
-    /// A read returns bytes, the end or the failure. Holds until everything
-    /// was read and a read returned the end or the failure.
+    /// A read returns bytes, the end or the failure. For bytes it holds until
+    /// all of them were read. For the end and the failure it holds until
+    /// `close`, also after a read has returned them, or until
+    /// [`watch_readable`](crate::Context::watch_readable) switches it off.
     pub readable: bool,
     /// A write takes at least one byte, and the last one was refused, in
     /// whole or in part (or [`watch_writable`](crate::Context::watch_writable)
     /// asked for it). Holds until a write is taken whole.
     pub writable: bool,
-    /// The connection is broken. Comes with `readable` while bytes from
-    /// before the break are unread. Holds until a read or write returned
-    /// `Broken`.
+    /// The connection is broken. Bytes from before the break can still be
+    /// read. Holds until `close`, also after a call has returned `Broken`, or
+    /// until [`watch_broken`](crate::Context::watch_broken) switches it off.
     pub broken: bool,
 }
 
@@ -143,7 +155,8 @@ pub enum Received {
     /// This many bytes, at the front of the buffer; 0 only for an empty one
     Bytes(usize),
     /// The peer ended its stream, and every byte before that was read. Every
-    /// later read returns it again; no event follows.
+    /// later read returns it again, and `readable` stays reported until the
+    /// connection is closed.
     End,
 }
 
@@ -156,7 +169,8 @@ pub enum ReadError {
     /// The handshake is under way. `opened`, `accepted` or `broken` follows.
     Connecting,
     /// Broken before the peer ended its stream; every byte that arrived was
-    /// read. Every later read returns it again; no event follows.
+    /// read. Every later read returns it again, and `readable` and `broken`
+    /// stay reported until the connection is closed.
     Broken(Failure),
     /// No such connection, or closed already. No event follows.
     Unknown,
@@ -185,8 +199,8 @@ pub enum WriteError {
     Connecting,
     /// This side ended its stream with `shutdown`. No event follows.
     Ended,
-    /// The connection is broken. No event follows because of this write, but
-    /// `readable` still holds if a read has something to return.
+    /// The connection is broken. No `writable` follows; `broken` stays reported
+    /// until the connection is closed, and `readable` with it.
     Broken(Failure),
     /// No such connection, or closed already. No event follows.
     Unknown,
@@ -283,16 +297,21 @@ pub enum Cause {
     Local,
 }
 
-/// The rules of the format's section 5
+/// The rules of the format's section 5, as far as this side can see them
+/// broken
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
     UnknownType,
     UnknownFlags,
-    /// A CREDIT with 0 credits
-    EmptyCredit,
+    ImmediateData,
     /// The length doesn't match the bytes received, or isn't one the type
     /// can have
     Length,
+    /// Longer than this side's `max_message`. None of its bytes is read.
+    TooLong,
+    /// A CREDIT with fewer credits than half of the peer's slots, rounded up;
+    /// 0 is one of these
+    SmallCredit,
     /// More unread or not yet credited DATA than this side has slots
     TooManyData,
     DataAfterEnd,
@@ -327,6 +346,64 @@ pub struct Counters {
     /// handed back), and of this side's by the peer. In sums, the largest.
     pub peer_slots_used_max: u16,
     pub own_slots_used_max: u16,
+    /// Ends in order, so no failure: both sides had sent END. But messages of
+    /// this side were still unconfirmed when the connection went, that is, no
+    /// successful send completion was seen for them although the completion
+    /// queue was drained to the end. For a connection 0 or 1, and never both.
+    ///
+    /// `ended_data_unconfirmed`: DATA was among them. BYTES MAY BE LOST: the
+    /// peer may have given up before they arrived. Or only the confirmation
+    /// was lost; this side can't tell. `bytes_unconfirmed` of the context says
+    /// how many bytes at most.
+    ///
+    /// `ended_control_unconfirmed`: only END or CREDIT. No byte can be lost:
+    /// every DATA message was confirmed.
+    pub ended_data_unconfirmed: u64,
+    pub ended_control_unconfirmed: u64,
+}
+
+impl Counters {
+    /// Add another connection's
+    #[cfg_attr(not(all(target_os = "linux", feature = "verbs")), allow(dead_code))]
+    pub(crate) fn add(&mut self, other: &Counters) {
+        // By name, so that a new counter can't be forgotten
+        let Counters {
+            data_sent,
+            data_received,
+            credit_sent,
+            credit_received,
+            end_sent,
+            end_received,
+            bytes_sent,
+            bytes_received,
+            credits_sent,
+            credits_received,
+            writes,
+            writes_joined,
+            writes_refused,
+            peer_slots_used_max,
+            own_slots_used_max,
+            ended_data_unconfirmed,
+            ended_control_unconfirmed,
+        } = other;
+        self.data_sent += data_sent;
+        self.data_received += data_received;
+        self.credit_sent += credit_sent;
+        self.credit_received += credit_received;
+        self.end_sent += end_sent;
+        self.end_received += end_received;
+        self.bytes_sent += bytes_sent;
+        self.bytes_received += bytes_received;
+        self.credits_sent += credits_sent;
+        self.credits_received += credits_received;
+        self.writes += writes;
+        self.writes_joined += writes_joined;
+        self.writes_refused += writes_refused;
+        self.peer_slots_used_max = self.peer_slots_used_max.max(*peer_slots_used_max);
+        self.own_slots_used_max = self.own_slots_used_max.max(*own_slots_used_max);
+        self.ended_data_unconfirmed += ended_data_unconfirmed;
+        self.ended_control_unconfirmed += ended_control_unconfirmed;
+    }
 }
 
 /// How far a connection is
@@ -365,6 +442,33 @@ pub struct ConnInfo {
     pub end_received: bool,
 }
 
+impl ConnInfo {
+    /// Of a connection that isn't open yet, or never was
+    #[cfg_attr(not(all(target_os = "linux", feature = "verbs")), allow(dead_code))]
+    pub(crate) fn without_stream(failure: Option<Failure>, shut_down: bool) -> Self {
+        Self {
+            phase: if failure.is_some() {
+                Phase::Broken
+            } else {
+                Phase::Connecting
+            },
+            failure,
+            counters: Counters::default(),
+            peer_slots: 0,
+            peer_max_message: 0,
+            free_slots: 0,
+            credits_owed: 0,
+            sends_in_flight: 0,
+            waiting_bytes: 0,
+            unread_bytes: 0,
+            unread_messages: 0,
+            shut_down,
+            end_sent: false,
+            end_received: false,
+        }
+    }
+}
+
 /// The state of a context, by [`Context::totals`](crate::Context::totals)
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContextInfo {
@@ -374,13 +478,18 @@ pub struct ContextInfo {
     pub open: u32,
     pub closing: u32,
     /// Connections since the start: by `connect`, from listeners, refused
-    /// for want of a place, refused for their hello or device, and broken
-    /// (failed connects included, aborted ones not)
+    /// for want of a place, refused for their hello, device or
+    /// `rnr_retry_count`, and broken (failed connects included, aborted ones
+    /// not)
     pub connected: u64,
     pub accepted: u64,
     pub refused_full: u64,
     pub refused_hello: u64,
     pub broken: u64,
+    /// Handshakes with clients of a listener that never got complete, so that
+    /// no event has named them, and what was wrong with the last one
+    pub handshakes_failed: u64,
+    pub last_handshake_failure: Option<String>,
     /// Closes that were cut off: by `close_timeout`, or because the
     /// connection broke before both sides had ended. The last one's story.
     pub closes_cut: u64,
@@ -426,8 +535,10 @@ impl fmt::Display for Rule {
         f.write_str(match self {
             Rule::UnknownType => "unknown message type",
             Rule::UnknownFlags => "unknown flags",
-            Rule::EmptyCredit => "a CREDIT without credits",
+            Rule::ImmediateData => "a message with immediate data",
             Rule::Length => "a length that doesn't match the message",
+            Rule::TooLong => "a message longer than this side's max_message",
+            Rule::SmallCredit => "a CREDIT with less than half of the sender's slots",
             Rule::TooManyData => "more DATA than slots",
             Rule::DataAfterEnd => "DATA after END",
             Rule::SecondEnd => "a second END",

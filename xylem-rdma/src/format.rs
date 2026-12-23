@@ -101,9 +101,6 @@ impl Header {
         if length != received - HEADER_BYTES || (length > 0) != (kind == Kind::Data) {
             return Err(Rule::Length);
         }
-        if kind == Kind::Credit && credits == 0 {
-            return Err(Rule::EmptyCredit);
-        }
         Ok(Self { kind, credits, length })
     }
 }
@@ -160,7 +157,6 @@ mod tests {
             ([0, 0, 0, 0, 0, 0, 0, 0], 8, Err(Rule::UnknownType)),
             ([4, 0, 0, 0, 0, 0, 0, 0], 8, Err(Rule::UnknownType)),
             ([1, 1, 0, 0, 0, 0, 0, 1], 9, Err(Rule::UnknownFlags)),
-            ([2, 0, 0, 0, 0, 0, 0, 0], 8, Err(Rule::EmptyCredit)),
             // DATA without a byte, CREDIT and END with one
             ([1, 0, 0, 0, 0, 0, 0, 0], 8, Err(Rule::Length)),
             ([2, 0, 0, 1, 0, 0, 0, 1], 9, Err(Rule::Length)),

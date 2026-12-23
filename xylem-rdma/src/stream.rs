@@ -43,6 +43,15 @@ pub struct SendBuf(pub u32);
 #[derive(Debug, Default)]
 pub struct Returns(Vec<RecvBuf>);
 
+/// A message in a receive buffer
+#[derive(Clone, Copy, Debug)]
+pub struct Arrived {
+    /// Its first bytes; meaningless beyond `bytes`
+    pub header: [u8; HEADER_BYTES as usize],
+    pub bytes: u32,
+    pub immediate: bool,
+}
+
 /// Proof that every buffer that was in [`Returns`] is posted again. It borrows
 /// them, so nothing can be added while it is in use.
 #[derive(Debug)]
@@ -208,6 +217,9 @@ pub struct Stream {
     bytes_discarded: u64,
     bytes_unsent: u64,
     bytes_unconfirmed: u64,
+    /// Whether DATA, or CREDIT or END, failed or never completed
+    data_unconfirmed: bool,
+    control_unconfirmed: bool,
 }
 
 impl Stream {
@@ -239,35 +251,37 @@ impl Stream {
             bytes_discarded: 0,
             bytes_unsent: 0,
             bytes_unconfirmed: 0,
+            data_unconfirmed: false,
+            control_unconfirmed: false,
         }
     }
 
-    /// A message of `received` bytes arrived in `buffer`, `header` at its
-    /// front. An error is the rule the peer broke; the connection must then
-    /// be brought down.
+    /// A message arrived in `buffer`. An error is the rule the peer broke; the
+    /// connection must then be brought down.
     ///
     /// Call [`Self::posted`] afterwards; one call is enough for a batch of
     /// messages, and nothing they bring is used before it.
     pub fn receive(
         &mut self,
         buffer: RecvBuf,
-        header: [u8; HEADER_BYTES as usize],
-        received: u32,
+        arrived: Arrived,
         returns: &mut Returns,
     ) -> Result<(), Rule> {
         if self.violated {
             returns.push(buffer);
             return Ok(());
         }
-        let checked = Header::decode(header, received).and_then(|header| {
+        let checked = Header::decode(arrived.header, arrived.bytes).and_then(|header| {
+            if arrived.immediate {
+                return Err(Rule::ImmediateData);
+            }
             self.check(header)?;
             Ok(header)
         });
         let header = match checked {
             Ok(header) => header,
             Err(rule) => {
-                self.violated = true;
-                self.stopped = true;
+                self.violate();
                 returns.push(buffer);
                 return Err(rule);
             }
@@ -308,6 +322,19 @@ impl Stream {
         Ok(())
     }
 
+    /// The peer broke a rule: nothing it sends counts from here on. For what
+    /// the device reports instead of a message.
+    pub fn violate(&mut self) {
+        self.violated = true;
+        self.stopped = true;
+    }
+
+    /// Whether any message has arrived
+    pub fn has_received(&self) -> bool {
+        let Counters { data_received, credit_received, .. } = self.counters;
+        data_received + credit_received > 0 || self.end_received || self.violated
+    }
+
     fn check(&self, header: Header) -> Result<(), Rule> {
         match header.kind {
             Kind::Data if self.end_received => return Err(Rule::DataAfterEnd),
@@ -315,6 +342,11 @@ impl Stream {
                 return Err(Rule::TooManyData)
             }
             Kind::End if self.end_received => return Err(Rule::SecondEnd),
+            // The 2 buffers for CREDIT are enough only if none comes early.
+            // The credits are for the peer's slots, so its own number counts.
+            Kind::Credit if header.credits < self.peer.slots.div_ceil(2) => {
+                return Err(Rule::SmallCredit)
+            }
             _ => {}
         }
         if header.credits > self.peer.slots - self.free_slots - self.unposted_credits {
@@ -356,8 +388,12 @@ impl Stream {
 
     /// The oldest unconfirmed message failed: it may have arrived or not
     pub fn send_failed(&mut self) {
-        if let Some((_, bytes)) = self.in_flight.front() {
+        if let Some((kind, bytes)) = self.in_flight.front() {
             self.bytes_unconfirmed += u64::from(*bytes);
+            match kind {
+                Kind::Data => self.data_unconfirmed = true,
+                Kind::Credit | Kind::End => self.control_unconfirmed = true,
+            }
         }
         self.sent();
     }
@@ -528,11 +564,6 @@ impl Stream {
         !self.unread.is_empty() || self.end_received || self.failure.is_some()
     }
 
-    /// Whether the peer's bytes were all read and only its end is left
-    pub fn at_end(&self) -> bool {
-        self.unread.is_empty()
-    }
-
     /// End this side's stream after the waiting bytes
     pub fn shutdown(&mut self, wire: &mut impl Wire) {
         self.shut = true;
@@ -562,9 +593,10 @@ impl Stream {
     /// Both sides have sent END. A disconnect is in order from here on, and a
     /// CREDIT that can't be delivered is no error.
     ///
-    /// The peer disconnects only after this side's END has arrived. Its
-    /// confirmation can still get lost, so it isn't asked for: DATA without
-    /// one is counted in `bytes_unconfirmed`.
+    /// A peer that isn't in a hurry disconnects only after this side's END has
+    /// arrived. The confirmation can still get lost, so it isn't asked for. But
+    /// a peer that gave up waiting looks the same from here, and then DATA may
+    /// be lost: [`Self::gone`] counts ends with unconfirmed DATA apart.
     pub fn both_ended(&self) -> bool {
         self.end_received && self.end_sent
     }
@@ -577,15 +609,19 @@ impl Stream {
 
     /// The connection is gone, and everything that had arrived before was
     /// given to [`Self::receive`]. Whatever the reason, it is no failure if
-    /// both sides had ended.
+    /// both sides had ended, unless the peer broke a rule.
     pub fn gone(&mut self, _: Drained, failure: Failure, wire: &mut impl Wire) {
         self.gone = true;
         self.stopped = true;
-        if !self.both_ended() {
-            self.failure = Some(failure);
-        }
         while !self.in_flight.is_empty() {
             self.send_failed();
+        }
+        if !self.both_ended() || self.violated {
+            self.failure = Some(failure);
+        } else if self.data_unconfirmed {
+            self.counters.ended_data_unconfirmed = 1;
+        } else if self.control_unconfirmed {
+            self.counters.ended_control_unconfirmed = 1;
         }
         self.bytes_unsent += std::mem::take(&mut self.waiting_bytes) as u64;
         for waiting in self.waiting.drain(..) {
@@ -595,6 +631,10 @@ impl Stream {
 
     pub fn failure(&self) -> Option<&Failure> {
         self.failure.as_ref()
+    }
+
+    pub fn unread_messages(&self) -> u32 {
+        self.unread.len() as u32
     }
 
     pub fn counters(&self) -> &Counters {
@@ -623,7 +663,7 @@ impl Stream {
             sends_in_flight: self.data_in_flight,
             waiting_bytes: self.waiting_bytes as u64,
             unread_bytes: self.unread_bytes,
-            unread_messages: self.unread.len() as u32,
+            unread_messages: self.unread_messages(),
             shut_down: self.shut,
             end_sent: self.end_sent,
             end_received: self.end_received,

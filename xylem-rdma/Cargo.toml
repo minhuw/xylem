@@ -12,5 +12,17 @@ description = "Byte streams over RDMA SEND and RECV, with one completion queue p
 # workspace in here
 [dependencies]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true, optional = true }
+
+[features]
+# The engine itself (Linux only, a no-op elsewhere; needs rdma-core's
+# libibverbs and librdmacm). Without it only the protocol core is built.
+verbs = ["dep:libc", "dep:cc", "dep:pkg-config"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }
+
 [lints]
 workspace = true

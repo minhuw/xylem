@@ -18,6 +18,17 @@ struct Message {
     payload: Vec<u8>,
 }
 
+impl Message {
+    fn arrived(&self) -> Arrived {
+        let bytes = HEADER_BYTES + self.payload.len() as u32;
+        Arrived {
+            header: self.header.encode(),
+            bytes,
+            immediate: false,
+        }
+    }
+}
+
 /// One side's buffers, and the messages it sent that the peer has not
 /// processed yet: on the wire, or in the peer's completion queue
 #[derive(Clone, Debug, Default)]
@@ -153,10 +164,8 @@ impl Pair {
             let buffer = memory.posted.pop().expect("a buffer for every message");
             memory.receive[buffer as usize][..message.payload.len()]
                 .copy_from_slice(&message.payload);
-            let received = HEADER_BYTES + message.payload.len() as u32;
-            stream
-                .receive(RecvBuf(buffer), message.header.encode(), received, &mut returns)
-                .expect("no rule broken");
+            let arrived = message.arrived();
+            stream.receive(RecvBuf(buffer), arrived, &mut returns).expect("no rule broken");
         }
         let Side { stream, memory, .. } = &mut self.0[side];
         post(stream, memory, &mut returns);
@@ -577,8 +586,8 @@ fn inject(pair: &mut Pair, messages: &[Message]) -> Result<(), Rule> {
     for message in messages {
         let buffer = memory.posted.pop().unwrap();
         memory.receive[buffer as usize][..message.payload.len()].copy_from_slice(&message.payload);
-        let received = HEADER_BYTES + message.payload.len() as u32;
-        let next = stream.receive(RecvBuf(buffer), message.header.encode(), received, &mut returns);
+        let arrived = message.arrived();
+        let next = stream.receive(RecvBuf(buffer), arrived, &mut returns);
         result = result.and(next);
     }
     post(stream, memory, &mut returns);
@@ -595,7 +604,7 @@ fn each_broken_rule_is_named_and_keeps_what_came_before() {
         (vec![data(0, 1), data(1, 1)], Rule::TooManyCredits),
         (vec![data(0, 1), control(Kind::Credit, 1)], Rule::TooManyCredits),
         (vec![data(0, 1), control(Kind::End, 1)], Rule::TooManyCredits),
-        (vec![data(0, 1), control(Kind::Credit, 0)], Rule::EmptyCredit),
+        (vec![data(0, 1), control(Kind::Credit, 0)], Rule::SmallCredit),
         (vec![data(0, 1), control(Kind::Data, 0)], Rule::Length),
     ] {
         let mut pair = Pair::new(&setup(2, 0));
@@ -640,6 +649,41 @@ fn credits_in_one_batch_are_added_up_before_they_are_checked() {
     pair.write(0, 1);
     let twice = [control(Kind::Credit, 1), control(Kind::Credit, 1)];
     assert_eq!(inject(&mut pair, &twice), Err(Rule::TooManyCredits));
+}
+
+/// Half of the PEER's slots, rounded up, not of this side's
+#[test]
+fn a_credit_message_needs_half_of_the_senders_slots() {
+    for (peer_slots, credits, good) in [
+        (5, 2, false),
+        (5, 3, true),
+        (4, 1, false),
+        (4, 2, true),
+        (1, 0, false),
+        (1, 1, true),
+    ] {
+        let slots = [64, peer_slots];
+        let mut pair = Pair::new(&Setup { slots, ..setup(1, 0) });
+        for _ in 0..peer_slots {
+            pair.write(0, 1);
+        }
+        let result = inject(&mut pair, &[control(Kind::Credit, credits)]);
+        assert_eq!(result, if good { Ok(()) } else { Err(Rule::SmallCredit) }, "{peer_slots}");
+        // DATA and END may carry fewer, or none
+        assert_eq!(inject(&mut pair, &[data(0, 1)]), Ok(()));
+    }
+}
+
+#[test]
+fn immediate_data_breaks_a_rule() {
+    let mut pair = Pair::new(&setup(2, 0));
+    let Side { stream, memory, .. } = &mut pair.0[0];
+    let mut returns = Returns::default();
+    let arrived = Arrived { immediate: true, ..data(0, 1).arrived() };
+    let buffer = RecvBuf(memory.posted.pop().unwrap());
+    assert_eq!(stream.receive(buffer, arrived, &mut returns), Err(Rule::ImmediateData));
+    post(stream, memory, &mut returns);
+    assert!(stream.has_received() && !stream.readable());
 }
 
 /// The last answer, END and a disconnect at once: everything is read first,
@@ -689,6 +733,69 @@ fn a_credit_that_cannot_be_delivered_after_both_ends_is_no_failure() {
     assert_eq!(stream.failure(), None);
     assert_eq!(stream.lost(), [0, 0, 0]);
     assert_eq!(pair.read(0, 1), Some(Received::End));
+}
+
+/// Both sides have sent END, and the connection goes before the peer's device
+/// has confirmed everything: in order, but unconfirmed DATA is told apart
+#[test]
+fn ends_without_confirmation_are_of_two_kinds() {
+    // Side 0 sends DATA, then END; how many of them were confirmed, whether
+    // the device failed the others or they never completed, and what counts
+    for (confirmed, flushed, kinds, bytes) in [
+        (0, false, [1, 0], 10),
+        (0, true, [1, 0], 10),
+        (1, false, [0, 1], 0),
+        (1, true, [0, 1], 0),
+        (2, false, [0, 0], 0),
+    ] {
+        let mut pair = Pair::new(&setup(2, 0));
+        pair.write(0, 10);
+        pair.shutdown(0);
+        pair.shutdown(1);
+        pair.process(0, 1);
+        for _ in 0..confirmed {
+            pair.confirm(0);
+        }
+        let Side { stream, memory, .. } = &mut pair.0[0];
+        assert!(stream.both_ended());
+        assert_eq!(stream.finished(), confirmed == 2);
+        for _ in 0..if flushed { 2 - confirmed } else { 0 } {
+            stream.send_failed();
+        }
+        stream.gone(Drain::give_up(), failure(Cause::NotAnswering), memory);
+        assert_eq!(stream.failure(), None, "in order all the same");
+        let counters = stream.counters();
+        let counted = [counters.ended_data_unconfirmed, counters.ended_control_unconfirmed];
+        assert_eq!((counted, stream.lost()[1]), (kinds, bytes), "{confirmed} {flushed}");
+        assert_eq!(pair.read(0, 1), Some(Received::End));
+        assert_eq!(pair.read(0, 1), Some(Received::End), "again");
+    }
+}
+
+/// Without the peer's END it is a failure, and counts as nothing else
+#[test]
+fn a_break_before_both_ends_is_no_end_without_confirmation() {
+    let mut pair = Pair::new(&setup(2, 0));
+    pair.write(0, 10);
+    pair.shutdown(0);
+    let Side { stream, memory, .. } = &mut pair.0[0];
+    stream.gone(Drain::give_up(), failure(Cause::Disconnected), memory);
+    assert!(stream.failure().is_some());
+    let counters = stream.counters();
+    assert_eq!((counters.ended_data_unconfirmed, counters.ended_control_unconfirmed), (0, 0));
+    assert_eq!(stream.lost(), [0, 10, 0]);
+}
+
+/// A rule broken after both ends is still named
+#[test]
+fn a_broken_rule_is_a_failure_after_both_ends_too() {
+    let mut pair = Pair::new(&setup(2, 0));
+    pair.shutdown(0);
+    assert_eq!(inject(&mut pair, &[control(Kind::End, 0), data(0, 1)]), Err(Rule::DataAfterEnd));
+    let Side { stream, memory, .. } = &mut pair.0[0];
+    assert!(stream.both_ended());
+    stream.gone(Drain::give_up(), failure(Cause::Violation(Rule::DataAfterEnd)), memory);
+    assert_eq!(stream.failure().unwrap().cause, Cause::Violation(Rule::DataAfterEnd));
 }
 
 #[test]

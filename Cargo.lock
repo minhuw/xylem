@@ -1881,6 +1881,11 @@ dependencies = [
 [[package]]
 name = "xylem-rdma"
 version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+]
 
 [[package]]
 name = "xylem-transport"
