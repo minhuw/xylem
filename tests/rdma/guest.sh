@@ -234,8 +234,11 @@ load_cases() {
     done
 }
 
+# netem add|change LOSS: both sides in one call, since a busy VM can take
+# seconds to start a program
 netem() {
-    for i in veth0 veth1; do tc qdisc $1 dev $i root netem loss $2 || die "netem $*"; done
+    printf 'qdisc %s dev %s root netem loss %s\n' $1 veth0 $2 $1 veth1 $2 | tc -batch - ||
+        die "netem $*"
 }
 netem_off() {
     for i in veth0 veth1; do tc qdisc del dev $i root || die "netem off"; done
@@ -319,13 +322,18 @@ case_d() {
     netem add 0%
     start_xylem redis "$(poisson 1000)" 64 6s 10s "$LATE_OK" "$UNSENT_OK"
     sleep 4
+    before=$(milliseconds)
     netem change 100%
+    vanished=$(milliseconds)
+    echo "== $name: gone $((vanished - started)) ms after the start, set within $((vanished - before)) ms"
     wait_xylem
     netem_off
     broken
     expect "every open request failed" '.global.requests | .failed >= 32 and .timed_out == 0
         and .sent == .completed + .failed'
-    expect_within 16000
+    # From the outage on: 6 s to notice it, 2 s for closing and 4 s to spare
+    took=$((started + took - vanished))
+    expect_within 12000
 }
 
 case_e() {
