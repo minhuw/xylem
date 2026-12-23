@@ -1337,6 +1337,8 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
                 ("tx_slow_queue_busy", stats.tx_slow_queue_busy),
                 ("tx_ring_would_block", stats.tx_ring_would_block),
                 ("tx_retx_ring_full", stats.tx_retx_ring_full),
+                // Every frame the backend refused, on the general path too
+                ("backend_backpressure", stack.backend_backpressure),
             ]
             .into(),
             drops: stack.drops.iter().map(|(reason, count)| (reason.name(), count)).collect(),
@@ -3966,6 +3968,10 @@ mod tests {
             assert!(ready.is_empty(), "{ready:?}");
         }
         assert!(group.network().stack_counters().backend_backpressure > pushed_back);
+        assert_eq!(
+            group.ntcp_counters().unwrap().native_fallbacks["backend_backpressure"],
+            group.network().stack_counters().backend_backpressure
+        );
 
         // Once the backend takes packets again, the held "pong" leaves and
         // its echo comes back
@@ -4491,6 +4497,7 @@ mod tests {
             "tx_slow_queue_busy",
             "tx_ring_would_block",
             "tx_retx_ring_full",
+            "backend_backpressure",
         ] {
             assert_eq!(counts[key], "0");
         }
