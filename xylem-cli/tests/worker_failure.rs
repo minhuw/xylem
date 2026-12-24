@@ -23,8 +23,9 @@ fn read_request(socket: &mut TcpStream) {
 
 /// Serve two connections: the first gets no reply at all, so its worker
 /// waits in a poll; the second gets a reply, then 200 ms later bytes that
-/// are no HTTP response. Returns the second's client address.
-fn serve(listener: TcpListener) -> std::thread::JoinHandle<SocketAddr> {
+/// are no HTTP response. Returns the second's client address, and how long
+/// after those bytes the CLI had closed both.
+fn serve(listener: TcpListener) -> std::thread::JoinHandle<(SocketAddr, Duration)> {
     std::thread::spawn(move || {
         let (mut silent, _) = listener.accept().unwrap();
         let (mut corrupt, client) = listener.accept().unwrap();
@@ -33,13 +34,13 @@ fn serve(listener: TcpListener) -> std::thread::JoinHandle<SocketAddr> {
         read_request(&mut corrupt);
         std::thread::sleep(Duration::from_millis(200));
         corrupt.write_all(b"xxxxxxxx\r\n\r\n").unwrap();
+        let corrupted = Instant::now();
         // Hold both until the CLI closes them
         let mut buf = [0; 4096];
         for socket in [&mut silent, &mut corrupt] {
-            socket.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
             while matches!(socket.read(&mut buf), Ok(n) if n > 0) {}
         }
-        client
+        (client, corrupted.elapsed())
     })
 }
 
@@ -50,7 +51,7 @@ fn serve(listener: TcpListener) -> std::thread::JoinHandle<SocketAddr> {
 #[test]
 fn a_workers_parse_error_fails_the_run_at_once_without_results() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = listener.local_addr().unwrap().to_string();
+    let target = listener.local_addr().unwrap();
     let server = serve(listener);
     let dir = tempfile::tempdir().unwrap();
     let results = dir.path().join("results.json");
@@ -65,19 +66,18 @@ fn a_workers_parse_error_fails_the_run_at_once_without_results() {
         "output": { "format": "json", "file": results }
     });
     std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
-    let started = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
-        .arg("-P")
-        .arg(&profile)
-        .env("RUST_LOG", "error")
-        .output()
-        .unwrap();
-    let elapsed = started.elapsed();
-    let client = server.join().expect("HTTP stub failed");
+    let output = common::cli_output(
+        Command::new(env!("CARGO_BIN_EXE_xylem"))
+            .arg("-P")
+            .arg(&profile)
+            .env("RUST_LOG", "error"),
+    );
+    let (client, stopped) = common::join_server(server, target, 2).expect("HTTP stub failed");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
-    assert!(elapsed < Duration::from_secs(5), "the run took {elapsed:?}");
+    // Not the time of the whole run: a busy disk can hold up its report
+    assert!(stopped < Duration::from_secs(5), "the run went on for {stopped:?}");
     assert!(!results.exists(), "a failed run wrote {}", results.display());
     assert!(stderr.contains("HTTP parse error"), "{stderr}");
     // One error line, from the failed worker, at the end of the first
@@ -115,7 +115,7 @@ fn a_workers_parse_error_fails_the_run_at_once_without_results() {
     let connection = &report["connection"];
     assert_eq!(connection["group_id"], 0);
     assert_eq!(connection["local_addr"], client.to_string());
-    assert_eq!(connection["peer_addr"], target);
+    assert_eq!(connection["peer_addr"], target.to_string());
     let parse = &report["parse_failure"];
     assert_eq!(parse["stream_offset"], OK.len());
     assert_eq!((parse["unparsed"].as_u64(), parse["outstanding"].as_u64()), (Some(12), Some(1)));

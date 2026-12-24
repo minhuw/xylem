@@ -161,22 +161,12 @@ fn real_cli_http_honors_body_size_and_host_fallback() {
     }
 }
 
+/// Answer the requests of one connection until it closes, and return how many.
+/// Join it with [`common::join_server`].
 fn serve_http_requests(listener: std::net::TcpListener) -> std::thread::JoinHandle<usize> {
     use std::io::{Read, Write};
-    use std::time::{Duration, Instant};
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "CLI did not connect");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("accept: {error}"),
-            }
-        };
-        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
         let mut pending = Vec::new();
         let mut buf = [0; 4096];
         let mut replies = 0;
@@ -212,9 +202,8 @@ fn real_cli_heterogeneous_worker_sampling_uses_experiment_wide_fallback() {
         let mut groups = Vec::new();
         for (index, policy) in policies.iter().enumerate() {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let target = listener.local_addr().unwrap().to_string();
-            listener.set_nonblocking(true).unwrap();
-            servers.push(serve_http_requests(listener));
+            let target = listener.local_addr().unwrap();
+            servers.push((serve_http_requests(listener), target));
             groups.push(serde_json::json!({
                 "name": format!("group-{index}"), "threads": [cpus[index]],
                 "connections_per_thread": 1, "max_pending_per_connection": 1,
@@ -232,19 +221,20 @@ fn real_cli_heterogeneous_worker_sampling_uses_experiment_wide_fallback() {
             "output": { "format": "json", "file": results }
         });
         std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
-            .arg("-P")
-            .arg(profile)
-            .output()
-            .unwrap();
-        for server in servers {
-            assert!(server.join().unwrap() > 0, "each worker must complete requests");
-        }
+        let output =
+            common::cli_output(Command::new(env!("CARGO_BIN_EXE_xylem")).arg("-P").arg(profile));
+        // An invalid run gives its reason on stdout
         assert!(
             output.status.success(),
-            "CLI failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "CLI failed ({}): {}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
         );
+        for (server, target) in servers {
+            let replies = common::join_server(server, target, 1).unwrap();
+            assert!(replies > 0, "each worker must complete requests");
+        }
         let result: serde_json::Value =
             serde_json::from_slice(&std::fs::read(results).unwrap()).unwrap();
         let groups = result["traffic_groups"].as_array().unwrap();

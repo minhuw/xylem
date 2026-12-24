@@ -1080,8 +1080,6 @@ fn file_formats_fail_after_the_summary_when_the_directory_is_missing() {
 }
 
 fn echo_socket(mut socket: std::net::TcpStream, first_delay: Duration) {
-    socket.set_nonblocking(false).unwrap();
-    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut buf = [0; 4096];
     let mut delayed = first_delay.is_zero();
     loop {
@@ -1102,26 +1100,17 @@ fn echo_socket(mut socket: std::net::TcpStream, first_delay: Duration) {
 }
 
 /// Echo every byte of `connections` accepted connections back, sleeping
-/// `first_delay` before answering each connection's first read.
+/// `first_delay` before answering each connection's first read. Join it with
+/// [`common::join_server`].
 fn serve_echo_connections(
     listener: TcpListener,
     connections: usize,
     first_delay: Duration,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
         let mut handles = Vec::with_capacity(connections);
         for _ in 0..connections {
-            let socket = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "CLI did not connect");
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("accept: {error}"),
-                }
-            };
+            let (socket, _) = listener.accept().unwrap();
             handles.push(std::thread::spawn(move || echo_socket(socket, first_delay)));
         }
         for handle in handles {
@@ -1133,8 +1122,7 @@ fn serve_echo_connections(
 #[test]
 fn open_loop_json_exports_per_worker_send_lag() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = listener.local_addr().unwrap().to_string();
-    listener.set_nonblocking(true).unwrap();
+    let target = listener.local_addr().unwrap();
     let server = serve_echo_connections(listener, 2, Duration::from_millis(5));
 
     let dir = tempfile::tempdir().unwrap();
@@ -1161,13 +1149,13 @@ fn open_loop_json_exports_per_worker_send_lag() {
     });
     std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
-        .arg("-P")
-        .arg(&profile)
-        .env("RUST_LOG", "off")
-        .output()
-        .unwrap();
-    if server.join().is_err() {
+    let output = common::cli_output(
+        Command::new(env!("CARGO_BIN_EXE_xylem"))
+            .arg("-P")
+            .arg(&profile)
+            .env("RUST_LOG", "off"),
+    );
+    if common::join_server(server, target, 2).is_err() {
         panic!("echo server failed; CLI stderr: {}", String::from_utf8_lossy(&output.stderr));
     }
     assert_success(&output);
