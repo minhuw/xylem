@@ -11,24 +11,11 @@ fn cli_requests(protocol: &str, config: serde_json::Value) -> (String, Vec<Vec<u
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::process::Command;
-    use std::time::Duration;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = listener.local_addr().unwrap().to_string();
+    let target = listener.local_addr().unwrap();
     let is_redis = protocol == "redis";
-    listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(std::time::Instant::now() < deadline, "CLI did not connect");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("accept: {error}"),
-            }
-        };
-        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
         let mut parser = RedisProtocol::from_config(&RedisConfig::default(), None).unwrap();
         let mut pending = Vec::new();
         let mut requests = Vec::new();
@@ -105,19 +92,16 @@ fn cli_requests(protocol: &str, config: serde_json::Value) -> (String, Vec<Vec<u
     }
     omit_nulls(&mut profile_value);
     std::fs::write(&profile, toml::to_string(&profile_value).unwrap()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
-        .arg("-P")
-        .arg(&profile)
-        .output()
-        .unwrap();
+    let output =
+        common::cli_output(Command::new(env!("CARGO_BIN_EXE_xylem")).arg("-P").arg(&profile));
     assert!(
         output.status.success(),
         "CLI failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let requests = server.join().unwrap();
+    let requests = common::join_server(server, target, 1).unwrap();
     assert!(requests.len() > 2, "expected multiple completed CLI requests");
-    (target, requests)
+    (target.to_string(), requests)
 }
 
 #[test]

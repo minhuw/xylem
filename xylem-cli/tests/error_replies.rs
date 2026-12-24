@@ -3,27 +3,15 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Output};
-use std::time::{Duration, Instant};
 
 mod common;
 
 /// Answer the HTTP requests of one keep-alive connection, every third with a
-/// 503 and the others with a 200. Returns how many requests it answered.
+/// 503 and the others with a 200. Returns how many requests it answered. Join
+/// it with [`common::join_server`].
 fn serve_http(listener: TcpListener) -> std::thread::JoinHandle<u64> {
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "CLI did not connect");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("accept: {error}"),
-            }
-        };
-        socket.set_nonblocking(false).unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
         let (mut pending, mut buf, mut answered) = (Vec::new(), [0; 4096], 0);
         loop {
             let n = match socket.read(&mut buf) {
@@ -55,8 +43,7 @@ fn serve_http(listener: TcpListener) -> std::thread::JoinHandle<u64> {
 /// to `dir`. Returns the process output and the requests the stub answered.
 fn run_cli(on_error: &str, dir: &std::path::Path) -> (Output, u64) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = listener.local_addr().unwrap().to_string();
-    listener.set_nonblocking(true).unwrap();
+    let target = listener.local_addr().unwrap();
     let server = serve_http(listener);
     let profile = dir.join("profile.toml");
     let config = serde_json::json!({
@@ -69,13 +56,13 @@ fn run_cli(on_error: &str, dir: &std::path::Path) -> (Output, u64) {
         "output": { "format": "json", "file": dir.join("results.json") }
     });
     std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
-        .arg("-P")
-        .arg(&profile)
-        .env("RUST_LOG", "off")
-        .output()
-        .unwrap();
-    let answered = server.join().expect("HTTP stub failed");
+    let output = common::cli_output(
+        Command::new(env!("CARGO_BIN_EXE_xylem"))
+            .arg("-P")
+            .arg(&profile)
+            .env("RUST_LOG", "off"),
+    );
+    let answered = common::join_server(server, target, 1).expect("HTTP stub failed");
     (output, answered)
 }
 

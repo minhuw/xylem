@@ -4,27 +4,15 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod common;
 
 /// Answer every 16-byte xylem-echo request of one connection with itself,
-/// after `delay`
+/// after `delay`. Join it with [`common::join_server`].
 fn serve_echo(listener: TcpListener, delay: Duration) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "CLI did not connect");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("accept: {error}"),
-            }
-        };
-        socket.set_nonblocking(false).unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
         let mut request = [0; 16];
         while socket.read_exact(&mut request).is_ok() {
             std::thread::sleep(delay);
@@ -59,12 +47,12 @@ fn write_profile(
 }
 
 fn run_profile(profile: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_xylem"))
-        .arg("-P")
-        .arg(profile)
-        .env("RUST_LOG", "off")
-        .output()
-        .unwrap()
+    common::cli_output(
+        Command::new(env!("CARGO_BIN_EXE_xylem"))
+            .arg("-P")
+            .arg(profile)
+            .env("RUST_LOG", "off"),
+    )
 }
 
 /// Run a profile against an echo server that answers after `delay`.
@@ -75,13 +63,12 @@ fn run_against_echo(
     thresholds: serde_json::Value,
 ) -> (Output, serde_json::Value) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = listener.local_addr().unwrap().to_string();
-    listener.set_nonblocking(true).unwrap();
+    let target = listener.local_addr().unwrap();
     let server = serve_echo(listener, delay);
     let dir = tempfile::tempdir().unwrap();
-    let profile = write_profile(dir.path(), &target, traffic_policy, thresholds);
+    let profile = write_profile(dir.path(), &target.to_string(), traffic_policy, thresholds);
     let output = run_profile(&profile);
-    if server.join().is_err() {
+    if common::join_server(server, target, 1).is_err() {
         panic!("echo server failed; CLI stderr: {}", String::from_utf8_lossy(&output.stderr));
     }
     // Both result files are written whatever the verdict

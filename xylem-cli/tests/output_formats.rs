@@ -4,51 +4,18 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod common;
 
 const DESCRIPTION: &str = "Output format characterization";
 
-/// Echo every byte of one connection back. The xylem-echo protocol accepts its
-/// own 16-byte request as the response.
-fn serve_echo(listener: TcpListener) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "CLI did not connect");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("accept: {error}"),
-            }
-        };
-        socket.set_nonblocking(false).unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut buf = [0; 4096];
-        loop {
-            let n = match socket.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
-                Err(error) => panic!("read: {error}"),
-            };
-            if socket.write_all(&buf[..n]).is_err() {
-                break;
-            }
-        }
-    })
-}
-
 /// Run a one-second closed-loop echo profile that writes `format` output to
 /// `file`. Returns the process output and the echo server address.
 fn run_cli(format: &str, file: &Path) -> (Output, String) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = listener.local_addr().unwrap().to_string();
-    listener.set_nonblocking(true).unwrap();
-    let server = serve_echo(listener);
+    let target = listener.local_addr().unwrap();
+    let server = serve_echo_connections(listener, 1, Duration::ZERO);
     let profile_dir = tempfile::tempdir().unwrap();
     let profile = profile_dir.path().join("profile.toml");
     let config = serde_json::json!({
@@ -64,16 +31,16 @@ fn run_cli(format: &str, file: &Path) -> (Output, String) {
     });
     std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
     // Logging is off so stdout holds only the summary and the written-file lines.
-    let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
-        .arg("-P")
-        .arg(&profile)
-        .env("RUST_LOG", "off")
-        .output()
-        .unwrap();
-    if server.join().is_err() {
+    let output = common::cli_output(
+        Command::new(env!("CARGO_BIN_EXE_xylem"))
+            .arg("-P")
+            .arg(&profile)
+            .env("RUST_LOG", "off"),
+    );
+    if common::join_server(server, target, 1).is_err() {
         panic!("echo server failed; CLI stderr: {}", String::from_utf8_lossy(&output.stderr));
     }
-    (output, target)
+    (output, target.to_string())
 }
 
 fn assert_success(output: &Output) {
@@ -1099,7 +1066,8 @@ fn echo_socket(mut socket: std::net::TcpStream, first_delay: Duration) {
     }
 }
 
-/// Echo every byte of `connections` accepted connections back, sleeping
+/// Echo every byte of `connections` accepted connections back: the xylem-echo
+/// protocol accepts its own 16-byte request as the response. Sleeps
 /// `first_delay` before answering each connection's first read. Join it with
 /// [`common::join_server`].
 fn serve_echo_connections(

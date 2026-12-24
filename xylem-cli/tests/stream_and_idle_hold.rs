@@ -12,26 +12,6 @@ use xylem_protocols::{check_stream_pattern, fill_stream_pattern};
 
 mod common;
 
-fn accept_one(listener: &TcpListener) -> std::net::TcpStream {
-    listener.set_nonblocking(true).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false).unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
-                return stream;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(Instant::now() < deadline, "xylem client did not connect in time");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => panic!("accept failed: {e}"),
-        }
-    }
-}
-
 type SinkOutcome = (u64, Option<(u64, u8, u8)>);
 
 /// Spawn a TCP sink server that reads until EOF, verifies every byte from
@@ -42,7 +22,7 @@ fn spawn_verifying_sink_server(
     seed: u64,
 ) -> std::thread::JoinHandle<SinkOutcome> {
     std::thread::spawn(move || {
-        let mut stream = accept_one(&listener);
+        let (mut stream, _) = listener.accept().unwrap();
         let mut buf = vec![0u8; 65536];
         let mut offset = 0u64;
         let mut first_mismatch = None;
@@ -72,7 +52,7 @@ fn spawn_streaming_source_server(
     corrupt_offset: Option<u64>,
 ) -> std::thread::JoinHandle<u64> {
     std::thread::spawn(move || {
-        let mut stream = accept_one(&listener);
+        let (mut stream, _) = listener.accept().unwrap();
         let mut buf = vec![0u8; 65536];
         let mut offset = 0u64;
         while offset < total_bytes {
@@ -107,11 +87,8 @@ fn run_xylem(profile_toml: &str) -> (std::process::Output, serde_json::Value) {
     let rendered = profile_toml.replace("__RESULTS__", results_path.to_str().unwrap());
     std::fs::write(&profile_path, rendered).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
-        .arg("-P")
-        .arg(&profile_path)
-        .output()
-        .unwrap();
+    let output =
+        common::cli_output(Command::new(env!("CARGO_BIN_EXE_xylem")).arg("-P").arg(&profile_path));
 
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&results_path).unwrap_or_else(|e| {
@@ -130,7 +107,7 @@ fn stream_send_by_bytes_with_warmup_and_omitted_duration() {
     let seed = 0xCAFE_BABEu64;
     let quota: u64 = 4 * 1024 * 1024; // 4 MiB
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = listener.local_addr().unwrap().to_string();
+    let target = listener.local_addr().unwrap();
     let server = spawn_verifying_sink_server(listener, seed);
 
     let cpu = common::cpu();
@@ -165,7 +142,7 @@ file = "__RESULTS__"
     );
 
     let (output, json) = run_xylem(&profile);
-    let (server_bytes, mismatch) = server.join().unwrap();
+    let (server_bytes, mismatch) = common::join_server(server, target, 1).unwrap();
 
     assert_eq!(
         output.status.code(),
@@ -189,7 +166,7 @@ file = "__RESULTS__"
 fn stream_send_by_duration_with_warmup() {
     let seed = 1337u64;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = listener.local_addr().unwrap().to_string();
+    let target = listener.local_addr().unwrap();
     let server = spawn_verifying_sink_server(listener, seed);
 
     let cpu = common::cpu();
@@ -224,7 +201,7 @@ file = "__RESULTS__"
     );
 
     let (output, json) = run_xylem(&profile);
-    let (server_bytes, mismatch) = server.join().unwrap();
+    let (server_bytes, mismatch) = common::join_server(server, target, 1).unwrap();
 
     assert_eq!(
         output.status.code(),
@@ -252,7 +229,7 @@ fn stream_recv_verify_pass_and_fault() {
     // 1. Clean stream -> Pass, verification.failures == 0
     {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let target = listener.local_addr().unwrap().to_string();
+        let target = listener.local_addr().unwrap();
         // Stream slightly more than quota so client reaches byte_limit before EOF
         let server = spawn_streaming_source_server(listener, seed, quota + 256 * 1024, None);
 
@@ -287,7 +264,7 @@ file = "__RESULTS__"
         );
 
         let (output, json) = run_xylem(&profile);
-        let _ = server.join().unwrap();
+        let _ = common::join_server(server, target, 1).unwrap();
 
         assert_eq!(
             output.status.code(),
@@ -308,7 +285,7 @@ file = "__RESULTS__"
     {
         let bad_offset = 123_456u64;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let target = listener.local_addr().unwrap().to_string();
+        let target = listener.local_addr().unwrap();
         let server =
             spawn_streaming_source_server(listener, seed, quota + 256 * 1024, Some(bad_offset));
 
@@ -343,7 +320,7 @@ file = "__RESULTS__"
         );
 
         let (output, json) = run_xylem(&profile);
-        let _ = server.join().unwrap();
+        let _ = common::join_server(server, target, 1).unwrap();
 
         assert_eq!(
             output.status.code(),
@@ -370,7 +347,7 @@ file = "__RESULTS__"
 #[test]
 fn idle_hold_keeps_connection_open_after_last_response() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = listener.local_addr().unwrap().to_string();
+    let target = listener.local_addr().unwrap();
 
     // Minimal xylem-echo server (16-byte echo) that records last response timestamp and client EOF timestamp
     let server = std::thread::spawn(move || serve_echo_and_measure_hold(listener));
@@ -402,7 +379,7 @@ file = "__RESULTS__"
     );
 
     let (output, json) = run_xylem(&profile);
-    let (replies, last_response_at, close_at) = server.join().unwrap();
+    let (replies, last_response_at, close_at) = common::join_server(server, target, 1).unwrap();
 
     assert_eq!(
         output.status.code(),
@@ -422,7 +399,7 @@ file = "__RESULTS__"
 }
 
 fn serve_echo_and_measure_hold(listener: TcpListener) -> (u64, Option<Instant>, Instant) {
-    let mut stream = accept_one(&listener);
+    let (mut stream, _) = listener.accept().unwrap();
     let mut buf = [0u8; 4096];
     let mut pending = Vec::new();
     let mut replies = 0u64;

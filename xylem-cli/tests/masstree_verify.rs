@@ -6,7 +6,6 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output};
-use std::time::{Duration, Instant};
 
 mod common;
 
@@ -329,22 +328,11 @@ fn handle_masstree_request(
     }
 }
 
+/// Answer the requests of one connection as `mode` says until it closes. Join
+/// it with [`common::join_server`].
 fn serve_masstree(listener: TcpListener, mode: ServerMode) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "CLI did not connect to Masstree stub");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => panic!("accept: {e}"),
-            }
-        };
-        socket.set_nonblocking(false).unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-
+        let (mut socket, _) = listener.accept().unwrap();
         let mut store: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
         let mut pending = Vec::new();
         let mut buf = [0u8; 16384];
@@ -385,8 +373,7 @@ fn run_masstree_cli(
     dir: &Path,
 ) -> (Output, serde_json::Value) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = listener.local_addr().unwrap().to_string();
-    listener.set_nonblocking(true).unwrap();
+    let target = listener.local_addr().unwrap();
     let server = serve_masstree(listener, mode);
 
     let profile = dir.join("profile.toml");
@@ -407,13 +394,13 @@ fn run_masstree_cli(
     });
     std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
-        .arg("-P")
-        .arg(&profile)
-        .env("RUST_LOG", "off")
-        .output()
-        .unwrap();
-    server.join().expect("Masstree stub failed");
+    let output = common::cli_output(
+        Command::new(env!("CARGO_BIN_EXE_xylem"))
+            .arg("-P")
+            .arg(&profile)
+            .env("RUST_LOG", "off"),
+    );
+    common::join_server(server, target, 1).expect("Masstree stub failed");
 
     let text = std::fs::read_to_string(&results_path).unwrap_or_else(|e| {
         panic!(
@@ -725,8 +712,7 @@ fn stalled_closed_loop_masstree_sending_zero_measurement_requests_never_passes()
     for verify in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let target = listener.local_addr().unwrap().to_string();
-        listener.set_nonblocking(true).unwrap();
+        let target = listener.local_addr().unwrap();
         let server = serve_masstree(listener, ServerMode::StallAfterHandshake);
 
         let profile = dir.path().join("profile.toml");
@@ -761,13 +747,13 @@ fn stalled_closed_loop_masstree_sending_zero_measurement_requests_never_passes()
         });
         std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
 
-        let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
-            .arg("-P")
-            .arg(&profile)
-            .env("RUST_LOG", "off")
-            .output()
-            .unwrap();
-        server.join().expect("Masstree stub failed");
+        let output = common::cli_output(
+            Command::new(env!("CARGO_BIN_EXE_xylem"))
+                .arg("-P")
+                .arg(&profile)
+                .env("RUST_LOG", "off"),
+        );
+        common::join_server(server, target, 1).expect("Masstree stub failed");
 
         assert_eq!(
             output.status.code(),
@@ -792,8 +778,7 @@ fn stalled_closed_loop_masstree_sending_zero_measurement_requests_never_passes()
     {
         let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let target = listener.local_addr().unwrap().to_string();
-        listener.set_nonblocking(true).unwrap();
+        let target = listener.local_addr().unwrap();
         let server = serve_masstree(listener, ServerMode::StallAfterHandshake);
 
         let profile = dir.path().join("profile.toml");
@@ -822,13 +807,13 @@ fn stalled_closed_loop_masstree_sending_zero_measurement_requests_never_passes()
         });
         std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
 
-        let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
-            .arg("-P")
-            .arg(&profile)
-            .env("RUST_LOG", "off")
-            .output()
-            .unwrap();
-        server.join().expect("Masstree stub failed");
+        let output = common::cli_output(
+            Command::new(env!("CARGO_BIN_EXE_xylem"))
+                .arg("-P")
+                .arg(&profile)
+                .env("RUST_LOG", "off"),
+        );
+        common::join_server(server, target, 1).expect("Masstree stub failed");
 
         assert_eq!(
             output.status.code(),
