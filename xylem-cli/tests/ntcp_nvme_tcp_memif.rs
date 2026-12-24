@@ -498,8 +498,9 @@ fn nvme_tcp_half_close_drains_pending_responses() {
     server.set_listener_send_buffer(listener, 32).unwrap();
     let host = client.connect((SERVER_IP, SERVER_PORT).into()).unwrap();
     for _ in 0..8 {
-        client.drive(0, WORK_BUDGET).unwrap();
-        server.drive(0, WORK_BUDGET).unwrap();
+        // Whether the handshake is done, the accept queue tells
+        let _ = client.drive(0, WORK_BUDGET).unwrap();
+        let _ = server.drive(0, WORK_BUDGET).unwrap();
         if server.acceptable(listener).unwrap() {
             break;
         }
@@ -520,15 +521,18 @@ fn nvme_tcp_half_close_drains_pending_responses() {
     }
     let written = client.try_write(host, &commands, WriteOptions::default()).unwrap();
     assert_eq!(written.accepted, commands.len());
-    client.push(host, 0).unwrap();
-    server.drive(0, WORK_BUDGET).unwrap();
+    // The commands fit one segment, which the server takes
+    let pushed = client.push(host, 0).unwrap();
+    assert_eq!((pushed.transmitted, pushed.more_work), (1, false));
+    assert_eq!(server.drive(0, WORK_BUDGET).unwrap().received, 1);
     let mut buf = [0; 256];
     drain_server_reads(&mut server, conn, &mut buf, &mut target);
     assert_eq!(target.conns[&conn].pending_tx(), expected);
 
     client.shutdown_write(host).unwrap();
-    client.push(host, 0).unwrap();
-    server.drive(0, WORK_BUDGET).unwrap();
+    let pushed = client.push(host, 0).unwrap();
+    assert_eq!((pushed.transmitted, pushed.more_work), (1, false), "the FIN");
+    assert_eq!(server.drive(0, WORK_BUDGET).unwrap().received, 1);
     drain_server_reads(&mut server, conn, &mut buf, &mut target);
     assert!(target.conns[&conn].close == CloseState::PeerEof);
     flush_server_writes(&mut server, &mut target);
@@ -538,7 +542,8 @@ fn nvme_tcp_half_close_drains_pending_responses() {
     let mut eof = false;
     let mut events = [Event::NetworkStopped; 8];
     for now in (1_000..=1_000_000).step_by(1_000) {
-        client.drive(now, WORK_BUDGET).unwrap();
+        // The loop drives both sides again whatever they report
+        let _ = client.drive(now, WORK_BUDGET).unwrap();
         loop {
             match client.try_read(host, &mut buf) {
                 Ok(ReadOutcome::Data { len, .. }) => received.extend_from_slice(&buf[..len]),
@@ -550,7 +555,7 @@ fn nvme_tcp_half_close_drains_pending_responses() {
                 other => panic!("unexpected client read: {other:?}"),
             }
         }
-        server.drive(now, WORK_BUDGET).unwrap();
+        let _ = server.drive(now, WORK_BUDGET).unwrap();
         let report = server.drain_events(&mut events);
         for &event in &events[..report.written] {
             if let Event::Closed { connection, reason } = event {
@@ -627,7 +632,8 @@ fn nvme_tcp_memif_server_helper() {
     let mut closed_all = false;
 
     while Instant::now() < deadline {
-        net.drive(time_ns(), WORK_BUDGET).expect("server drive");
+        // This loop never sleeps, so it drives again whatever the report says
+        let _ = net.drive(time_ns(), WORK_BUDGET).expect("server drive");
 
         let report = net.drain_events(&mut events);
         for &event in &events[..report.written] {

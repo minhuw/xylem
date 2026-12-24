@@ -243,7 +243,8 @@ fn memif_server_helper() {
     let mut closed_all = false;
 
     while Instant::now() < deadline {
-        net.drive(time_ns(), WORK_BUDGET).expect("server drive");
+        // This loop never sleeps, so it drives again whatever the report says
+        let _ = net.drive(time_ns(), WORK_BUDGET).expect("server drive");
 
         let report = net.drain_events(&mut events);
         for &event in &events[..report.written] {

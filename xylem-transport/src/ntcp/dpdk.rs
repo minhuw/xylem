@@ -17,9 +17,10 @@
 //! with EAL with its CPU set at that time.
 //!
 //! A queue hands its received mbufs to the stack by reference, up to its
-//! frame budget F (`mbufs_per_queue` less the rings and the lcore caches of
-//! every queue), which is known once the queue is attached: `create_group`
-//! logs it, and warns if it is too small to hold any frame.
+//! frame budget F (`mbufs_per_queue` less the rings and the lcore cache of
+//! the one thread that uses the pool), which is known once the queue is
+//! attached: `create_group` logs it, and warns if it is too small to hold
+//! any frame.
 //!
 //! Mbufs hold a whole frame of the MTU: `start` sizes their data room from
 //! the MTU and the port's L2 overhead, as ntcp's own RX scatter test takes
@@ -719,8 +720,7 @@ impl TransportFactory for NtcpDpdkFactory {
                 Error::Config(format!("DPDK queue {} already has a group", self.member))
             })?;
         let queue = handle.attach().map_err(|e| io_error("attach a DPDK queue", e))?;
-        // Set by the attach, from the pool, the rings the PMD granted and
-        // the port's queues
+        // Set by the attach, from the pool and the rings the PMD granted
         let budget = queue.rx_frame_budget().ok_or_else(|| {
             Error::Config(format!("DPDK queue {} reports no frame budget", self.member))
         })?;
@@ -729,13 +729,12 @@ impl TransportFactory for NtcpDpdkFactory {
         if budget * 3 / 4 == 0 {
             tracing::warn!(
                 "ntcp DPDK: queue {} ({}) has a frame budget of {budget} mbufs \
-                 (mbufs_per_queue={} less the RX and TX rings and the lcore caches of {} \
-                 queues): every received frame will be copied instead of held by reference; \
-                 raise ntcp.dpdk.mbufs_per_queue to hold them",
+                 (mbufs_per_queue={} less the RX and TX rings and the lcore cache): every \
+                 received frame will be copied instead of held by reference; raise \
+                 ntcp.dpdk.mbufs_per_queue to hold them",
                 self.member,
                 member.local_ip,
                 self.port.mbufs_per_queue,
-                port.members.len(),
             );
         } else {
             tracing::info!(

@@ -650,9 +650,9 @@ fn reason_text(reason: Option<CloseReason>) -> String {
 /// (the retransmission or user timeout, R2, the SYN's limit, keepalive),
 /// since ntcp-native sets no application timeout and never resumes a
 /// suspended clock, the other causes of `TimedOut`. The client's own stack,
-/// for an abort (`Aborted`), which only it makes: the fast path's
-/// fail-closed sync that would have rewound RCV.NXT (FAST_PATH_RX_REWIND),
-/// an abort of its own, or abandoned output. Neither for a network error
+/// for an abort (`Aborted`), which only it makes: the fast path's, of a
+/// connection whose sequence state contradicts itself
+/// ([`FAST_PATH_ABORTS`]), an abort of its own, or abandoned output. Neither for a network error
 /// (`NetworkError`, a hard ICMP error or the local neighbour's failure) or
 /// no reason.
 ///
@@ -1038,8 +1038,9 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
                 )));
             }
             // A full drive: send space frees only as received ACKs are
-            // processed, TX timestamp records as they are drained
-            self.drive()?;
+            // processed, TX timestamp records as they are drained. The report
+            // says when a caller may sleep; this loop writes again at once
+            let _ = self.drive()?;
             if stamped {
                 self.drain_stamps();
             }
@@ -1789,29 +1790,34 @@ fn drop_reasons(counters: &Counters) -> String {
     reasons.join(", ")
 }
 
-/// The run's error if the network counted FAST_PATH_RX_REWIND: its fast
-/// path refused a sync that would have rewound RCV.NXT and aborted the
-/// connection, so the client's stack failed. A read or write of the
-/// connection reports the abort only if one came after it, and it may have
-/// come during the drain or the close. FAST_PATH_SYNC_PENDING, input
-/// dropped while a connection waited for its sync, fails nothing: the peer
-/// retransmits it.
-fn rx_rewind_failure(local: impl std::fmt::Display, counters: &Counters) -> Result<()> {
-    let rewinds: u64 = counters
+/// The drop reasons ntcp counts once for each connection its fast path
+/// aborts because the connection's sequence state contradicts itself, which
+/// no retry mends: a sync that would have rewound RCV.NXT or unread data
+/// that does not fit it (FAST_PATH_RX_REWIND), and segments in flight that
+/// do not match SND.UNA to SND.NXT (FAST_PATH_FLIGHT_MISMATCH)
+const FAST_PATH_ABORTS: [&str; 2] = ["FAST_PATH_RX_REWIND", "FAST_PATH_FLIGHT_MISMATCH"];
+
+/// The run's error if the network counted one of [`FAST_PATH_ABORTS`]: the
+/// client's stack failed. A read or write of the connection reports the
+/// abort only if one came after it, and it may have come during the drain
+/// or the close. FAST_PATH_SYNC_PENDING, input dropped while a connection
+/// waited for its sync, fails nothing: the peer retransmits it.
+fn fast_path_abort_failure(local: impl std::fmt::Display, counters: &Counters) -> Result<()> {
+    let aborts: Vec<String> = counters
         .drops
         .iter()
-        .filter(|(reason, _)| reason.name() == "FAST_PATH_RX_REWIND")
-        .map(|(_, count)| count)
-        .sum();
-    if rewinds == 0 {
+        .filter(|(reason, count)| *count > 0 && FAST_PATH_ABORTS.contains(&reason.name()))
+        .map(|(reason, count)| format!("{reason} {count}"))
+        .collect();
+    if aborts.is_empty() {
         return Ok(());
     }
     Err(Error::Closed(
         Closer::Local,
         format!(
-            "ntcp ({local}) counted FAST_PATH_RX_REWIND {rewinds}: its fast path aborted a \
-             connection for a sync that would have rewound RCV.NXT, so the client's stack \
-             failed (discarded {} packets: {})",
+            "ntcp ({local}) counted {}: its fast path aborted each connection whose sequence \
+             state contradicted itself, so the client's stack failed (discarded {} packets: {})",
+            aborts.join(", "),
             counters.discarded,
             drop_reasons(counters)
         ),
@@ -2261,16 +2267,16 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
     }
 
     /// Close every connection, then fail if the fast path aborted any
-    /// connection for a sync that would have rewound RCV.NXT, at any time
-    /// of the run, the drain and this close included: the network counted
-    /// FAST_PATH_RX_REWIND. Fails too if a server never closed a connection
-    /// it was to close (`close_after_peer`).
+    /// connection whose sequence state contradicted itself, at any time of
+    /// the run, the drain and this close included: the network counted one
+    /// of [`FAST_PATH_ABORTS`]. Fails too if a server never closed a
+    /// connection it was to close (`close_after_peer`).
     fn close_all(&mut self) -> Result<()> {
         self.report_counters();
         let overdue = self.overdue_fin();
         let closed = self.close_and_linger().and(overdue);
         // Read after the linger, which drives the network too
-        rx_rewind_failure(self.network.config().local_address, &self.teardown_counters())
+        fast_path_abort_failure(self.network.config().local_address, &self.teardown_counters())
             .and(closed)
     }
 
@@ -2940,7 +2946,7 @@ mod tests {
         let mut events = [Event::NetworkStopped; 16];
         let mut buf = [0u8; 4096];
         while !stop.load(Ordering::Relaxed) {
-            network.drive(now_ticks(), WORK_BUDGET).unwrap();
+            let driven = network.drive(now_ticks(), WORK_BUDGET).unwrap();
             let report = network.drain_events(&mut events);
             close.drive_delayed_fins(&mut network, &events[..report.written], &mut deferred_fins);
             if let Some(listener) = listener {
@@ -2973,7 +2979,9 @@ mod tests {
                 }
                 open && !close_now
             });
-            std::thread::sleep(Duration::from_micros(50));
+            if !driven.more_work {
+                std::thread::sleep(Duration::from_micros(50));
+            }
         }
     }
 
@@ -2993,8 +3001,10 @@ mod tests {
         while sent < len {
             match network.try_write(id, &buf[sent..len], WriteOptions::default()) {
                 Ok(receipt) => sent += receipt.accepted,
+                // The report says when a caller may sleep; this loop writes
+                // again at once
                 Err(_) => {
-                    network.drive(now_ticks(), WORK_BUDGET).unwrap();
+                    let _ = network.drive(now_ticks(), WORK_BUDGET).unwrap();
                 }
             }
         }
@@ -3154,12 +3164,14 @@ mod tests {
         let mut conns = Vec::new();
         let mut buf = vec![0u8; read];
         while !stop.load(Ordering::Relaxed) {
-            network.drive(now_ticks(), WORK_BUDGET).unwrap();
+            let driven = network.drive(now_ticks(), WORK_BUDGET).unwrap();
             while let Ok(id) = network.accept(listener) {
                 conns.push((id, 0));
             }
             conns.retain_mut(|(id, echoed)| echo_once(&mut network, *id, &mut buf, echoed));
-            std::thread::sleep(Duration::from_micros(50));
+            if !driven.more_work {
+                std::thread::sleep(Duration::from_micros(50));
+            }
         }
     }
 
@@ -3448,7 +3460,8 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while group.network().connection_info(conn).unwrap().state != State::FinWait2 {
             assert!(Instant::now() < deadline, "peer did not ACK the client's FIN");
-            group.service().unwrap();
+            // The state above tells when the ACK came; this loop never sleeps
+            let _ = group.service().unwrap();
         }
         assert!(!group.closes_done());
         release.store(true, Ordering::Relaxed);
@@ -3811,7 +3824,7 @@ mod tests {
     }
 
     #[test]
-    fn close_all_fails_once_the_fast_path_refused_to_rewind_rcv_nxt() {
+    fn close_all_fails_once_the_fast_path_aborted_a_contradictory_connection() {
         // Counted at any time before or during the close: no read or write
         // need have seen the connection it aborted
         let (mut group, _peer) = group_counting(&[
@@ -3824,8 +3837,22 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Connection error: ntcp (10.99.0.2) counted FAST_PATH_RX_REWIND 2: its fast path \
-             aborted a connection for a sync that would have rewound RCV.NXT, so the client's \
+             aborted each connection whose sequence state contradicted itself, so the client's \
              stack failed (discarded 3 packets: FAST_PATH_SYNC_PENDING 1, FAST_PATH_RX_REWIND 2)"
+        );
+        // Either reason alone fails the run, and both are named
+        let (mut group, _peer) = group_counting(&[ntcp::DropReason::FastPathFlightMismatch]);
+        let err = group.close_all().unwrap_err();
+        assert!(matches!(err, Error::Closed(Closer::Local, _)), "{err}");
+        assert!(err.to_string().contains("counted FAST_PATH_FLIGHT_MISMATCH 1: "), "{err}");
+        let (mut group, _peer) = group_counting(&[
+            ntcp::DropReason::FastPathFlightMismatch,
+            ntcp::DropReason::FastPathRxRewind,
+        ]);
+        let err = group.close_all().unwrap_err().to_string();
+        assert!(
+            err.contains("counted FAST_PATH_RX_REWIND 1, FAST_PATH_FLIGHT_MISMATCH 1: "),
+            "{err}"
         );
     }
 
@@ -3849,7 +3876,8 @@ mod tests {
         header[12..16].copy_from_slice(&SERVER.parse::<std::net::Ipv4Addr>().unwrap().octets());
         header[16..20].copy_from_slice(&CLIENT.parse::<std::net::Ipv4Addr>().unwrap().octets());
         b.0.send(&header).unwrap();
-        group.drive().unwrap();
+        let report = group.drive().unwrap();
+        assert_eq!((report.received, report.discarded), (2, 2));
         let mut counters = group.network().stack_counters();
         assert_eq!(counters.discarded, 2);
         assert_eq!(drop_reasons(&counters), "PKT_TOO_SMALL 1, IP_CSUM 1");
@@ -3904,7 +3932,8 @@ mod tests {
         let icmp = checksum(&packet[20..]);
         packet[22..24].copy_from_slice(&icmp);
         b.0.send(&packet).unwrap();
-        group.drive().unwrap();
+        let report = group.drive().unwrap();
+        assert_eq!((report.received, report.transmitted, report.discarded), (1, 1, 0));
         let mut reply = [0u8; 64];
         let len = b.0.recv(&mut reply).unwrap();
         assert_eq!((len, reply[9], reply[20]), (28, 1, 0), "an ICMP Echo Reply");
@@ -4096,7 +4125,15 @@ mod tests {
 
         // A drive runs the timer that came due, retransmits into the void
         // and arms the next; a wait then ends by that deadline
-        group.drive().unwrap();
+        let mut retransmitted = 0;
+        loop {
+            let report = group.drive().unwrap();
+            retransmitted += report.transmitted;
+            if !report.more_work {
+                break;
+            }
+        }
+        assert!(retransmitted > 0);
         let driven = group.network().next_deadline().unwrap();
         assert!(driven > group.network().now(), "{driven}");
         let started = Instant::now();

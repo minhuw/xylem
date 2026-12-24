@@ -273,7 +273,7 @@ on who ended it, as its transport tells:
 | Transport | The peer's end: the connection is lost, the run is invalid | The client's own, or undetermined: the run fails (exit status 1) |
 |---|---|---|
 | `tcp`, `unix` | EOF (the peer's FIN); a read, write or reconnect failing with `ECONNRESET`, `EPIPE`, `ECONNREFUSED` or `ETIMEDOUT`; a reconnect that does not connect within its connect timeout | Any other error |
-| `ntcp` | Close reason `Reset` (the peer's RST), `Normal` (its FIN) or `TimedOut` (the stack retransmitted until R2, the user timeout, or the SYN limit or keepalive gave up on a silent peer) | Close reason `Aborted` (an abort of the client's stack, such as the fast path's fail-closed sync, `FAST_PATH_RX_REWIND`), a stopped network, out of memory, a backend I/O error; `NetworkError` (a hard ICMP error or a failed neighbour) or no reason, as undetermined |
+| `ntcp` | Close reason `Reset` (the peer's RST), `Normal` (its FIN) or `TimedOut` (the stack retransmitted until R2, the user timeout, or the SYN limit or keepalive gave up on a silent peer) | Close reason `Aborted` (an abort of the client's stack, such as the fast path's of a connection whose sequence state contradicts itself, `FAST_PATH_RX_REWIND` or `FAST_PATH_FLIGHT_MISMATCH`), a stopped network, out of memory, a backend I/O error; `NetworkError` (a hard ICMP error or a failed neighbour) or no reason, as undetermined |
 | `rdma` | The end of the peer's stream; a connection that broke, because the peer died, closed it without ending its stream, or stopped taking what was sent | Any other error |
 
 A lost connection's pending measured requests count as `failed`, its unsent
@@ -290,9 +290,10 @@ A connection the client's own transport ended means the measuring client
 failed, not the server: the run fails at once, as for a parse failure, with
 an `ERROR` line and an error naming the thread, traffic group, connection,
 its addresses and the cause (`... failed after setup, the client's transport
-ended it: ...`). On ntcp, a worker that counted any `FAST_PATH_RX_REWIND`
-discard by the time it closed its connections fails the run the same way,
-naming the count, even if no read or write saw the aborted connection.
+ended it: ...`). On ntcp, a worker that counted any `FAST_PATH_RX_REWIND` or
+`FAST_PATH_FLIGHT_MISMATCH` discard by the time it closed its connections
+fails the run the same way, naming the counts, even if no read or write saw
+the aborted connection.
 `FAST_PATH_SYNC_PENDING` discards fail nothing: the peer retransmits what
 they dropped.
 
