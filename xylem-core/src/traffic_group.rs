@@ -58,7 +58,7 @@ pub struct TrafficGroupConfig {
     #[serde(default)]
     pub on_error: OnError,
     /// Source of the send and receive timestamps latencies are measured
-    /// with: "user" (default), "kernel", or { hardware = "<interface>" }.
+    /// with: "user" (default), "kernel", or `{ hardware = "<interface>" }`.
     /// Only for transports "tcp" and "udp" on Linux; traffic groups that
     /// share a thread must use the same source.
     #[serde(default, skip_serializing_if = "TimestampSourceConfig::is_user")]

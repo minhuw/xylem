@@ -41,10 +41,12 @@ Result files are written before the exit with 2 or 3.";
 ///   xylem completions bash > ~/.local/share/bash-completion/completions/xylem
 ///
 /// Override any config value using dot notation:
+/// ```text
 ///   --set traffic_groups.0.target=127.0.0.1:6379
 ///   --set traffic_groups.0.protocol=redis
 ///   --set traffic_groups.0.protocol_config.keys.n=1000000
 ///   --set traffic_groups.0.threads=[0,1,2,3]
+/// ```
 ///
 /// See profiles/ directory for example configurations.
 #[derive(Parser)]
@@ -70,6 +72,8 @@ struct Cli {
     ///   --set traffic_groups.0.protocol_config.keys.strategy=zipfian
     ///   --set traffic_groups.0.threads=[0,1,2,3]
     ///   --set output.file=/tmp/results.json
+    // The text above is also what --help prints, so an escaped `[` would show
+    #[allow(rustdoc::broken_intra_doc_links)]
     #[arg(long = "set", value_name = "KEY=VALUE")]
     set: Vec<String>,
 

@@ -22,8 +22,8 @@
 //!
 //! # References
 //!
-//! - Linux kernel timestamping docs: https://docs.kernel.org/networking/timestamping.html
-//! - Lancet implementation: https://github.com/epfl-dcsl/lancet-tool
+//! - Linux kernel timestamping docs: <https://docs.kernel.org/networking/timestamping.html>
+//! - Lancet implementation: <https://github.com/epfl-dcsl/lancet-tool>
 
 use crate::{Error, KernelClock, KernelTimestamp, Result};
 use std::io;

@@ -71,7 +71,7 @@ pub struct DnsQueryConfig {
     /// Key generator for `pattern`
     #[serde(default)]
     pub keys: Option<DnsKeysConfig>,
-    /// Type mnemonic or "TYPE<n>", as in [`DnsQtypeConfig`]
+    /// Type mnemonic or `TYPE<n>`, as in [`DnsQtypeConfig`]
     pub qtype: String,
     /// Relative weight (default: 1)
     #[serde(default = "default_weight")]
@@ -130,7 +130,7 @@ impl DnsKeysConfig {
 #[serde(deny_unknown_fields)]
 pub struct DnsQtypeConfig {
     /// Type mnemonic (A, NS, CNAME, SOA, PTR, MX, TXT, AAAA, SRV, NAPTR, DS,
-    /// RRSIG, NSEC, DNSKEY, SVCB, HTTPS, CAA, ANY) or "TYPE<n>"
+    /// RRSIG, NSEC, DNSKEY, SVCB, HTTPS, CAA, ANY) or `TYPE<n>`
     pub qtype: String,
     /// Relative weight (default: 1)
     #[serde(default = "default_weight")]

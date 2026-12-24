@@ -1254,7 +1254,7 @@
           }
         },
         "timestamps": {
-          "description": "Source of the send and receive timestamps latencies are measured\nwith: \"user\" (default), \"kernel\", or { hardware = \"<interface>\" }.\nOnly for transports \"tcp\" and \"udp\" on Linux; traffic groups that\nshare a thread must use the same source.",
+          "description": "Source of the send and receive timestamps latencies are measured\nwith: \"user\" (default), \"kernel\", or `{ hardware = \"<interface>\" }`.\nOnly for transports \"tcp\" and \"udp\" on Linux; traffic groups that\nshare a thread must use the same source.",
           "$ref": "#/$defs/TimestampSourceConfig"
         },
         "traffic_policy": {

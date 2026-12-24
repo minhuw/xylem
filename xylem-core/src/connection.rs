@@ -493,7 +493,7 @@ use requests::Requests;
 /// Flow (see `xylem_transport`'s "TX Timestamp Correlation" for the contract):
 /// - send() -> push_back to tx_pending_queue if `tx` is Some, insert into pending
 /// - poll_tx_timestamps() -> a cumulative stamp pops from front while end <= tx_end; an
-///   exact stamp removes only the entry with end == tx_end; set pending[req_id].tx_kernel_ts,
+///   exact stamp removes only the entry with end == tx_end; set `pending[req_id].tx_kernel_ts`,
 ///   or take the sample of a deferred response
 /// - recv() -> lookup pending by req_id, compute latency
 ///
@@ -509,7 +509,7 @@ use requests::Requests;
 /// Requests and protocol-driven bytes go into `out` in order and reach the
 /// transport through non-blocking writes: a send round's requests on the
 /// connection leave in one write at the pool's flush, or in writes of
-/// [`WRITE_BATCH_BYTES`] as they are queued, and bytes the
+/// `WRITE_BATCH_BYTES` as they are queued, and bytes the
 /// transport does not take wait for the connection to become writable,
 /// ahead of anything queued later. A request enters `pending`, with
 /// the timestamp of the write that took its last byte, only then; until
@@ -1916,7 +1916,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// Start or end preload (see [`Protocol::preload_pending`]): while it
     /// runs, [`Self::try_schedule_connection`] schedules only connections
     /// in setup or with preload left, off their schedules, keeps at most
-    /// [`PRELOAD_MAX_PENDING`] (1) request in flight per connection
+    /// `PRELOAD_MAX_PENDING` (1) request in flight per connection
     /// regardless of `max_pending_requests`, and holds the others until
     /// preload ends and their schedules are anchored again
     pub fn set_preloading(&mut self, preloading: bool) {

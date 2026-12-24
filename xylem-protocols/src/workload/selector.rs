@@ -2,9 +2,11 @@
 //!
 //! Provides abstractions for selecting which command to execute
 //! on each request, supporting weighted random selection, and
-//! [`selector_from_config`], which builds a selector from an operations
+//! [`OperationsConfig::selector`], which builds a selector from an operations
 //! config the way every key-value protocol (Redis, Memcached, Masstree)
 //! takes it.
+//!
+//! [`OperationsConfig::selector`]: crate::configs::OperationsConfig::selector
 
 use crate::configs::KeysConfig;
 use rand::rngs::SmallRng;
