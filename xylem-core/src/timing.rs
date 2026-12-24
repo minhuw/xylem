@@ -20,6 +20,10 @@
 /// ```
 #[inline(always)]
 pub fn time_ns() -> u64 {
+    #[cfg(test)]
+    if let Some(now_ns) = test_clock::read() {
+        return now_ns;
+    }
     xylem_transport::time_ns()
 }
 
@@ -64,6 +68,59 @@ pub fn busy_wait_until(target_ns: u64) {
 pub fn busy_wait_ns(duration_ns: u64) {
     let target = time_ns() + duration_ns;
     busy_wait_until(target);
+}
+
+/// A clock that a test controls, so that what it checks does not depend on
+/// when the machine runs it
+///
+/// While a [`TestClock`](test_clock::TestClock) lives, [`time_ns`] on its
+/// thread reads that clock. It moves by [`TICK_NS`](test_clock::TICK_NS) at
+/// each read, so that a loop that spins until a time gets there, and by what
+/// [`advance`](test_clock::advance) adds. Time the thread spends off its CPU
+/// does not move it.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    /// How far each read moves the clock
+    pub const TICK_NS: u64 = 1_000;
+
+    thread_local! {
+        static NOW_NS: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// Keeps the thread on the test's clock; dropping it returns the thread
+    /// to the real one
+    pub struct TestClock(());
+
+    impl TestClock {
+        /// Put the thread on a clock that starts at the real time
+        pub fn start() -> Self {
+            NOW_NS.set(Some(xylem_transport::time_ns()));
+            Self(())
+        }
+    }
+
+    impl Drop for TestClock {
+        fn drop(&mut self) {
+            NOW_NS.set(None);
+        }
+    }
+
+    /// The clock's time, if the thread is on one
+    pub fn read() -> Option<u64> {
+        let now_ns = NOW_NS.get()? + TICK_NS;
+        NOW_NS.set(Some(now_ns));
+        Some(now_ns)
+    }
+
+    /// Move the clock on by `duration`, if the thread is on one
+    pub fn advance(duration: Duration) {
+        if let Some(now_ns) = NOW_NS.get() {
+            NOW_NS.set(Some(now_ns + duration.as_nanos() as u64));
+        }
+    }
 }
 
 #[cfg(test)]
