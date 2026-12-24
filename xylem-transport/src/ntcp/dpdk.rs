@@ -568,6 +568,9 @@ impl NtcpDpdkPort {
         let mut port_config = PortConfig::new(config.device.clone());
         port_config.queues = members as u16;
         port_config.mtu = config.mtu;
+        // Diagnosis only: four times ntcp's default of 1024
+        port_config.rx_desc = 4096;
+        let rx_desc = port_config.rx_desc;
         port_config.isolate = false;
         port_config.rx_timestamps = config.members.iter().any(|m| m.nic_timestamps);
         if let Some(mbufs) = config.mbufs_per_queue {
@@ -626,8 +629,8 @@ impl NtcpDpdkPort {
         check_rx_scatter(&port, &config.device)?;
         let mac = port.mac_address().map_err(|e| io_error("read the port's MAC address", e))?;
         tracing::info!(
-            "ntcp DPDK: port {} ({}) mac={} queues={} mbufs_per_queue={} mbuf_data_size={} \
-             rx_timestamps={} rx_checksum={} tx_checksum={} shim_build={}",
+            "ntcp DPDK: port {} ({}) mac={} queues={} rx_desc={rx_desc} mbufs_per_queue={} \
+             mbuf_data_size={} rx_timestamps={} rx_checksum={} tx_checksum={} shim_build={}",
             port.port_id(),
             config.device,
             mac.map(|o| format!("{o:02x}")).join(":"),
