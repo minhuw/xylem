@@ -326,6 +326,12 @@
             buildFeatures = [ "xylem-cli/evalsync" "xylem-cli/ntcp-dpdk" "xylem-cli/ntcp-mlx5" ];
             buildInputs = buildInputs ++ dpdkInputs;
           });
+          # The RDMA transport. libibverbs loads the card's provider (mlx5, ...) at run time, from
+          # rdma-core's own store path
+          rdma = rustPlatform.buildRustPackage (commonPackage // (buildRule "native").rustflags // {
+            buildFeatures = [ "xylem-cli/evalsync" "xylem-cli/rdma" ];
+            buildInputs = buildInputs ++ [ pkgs.rdma-core ];
+          });
         };
 
         # Stackbench's provenance gates over the release packages' build
@@ -333,7 +339,7 @@
         # it finds are exactly expectedFailures.
         checks = pkgs.lib.optionalAttrs (system == "x86_64-linux") (
           let
-            drvs = { inherit (self.packages.${system}) default ntcp-dpdk; };
+            drvs = { inherit (self.packages.${system}) default ntcp-dpdk rdma; };
           in
           {
             # Every DPDK is patched (mlx5 stats fail loud), native and meson
@@ -360,7 +366,7 @@
               {
                 nativeBuildInputs = [ pkgs.bash pkgs.binutils-unwrapped ];
               } ''
-              bash ${./tests/zmq/command_chunks.sh} ${drvs.default}/bin/xylem ${drvs.ntcp-dpdk}/bin/xylem
+              bash ${./tests/zmq/command_chunks.sh} ${drvs.default}/bin/xylem ${drvs.ntcp-dpdk}/bin/xylem ${drvs.rdma}/bin/xylem
               touch $out
             '';
           }

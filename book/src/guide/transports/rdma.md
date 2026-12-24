@@ -4,7 +4,15 @@
 
 ## Building
 
-The transport is opt-in and Linux-only. Build xylem with the `rdma` feature inside the nix dev shell, which provides rdma-core on x86_64 Linux:
+The transport is opt-in and Linux-only. On x86_64 Linux the flake's `rdma` package has it:
+
+```bash
+nix build github:minhuw/xylem#rdma
+```
+
+The package is built for the CPU of the host that builds it. It needs no RDMA library from the host: rdma-core and its drivers for the cards come with it.
+
+Or build xylem with the `rdma` feature inside the nix dev shell, which provides rdma-core on x86_64 Linux:
 
 ```bash
 nix develop --command cargo build --release --features xylem-cli/rdma
@@ -18,7 +26,7 @@ The server must take its connections over RDMA too, in the same byte-stream form
 
 A server in Rust can use xylem's own implementation, the crate `xylem-rdma` of this repository. It depends on no other crate of xylem.
 
-> **To be written: the wire format** (version 1), for servers with an implementation of their own.
+A server with an implementation of its own follows the wire format, version 1, which [`xylem-rdma/FORMAT.md`](https://github.com/minhuw/xylem/blob/main/xylem-rdma/FORMAT.md) describes.
 
 Give the server a long backlog for its listener. Requests to connect beyond the backlog are dropped without an answer, and the client's kernel repeats them only after more than 4 s. So a server with a small backlog makes a run start slowly, which looks like a fault of xylem.
 
@@ -91,4 +99,4 @@ A connect may take up to 15 s, because the kernel repeats a lost handshake packe
 
 ## Testing
 
-`just test-rdma` runs xylem against the test server over software RDMA in a VM, and `just test-rdma-engine` checks `xylem-rdma` alone in the same way. Both need x86_64 Linux and the nix dev shell, but no RDMA device, root or KVM. Without KVM the VM is emulated, so its numbers say nothing about performance.
+`just test-rdma` runs xylem against the test server over software RDMA in a VM, and `just test-rdma-engine` checks `xylem-rdma` alone in the same way. Both need x86_64 Linux and the nix dev shell, but no RDMA device, root or KVM. Without KVM the VM is emulated, so its numbers say nothing about performance. `RDMA_XYLEM=<path>` makes `just test-rdma` test a xylem that is already built, such as the package's.

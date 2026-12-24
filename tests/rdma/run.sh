@@ -7,7 +7,8 @@
 # setting on the host; without /dev/kvm the VM is emulated.
 #
 # Usage: tests/rdma/run.sh [CASE...]    (in the flake's devShell; default: all)
-# Environment: RDMA_PROFILE=release|dev (default release), RDMA_OUT (where
+# Environment: RDMA_XYLEM (a built xylem to use instead, such as the flake's
+# `rdma` package's), RDMA_PROFILE=release|dev (default release), RDMA_OUT (where
 # the console log and the results go, default target/rdma-test),
 # RDMA_TIMEOUT (seconds for the VM, default 900), CARGO_TARGET_DIR.
 set -euo pipefail
@@ -45,10 +46,17 @@ trap 'rm -rf "$WORK"' EXIT
 rm -rf "$OUT"
 mkdir -p "$OUT" "$WORK"/{bin,modules,proc,sys,dev,tmp,out,nix/store}
 
-echo "Building xylem (--features rdma, $PROFILE) and the test server..."
-cargo build --quiet --locked --profile "$PROFILE" --features rdma -p xylem-cli
+XYLEM="${RDMA_XYLEM:-}"
+if [[ -z "$XYLEM" ]]; then
+    echo "Building xylem (--features rdma, $PROFILE)..."
+    cargo build --quiet --locked --profile "$PROFILE" --features rdma -p xylem-cli
+    XYLEM="$BUILT/xylem"
+fi
+echo "Building the test server ($PROFILE)..."
 cargo build --quiet --locked --profile "$PROFILE" --features verbs -p xylem-rdma --example server
-cp "$BUILT/xylem" "$BUILT/examples/server" "$WORK/"
+echo "Testing $XYLEM"
+cp "$XYLEM" "$WORK/xylem"
+cp "$BUILT/examples/server" "$WORK/"
 
 # crc32c_generic and crc32_generic: libcrc32c and rdma_rxe look them up by
 # name when they load, which modules.dep doesn't say
