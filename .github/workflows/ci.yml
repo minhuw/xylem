@@ -127,9 +127,9 @@ jobs:
       - name: Setup Magic Nix Cache
         uses: DeterminateSystems/magic-nix-cache-action@main
 
+      # Fails on a known vulnerability; warnings, such as an unmaintained crate, pass
       - name: Run cargo audit
         run: nix develop --command cargo audit
-        continue-on-error: true  # Don't fail on audit warnings
 
   deny:
     name: Cargo Deny
