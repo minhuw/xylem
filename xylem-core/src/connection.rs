@@ -5235,6 +5235,8 @@ pub(crate) mod test_support {
         pub eof: bool,
         /// Stamp sends and receives with the current time instead of `timestamp`
         pub live_timestamps: bool,
+        /// Answer every request: each send's bytes come back as a response
+        pub echo: bool,
         /// Report a datagram group; read when the pool is built
         pub datagram: bool,
         pub user_stream: bool,
@@ -5336,6 +5338,7 @@ pub(crate) mod test_support {
                 tx_timestamps: Vec::new(),
                 eof: false,
                 live_timestamps: false,
+                echo: false,
                 datagram: false,
                 user_stream: false,
                 flushes: Vec::new(),
@@ -5428,6 +5431,9 @@ pub(crate) mod test_support {
             }
             io.sent.push(data.to_vec());
             io.sent_on.push(conn_id);
+            if io.echo {
+                io.responses.push_back(Ok(data.to_vec()));
+            }
             let end = io.sent.len() as u32;
             Ok(xylem_transport::SendReceipt {
                 timestamp: io.now(),

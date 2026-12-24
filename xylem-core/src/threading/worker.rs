@@ -2856,6 +2856,9 @@ mod tests {
         limit: Option<u64>,
         /// The peer ends connections after their last response
         peer_closes: bool,
+        /// Done after this many requests: the window ends once they were
+        /// answered or timed out, even if a busy machine takes long to run it
+        quota: Option<u64>,
     }
 
     /// A masstree-like response the fake protocol parses when `tagged`: a
@@ -2930,6 +2933,10 @@ mod tests {
 
         fn preload_pending(&self, _: usize) -> bool {
             self.next_id < self.preload
+        }
+
+        fn is_done(&self) -> bool {
+            self.quota.is_some_and(|quota| self.next_id >= quota)
         }
 
         fn name(&self) -> &'static str {
@@ -3639,12 +3646,14 @@ mod tests {
 
     #[test]
     fn a_ready_connection_restarts_the_busy_poll() {
+        // Time off the CPU doesn't count, neither for the budget nor the drain
+        let _clock = timing::test_clock::TestClock::start();
         let factory = FakeFactory::default();
         let mut worker = fake_worker(&factory, 2, Box::new(UniformPolicyScheduler::closed_loop()));
         worker.set_busy_poll(Some(Duration::from_millis(5)));
         worker.send_requests().unwrap();
         worker.last_io_ns = timing::time_ns();
-        thread::sleep(Duration::from_millis(6));
+        timing::test_clock::advance(Duration::from_millis(6));
         // The budget has passed: the drain's first poll waits, and its
         // response restarts the spin, which lasts until the budget passes
         // again, while the second request stays pending to the deadline
@@ -4068,13 +4077,17 @@ mod tests {
 
     #[test]
     fn preload_requests_are_neither_measured_nor_scheduled() {
+        // Time off the CPU doesn't count, so the window's sends are made
+        let _clock = timing::test_clock::TestClock::start();
         let factory = FakeFactory::default();
         // One request every 10 ms: preload goes out at once, off the schedule
         let scheduler = Box::new(UniformPolicyScheduler::fixed_rate(100.0));
         let mut worker = fake_worker(&factory, 4, scheduler);
         worker.protocols.get_mut(&0).unwrap().preload = 3;
         worker.config.duration = Duration::from_millis(25);
-        let replies = (0u64..3).map(|id| Ok(id.to_le_bytes().to_vec()));
+        let mut replies: Vec<_> = (0u64..3).map(|id| Ok(id.to_le_bytes().to_vec())).collect();
+        // The last one isn't there yet when the worker first looks for it
+        replies.insert(2, Ok(Vec::new()));
         factory.0.lock().unwrap().responses.extend(replies);
         let mut samples = [Some(100), Some(200)].into_iter();
         let preload = Some(PreloadBarrier::Alone(None));
@@ -5378,24 +5391,47 @@ mod tests {
 
     #[test]
     fn open_loop_keeps_sending_through_losses_with_a_request_timeout() {
-        let factory = FakeFactory::default();
-        factory.0.lock().unwrap().datagram = true;
-        factory.0.lock().unwrap().live_timestamps = true;
-        let mut worker =
-            fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
-        worker.set_request_timeout(0, Some(Duration::from_millis(5)));
+        const SENDS: u64 = 10;
+        const TIMEOUT: Duration = Duration::from_millis(5);
+        let lossy_worker = |factory: &FakeFactory| {
+            factory.0.lock().unwrap().datagram = true;
+            factory.0.lock().unwrap().live_timestamps = true;
+            let scheduler = Box::new(UniformPolicyScheduler::fixed_rate(1000.0));
+            let mut worker = fake_worker(factory, 1, scheduler);
+            worker.set_request_timeout(0, Some(TIMEOUT));
+            // Far longer than the test takes on a machine with a free CPU
+            worker.config.duration = Duration::from_secs(10);
+            worker.config.drain_timeout = Duration::from_secs(10);
+            worker
+        };
+
         // Nothing is ever answered; each timeout frees the single slot
-        let start = std::time::Instant::now();
+        let factory = FakeFactory::default();
+        let mut worker = lossy_worker(&factory);
+        worker.protocols.get_mut(&0).unwrap().quota = Some(SENDS);
         worker.run().unwrap();
-        assert!(start.elapsed() < Duration::from_millis(100) + FAKE_DRAIN_TIMEOUT * 3);
         let counts = worker.stats.request_counts_global();
-        assert!(counts.sent >= 10 && counts.sent <= 21, "{counts:?}");
-        // Every request timed out, in the window or during the drain
-        assert_eq!((counts.timed_out, counts.completed, counts.failed), (counts.sent, 0, 0));
-        assert!(!worker.has_pending());
-        assert!(counts.unsent >= 70, "{counts:?}");
+        assert_eq!((counts.sent, counts.timed_out), (SENDS, SENDS), "{counts:?}");
+        assert_eq!((counts.completed, counts.failed), (0, 0), "{counts:?}");
+        // The next one goes out no sooner than the timeout, and no poll
+        // waits past it
+        let (start_ns, end_ns) = worker.stats.measurement_window_ns().unwrap();
+        assert!(Duration::from_nanos(end_ns - start_ns) >= TIMEOUT * SENDS as u32);
+        let longest_wait = factory.0.lock().unwrap().timeouts.iter().copied().max().unwrap();
+        assert!(longest_wait <= TIMEOUT, "{longest_wait:?}");
+        // At least 5 arrivals came due for each one sent
+        assert!(counts.unsent >= 3 * SENDS, "{counts:?}");
         assert!(counts.late_sends > 0, "the blocked schedule shows as send lag");
         assert_eq!(global(&worker).latency_sample_count, 0);
+
+        // One still pending when the window ends times out during the drain
+        let factory = FakeFactory::default();
+        let mut worker = lossy_worker(&factory);
+        worker.send_requests().unwrap();
+        worker.drain_responses().unwrap();
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.timed_out), (1, 1), "{counts:?}");
+        assert!(!worker.has_pending());
     }
 
     #[test]
@@ -5508,6 +5544,8 @@ mod tests {
         )
         .with_udp_framing();
         let mut worker = udp_worker(addr, protocol, 2, Duration::from_millis(200));
+        // No response is late only because the server's thread got no CPU
+        worker.set_request_timeout(0, Some(Duration::from_secs(10)));
         worker.run().unwrap();
         let counts = worker.stats.request_counts_global();
         assert!(counts.completed > 20, "{counts:?}");
@@ -6907,6 +6945,8 @@ mod tests {
         ];
         for (preload, warmup, before, between) in cases {
             let case = format!("preload {preload}, warmup {warmup:?}");
+            // Time off the CPU doesn't count, so the window's send is made
+            let _clock = timing::test_clock::TestClock::start();
             let factory = FakeFactory::default();
             {
                 let mut io = factory.0.lock().unwrap();
@@ -7136,6 +7176,8 @@ mod tests {
         preload: u64,
         drops: Option<RxDrops>,
     ) -> (Result<()>, Worker<FakeGroup, FakeProtocol>, FakeFactory) {
+        // Time off the CPU doesn't count, so the window's send is made
+        let _clock = timing::test_clock::TestClock::start();
         let factory = FakeFactory::default();
         {
             let mut io = factory.0.lock().unwrap();
@@ -7553,11 +7595,14 @@ mod tests {
     fn send_lag_summary_tracks_max_timestamp_and_invalid_wall_clock() {
         // Anchor a fresh schedule, then stall in the measurement start hook so the
         // first arrivals go out >= 5ms late (> 100 us) right after the wall anchor.
+        // The window ends once 16 were answered, or after the full second.
         let factory = FakeFactory::default();
         factory.0.lock().unwrap().live_timestamps = true;
+        factory.0.lock().unwrap().echo = true;
         let mut worker =
             fake_worker(&factory, 32, Box::new(UniformPolicyScheduler::fixed_rate(1_000.0)));
-        worker.config.duration = Duration::from_millis(40);
+        worker.protocols.get_mut(&0).unwrap().quota = Some(16);
+        worker.config.duration = Duration::from_secs(1);
         let hook = Arc::new(MeasurementHook::new(
             1,
             || {
@@ -7596,9 +7641,11 @@ mod tests {
         ] {
             let factory = FakeFactory::default();
             factory.0.lock().unwrap().live_timestamps = true;
+            factory.0.lock().unwrap().echo = true;
             let mut worker =
                 fake_worker(&factory, 16, Box::new(UniformPolicyScheduler::fixed_rate(1_000.0)));
-            worker.config.duration = Duration::from_millis(20);
+            worker.protocols.get_mut(&0).unwrap().quota = Some(8);
+            worker.config.duration = Duration::from_secs(1);
             let hook = Arc::new(MeasurementHook::new(
                 1,
                 || {
@@ -7629,11 +7676,14 @@ mod tests {
     #[test]
     fn send_lag_summary_buckets_late_sends_by_second() {
         // Second 0: stall 5ms before loop starts -> late sends land in bucket 0.
+        // The window ends once 8 were answered, or after the full second.
         let factory = FakeFactory::default();
         factory.0.lock().unwrap().live_timestamps = true;
+        factory.0.lock().unwrap().echo = true;
         let mut worker =
             fake_worker(&factory, 32, Box::new(UniformPolicyScheduler::fixed_rate(500.0)));
-        worker.config.duration = Duration::from_millis(30);
+        worker.protocols.get_mut(&0).unwrap().quota = Some(8);
+        worker.config.duration = Duration::from_secs(1);
         let hook = Arc::new(MeasurementHook::new(
             1,
             || {
@@ -7649,13 +7699,16 @@ mod tests {
         assert!(sec0.late_sends_per_sec[0] > 0);
         assert_eq!(sec0.late_sends_per_sec[0], worker.stats.request_counts_global().late_sends);
 
-        // Second 1: stall 1.05s before loop starts with duration 1.15s -> all backlogged
-        // late sends occur at elapsed >= 1.05s (bucket 1), leaving bucket 0 at 0.
+        // Second 1: stall 1.05s before loop starts with duration 2s, cut short once the
+        // 11 arrivals of the stall were answered -> all backlogged late sends occur at
+        // elapsed >= 1.05s (bucket 1), leaving bucket 0 at 0.
         let factory = FakeFactory::default();
         factory.0.lock().unwrap().live_timestamps = true;
+        factory.0.lock().unwrap().echo = true;
         let mut worker =
             fake_worker(&factory, 32, Box::new(UniformPolicyScheduler::fixed_rate(10.0)));
-        worker.config.duration = Duration::from_millis(1_150);
+        worker.protocols.get_mut(&0).unwrap().quota = Some(11);
+        worker.config.duration = Duration::from_secs(2);
         let hook = Arc::new(MeasurementHook::new(
             1,
             || {
@@ -7699,6 +7752,8 @@ mod tests {
     fn cap_blocked_sends_group_dispatch_when_cap_binds() {
         use crate::scheduler::FixedRatePolicy;
         for max_pending in [1, 2] {
+            // Time off the CPU doesn't count, so each arrival goes out alone
+            let _clock = timing::test_clock::TestClock::start();
             let factory = FakeFactory::default();
             factory.0.lock().unwrap().live_timestamps = true;
             // 2 connections sharing a 1000 req/s arrival process (1 ms interval)
