@@ -279,10 +279,14 @@ mod tests {
 
     #[test]
     fn test_normal_basic() {
-        let mut dist = NormalDistribution::new(100.0, 10.0).expect("Failed to create Normal");
-        let samples: Vec<f64> = (0..1000).map(|_| dist.sample()).collect();
-        for sample in &samples {
-            assert!(*sample > 50.0 && *sample < 150.0, "Sample {} far from mean", sample);
-        }
+        let mut dist =
+            NormalDistribution::with_seed(100.0, 10.0, Some(1)).expect("Failed to create Normal");
+        let samples: Vec<f64> = (0..10_000).map(|_| dist.sample()).collect();
+        let count = samples.len() as f64;
+        let mean = samples.iter().sum::<f64>() / count;
+        let std_dev = (samples.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / count).sqrt();
+        // Ten standard errors or more, so another generator's numbers pass too
+        assert!((mean - 100.0).abs() < 1.0, "mean {mean}");
+        assert!((std_dev - 10.0).abs() < 1.0, "standard deviation {std_dev}");
     }
 }
