@@ -183,18 +183,20 @@
           separateDebugInfo = true;
           CARGO_PROFILE_RELEASE_DEBUG = "limited";
 
-          # Rhea's bench packaging contract: debug/share/rhea/sources/<name> is the source tree the build
-          # had at <build dir>/<name>, which DWARF paths refer to; profilers then need nothing else.
+          # Rhea's bench packaging contract: debug/share/rhea/sources has the source trees that DWARF
+          # paths refer to, in a directory for each component; profilers then need nothing else.
+          #   /build/<X>/a.c is share/rhea/sources/<component>/<X>/a.c
+          #   any other name is share/rhea/sources/<component>/<the name without its leading slash>
           # Upstream remaps the standard library to /rustc/<commit> and its crates to /rust/deps.
           postFixup = ''
             sources=$debug/share/rhea/sources
-            mkdir -p $sources
             commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
             [ -n "$commit" ] || { echo "rustc -vV gives no commit-hash" >&2; exit 1; }
-            ln -s ${rustStdSrc}/${rustSrcTop} $sources/$commit
-            ln -s ${rustStdSrc}/${rustSrcTop}/vendor $sources/deps
-            ln -s $cargoDeps $sources/$(stripHash $cargoDeps)
-            ln -s $src $sources/$(stripHash $src)
+            mkdir -p $sources/xylem $sources/rust/rustc $sources/rust/rust
+            ln -s $src $sources/xylem/$(stripHash $src)
+            ln -s $cargoDeps $sources/xylem/$(stripHash $cargoDeps)
+            ln -s ${rustStdSrc}/${rustSrcTop} $sources/rust/rustc/$commit
+            ln -s ${rustStdSrc}/${rustSrcTop}/vendor $sources/rust/rust/deps
           '';
 
           meta = with pkgs.lib; {
