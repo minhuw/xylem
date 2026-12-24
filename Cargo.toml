@@ -40,9 +40,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 
 
-# Time
-humantime-serde = "1.1"
-
 # CPU affinity
 core_affinity = "0.8"
 

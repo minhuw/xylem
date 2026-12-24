@@ -73,24 +73,28 @@ pub struct ExperimentConfig {
     /// Experiment duration. Optional when every traffic group is a `"stream"`
     /// group with a finite `bytes` limit; when both `duration` and `bytes` are
     /// set, whichever is reached first ends the measurement window.
-    #[serde(default, with = "humantime_serde", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "xylem_core::duration::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "Option<String>")]
     pub duration: Option<Duration>,
     /// Optional time-based warm-up before the measurement window begins
     /// (default 0s). Traffic sent/received during warm-up is excluded from
     /// statistics; byte streams remain continuous across the boundary.
-    #[serde(with = "humantime_serde", default)]
+    #[serde(with = "xylem_core::duration", default)]
     #[schemars(with = "String")]
     pub warmup: Duration,
     /// Optional quiescent hold after the last response is drained, before
     /// closing connections (default 0s). Keeps connections open while polling
     /// the transport without sending new requests.
-    #[serde(with = "humantime_serde", default)]
+    #[serde(with = "xylem_core::duration", default)]
     #[schemars(with = "String")]
     pub idle_hold: Duration,
     /// Longest wait for pending responses after the measurement window
     /// (default 1s). Requests still pending then count as timed out.
-    #[serde(with = "humantime_serde", default = "default_drain_timeout")]
+    #[serde(with = "xylem_core::duration", default = "default_drain_timeout")]
     #[schemars(with = "String")]
     pub drain_timeout: Duration,
     /// Longest time a connection may take to set up (default 10s), counted
@@ -98,7 +102,7 @@ pub struct ExperimentConfig {
     /// (such as Redis AUTH or the HTTP/2 preface) has not finished by then
     /// fails the run. Also the longest a thread may receive nothing while
     /// it preloads (such as an insert phase)
-    #[serde(with = "humantime_serde", default = "default_setup_timeout")]
+    #[serde(with = "xylem_core::duration", default = "default_setup_timeout")]
     #[schemars(with = "String")]
     pub setup_timeout: Duration,
     /// With kernel or hardware timestamps, how long the latency sample of a
@@ -106,7 +110,7 @@ pub struct ExperimentConfig {
     /// the stamp, counted from the receive (default 10ms). The request
     /// completes at once; a sample whose stamp has not arrived by then is
     /// measured in cycles and counts in `kernel_split_missing.tx`
-    #[serde(with = "humantime_serde", default = "default_tx_timestamp_timeout")]
+    #[serde(with = "xylem_core::duration", default = "default_tx_timestamp_timeout")]
     #[schemars(with = "String")]
     pub tx_timestamp_timeout: Duration,
     /// Busy-poll: for this many microseconds after each send and each poll
@@ -227,7 +231,7 @@ fn default_theme() -> String {
 #[serde(deny_unknown_fields)]
 pub struct StatsConfig {
     /// Time bucket duration for per-second per-connection records
-    #[serde(default = "default_bucket_duration", with = "humantime_serde")]
+    #[serde(default = "default_bucket_duration", with = "xylem_core::duration")]
     #[schemars(with = "String")]
     pub bucket_duration: Duration,
     /// Include per-second per-connection records in JSON output
@@ -2927,6 +2931,34 @@ file = "test.json"
 
         let config = ProfileConfig::from_file(tmpfile.path()).unwrap();
         assert_eq!(config.experiment.duration, Some(Duration::from_secs(150)));
+    }
+
+    #[test]
+    fn experiment_durations_default_when_missing_and_are_written_as_text() {
+        let config: ExperimentConfig = toml::from_str("name = \"defaults\"").unwrap();
+        assert_eq!(config.duration, None);
+        assert_eq!(config.warmup, Duration::ZERO);
+        assert_eq!(config.idle_hold, Duration::ZERO);
+        assert_eq!(config.drain_timeout, Duration::from_secs(1));
+        assert_eq!(config.setup_timeout, Duration::from_secs(10));
+        assert_eq!(config.tx_timestamp_timeout, Duration::from_millis(10));
+        let written = toml::Value::try_from(&config).unwrap();
+        assert!(written.get("duration").is_none(), "{written}");
+        assert_eq!(written["warmup"].as_str(), Some("0s"));
+        assert_eq!(written["tx_timestamp_timeout"].as_str(), Some("10ms"));
+
+        let config: ExperimentConfig =
+            toml::from_str("name = \"set\"\nduration = \"90 seconds\"\nwarmup = \"1.5s\"").unwrap();
+        assert_eq!(config.duration, Some(Duration::from_secs(90)));
+        assert_eq!(config.warmup, Duration::from_millis(1_500));
+        let written = toml::Value::try_from(&config).unwrap();
+        assert_eq!(written["duration"].as_str(), Some("1m 30s"));
+        assert_eq!(written["warmup"].as_str(), Some("1s 500ms"));
+
+        let path = "../tests/redis/redis-bench.toml";
+        let set = ["experiment.duration=30x".to_string()];
+        let error = ProfileConfig::from_file_with_overrides(path, &set).unwrap_err();
+        assert!(format!("{error:#}").contains("unknown unit \"x\""), "{error:#}");
     }
 
     #[test]

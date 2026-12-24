@@ -89,7 +89,7 @@ response that lost a datagram never completes; its request times out.
 
 UDP does not retransmit, so a lost request or response would leave its request
 pending, and a closed-loop connection with pipeline depth D would stall after
-D losses. Each UDP group therefore has a `request_timeout` (humantime,
+D losses. Each UDP group therefore has a `request_timeout` (such as `"500ms"`,
 default `1s`), counted from the send. A request still pending when it expires:
 
 - frees its pipeline slot, so the connection sends again;

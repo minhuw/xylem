@@ -50,7 +50,11 @@ pub struct TrafficGroupConfig {
     /// frees its pipeline slot, and counts as timed out without a latency
     /// (e.g., "500ms"). Only for transport "udp", where it defaults to 1s;
     /// stream transports retransmit and never time out requests.
-    #[serde(default, with = "humantime_serde", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::duration::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub request_timeout: Option<Duration>,
     /// What an error reply (a Redis error, an HTTP 4xx or 5xx, ...) does:
@@ -208,11 +212,11 @@ pub enum PolicyConfig {
         /// Amplitude - how much rate varies above/below base
         amplitude: f64,
         /// Period duration (e.g., "60s", "24h")
-        #[serde(with = "humantime_serde")]
+        #[serde(with = "crate::duration")]
         #[cfg_attr(feature = "schema", schemars(with = "String"))]
         period: std::time::Duration,
         /// Optional phase shift
-        #[serde(default, with = "humantime_serde")]
+        #[serde(default, with = "crate::duration::option")]
         #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
         phase_shift: Option<std::time::Duration>,
         /// How arrivals reach the connections: "connection" (default) or "group"
@@ -226,7 +230,7 @@ pub enum PolicyConfig {
         /// Ending rate in requests per second
         end_rate: f64,
         /// Ramp duration
-        #[serde(with = "humantime_serde")]
+        #[serde(with = "crate::duration")]
         #[cfg_attr(feature = "schema", schemars(with = "String"))]
         duration: std::time::Duration,
         /// How arrivals reach the connections: "connection" (default) or "group"
@@ -240,11 +244,11 @@ pub enum PolicyConfig {
         /// Peak rate during spike
         spike_rate: f64,
         /// When the spike starts
-        #[serde(with = "humantime_serde")]
+        #[serde(with = "crate::duration")]
         #[cfg_attr(feature = "schema", schemars(with = "String"))]
         spike_start: std::time::Duration,
         /// How long the spike lasts
-        #[serde(with = "humantime_serde")]
+        #[serde(with = "crate::duration")]
         #[cfg_attr(feature = "schema", schemars(with = "String"))]
         spike_duration: std::time::Duration,
         /// How arrivals reach the connections: "connection" (default) or "group"
@@ -258,7 +262,7 @@ pub enum PolicyConfig {
         /// Maximum rate (end of ramp)
         max_rate: f64,
         /// Period for one complete cycle
-        #[serde(with = "humantime_serde")]
+        #[serde(with = "crate::duration")]
         #[cfg_attr(feature = "schema", schemars(with = "String"))]
         period: std::time::Duration,
         /// How arrivals reach the connections: "connection" (default) or "group"
@@ -1082,6 +1086,126 @@ mod tests {
             let error = serde_json::from_value::<PolicyConfig>(with_unknown).unwrap_err();
             assert!(error.to_string().contains("unknown field `bogus`"), "{policy}: {error}");
         }
+    }
+
+    /// A sinusoidal policy's `period` read from `text`, and as it writes it back
+    fn read_period(text: &str) -> serde_json::Result<(Duration, String)> {
+        let policy: PolicyConfig = serde_json::from_value(serde_json::json!({
+            "type": "sinusoidal", "base_rate": 1.0, "amplitude": 1.0, "period": text
+        }))?;
+        let written = serde_json::to_value(&policy)?["period"].as_str().unwrap().to_string();
+        let PolicyConfig::Sinusoidal { period, .. } = policy else {
+            panic!("{policy:?}")
+        };
+        Ok((period, written))
+    }
+
+    #[test]
+    fn durations_take_every_unit_name() {
+        const DAY: u64 = 86_400;
+        let units: [(&[&str], Duration, &str); 10] = [
+            (&["nanos", "nsec", "ns"], Duration::from_nanos(2), "2ns"),
+            (&["usec", "us", "µs"], Duration::from_micros(2), "2us"),
+            (&["millis", "msec", "ms"], Duration::from_millis(2), "2ms"),
+            (&["seconds", "second", "secs", "sec", "s"], Duration::from_secs(2), "2s"),
+            (&["minutes", "minute", "mins", "min", "m"], Duration::from_secs(120), "2m"),
+            (&["hours", "hour", "hrs", "hr", "h"], Duration::from_secs(7_200), "2h"),
+            (&["days", "day", "d"], Duration::from_secs(2 * DAY), "2days"),
+            (&["weeks", "week", "wks", "wk", "w"], Duration::from_secs(14 * DAY), "14days"),
+            // 30.44 and 365.25 days
+            (&["months", "month", "M"], Duration::from_secs(2 * 2_630_016), "2months"),
+            (
+                &["years", "year", "yrs", "yr", "y"],
+                Duration::from_secs(2 * 31_557_600),
+                "2years",
+            ),
+        ];
+        for (names, value, written) in units {
+            for name in names {
+                for text in [format!("2{name}"), format!("2 {name}")] {
+                    assert_eq!(read_period(&text).unwrap(), (value, written.into()), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn durations_are_read_and_written_back_with_the_same_value() {
+        for (text, value, written) in [
+            ("0", Duration::ZERO, "0s"),
+            ("0s", Duration::ZERO, "0s"),
+            ("1ns", Duration::from_nanos(1), "1ns"),
+            ("30s", Duration::from_secs(30), "30s"),
+            ("90s", Duration::from_secs(90), "1m 30s"),
+            ("1m 30s", Duration::from_secs(90), "1m 30s"),
+            ("1h30m", Duration::from_secs(5_400), "1h 30m"),
+            ("1hour 12min 5s", Duration::from_secs(4_325), "1h 12m 5s"),
+            ("5s 1h 5s", Duration::from_secs(3_610), "1h 10s"),
+            ("1day", Duration::from_secs(86_400), "1day"),
+            ("1.5s", Duration::from_millis(1_500), "1s 500ms"),
+            ("0.5d", Duration::from_secs(43_200), "12h"),
+            (" 10 ms ", Duration::from_millis(10), "10ms"),
+            ("1 000ms", Duration::from_secs(1), "1s"),
+            ("1s 2ms 3us 4ns", Duration::new(1, 2_003_004), "1s 2ms 3us 4ns"),
+            (
+                "18446744073709551615s 999999999ns",
+                Duration::MAX,
+                "584542046090years 7months 15days 17h 5m 3s 999ms 999us 999ns",
+            ),
+        ] {
+            assert_eq!(read_period(text).unwrap(), (value, written.into()), "{text}");
+            assert_eq!(read_period(written).unwrap(), (value, written.into()), "{written}");
+        }
+    }
+
+    #[test]
+    fn malformed_durations_are_refused_with_the_text_and_a_reason() {
+        for (text, reason) in [
+            ("", "it is empty"),
+            (" ", "it is empty"),
+            ("30", "expected a unit such as s or ms at the end"),
+            ("1h 5", "expected a unit such as s or ms at the end"),
+            ("s", "expected a digit, found 's'"),
+            ("-1s", "expected a digit, found '-'"),
+            (".5s", "expected a digit, found '.'"),
+            ("PT1H", "expected a digit, found 'P'"),
+            ("1.s", "expected a digit, found 's'"),
+            ("1,5s", "expected a unit such as s or ms, found ','"),
+            ("1:30:00", "expected a unit such as s or ms, found ':'"),
+            ("30x", "unknown unit \"x\""),
+            ("30S", "unknown unit \"S\""),
+            ("5milliseconds", "unknown unit \"milliseconds\""),
+            ("1.5ns", "the fraction is too fine for ns"),
+            ("0.0001h", "the fraction is too fine for h"),
+            ("18446744073709551616s", "a number is too large"),
+            ("18446744073709551615s 1000000000ns", "the sum is too large"),
+        ] {
+            let error = read_period(text).unwrap_err().to_string();
+            let expected = format!("invalid value: string {text:?}, expected a duration ({reason}");
+            assert!(error.starts_with(&expected), "{text:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn optional_durations_may_be_missing_or_null() {
+        let policy = serde_json::json!({
+            "type": "sinusoidal", "base_rate": 1.0, "amplitude": 1.0, "period": "1m"
+        });
+        let read = |phase_shift: Option<serde_json::Value>| {
+            let mut policy = policy.clone();
+            if let Some(value) = phase_shift {
+                policy["phase_shift"] = value;
+            }
+            let policy: PolicyConfig = serde_json::from_value(policy).unwrap();
+            let written = serde_json::to_value(&policy).unwrap()["phase_shift"].clone();
+            let PolicyConfig::Sinusoidal { phase_shift, .. } = policy else {
+                panic!("{policy:?}")
+            };
+            (phase_shift, written)
+        };
+        assert_eq!(read(None), (None, serde_json::Value::Null));
+        assert_eq!(read(Some(serde_json::Value::Null)), (None, serde_json::Value::Null));
+        assert_eq!(read(Some("15 sec".into())), (Some(Duration::from_secs(15)), "15s".into()));
     }
 
     #[test]

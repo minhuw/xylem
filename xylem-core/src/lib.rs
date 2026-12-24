@@ -5,6 +5,7 @@
 //! runtime, and workload generation.
 
 pub mod connection;
+pub mod duration;
 pub mod error;
 pub mod request_dump;
 pub mod scheduler;
