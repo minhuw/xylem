@@ -449,6 +449,16 @@
           "format": "uint8",
           "maximum": 255,
           "minimum": 0
+        },
+        "rx_desc": {
+          "description": "RX descriptors asked for each queue (ntcp's default when unset:\n1024): how many frames the NIC can hand over while the thread does\nsomething else. With the queue's 1024 TX descriptors they must stay\nbelow `mbufs_per_queue`. The device may grant another number within\nits limits; use a power of two, to which mlx5 rounds up. A larger\nring lowers the number of held frames past which ntcp copies\nreceived frames: 9671 at 1024 and 7367 at 4096 with the default pool",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1
         }
       },
       "additionalProperties": false,
@@ -520,13 +530,23 @@
           "minimum": 64
         },
         "rx_buffers_per_queue": {
-          "description": "RX buffers of each queue, more than its 1024 RX descriptors (ntcp's\ndefault when unset: 16384), allocated whole when the queue attaches:\n148 MB a queue at 16384 buffers of 9024 bytes (MTU 9000)",
+          "description": "RX buffers of each queue, more than its RX descriptors, `rx_desc`\n(ntcp's default when unset: 16384), allocated whole when the queue\nattaches: 148 MB a queue at 16384 buffers of 9024 bytes (MTU 9000)",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint32",
-          "minimum": 1025
+          "minimum": 3
+        },
+        "rx_desc": {
+          "description": "RX descriptors of each queue, a power of two below\n`rx_buffers_per_queue` (ntcp's default when unset: 1024): how many\nframes the NIC can hand over while the thread does something else. A\nlarger ring lowers the number of held frames past which ntcp copies\nreceived frames: 11472 at 1024 and 9168 at 4096 with the default\nbuffers",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 2
         }
       },
       "additionalProperties": false,

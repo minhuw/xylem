@@ -200,10 +200,12 @@ pub struct NtcpMlx5Config {
     /// through `gateway`
     pub prefix_len: u8,
     pub gateway: Option<Ipv4Addr>,
-    /// RX buffers of each queue, more than its RX descriptors (ntcp's
-    /// default [`PortConfig::rx_desc`], 1024), or ntcp's default
-    /// ([`PortConfig::rx_buffers_per_queue`], 16384)
+    /// RX buffers of each queue, more than its RX descriptors, or ntcp's
+    /// default ([`PortConfig::rx_buffers_per_queue`], 16384)
     pub rx_buffers_per_queue: Option<u32>,
+    /// RX descriptors of each queue, a power of two, or ntcp's default
+    /// ([`PortConfig::rx_desc`], 1024)
+    pub rx_desc: Option<u16>,
     /// Bytes of each RX buffer, at least the MTU plus 18 and a multiple of
     /// 64, or [`rx_buf_size`]'s for the MTU
     pub rx_buf_size: Option<u16>,
@@ -321,6 +323,34 @@ fn check_members(members: &[NtcpMlx5Member]) -> Result<()> {
     Ok(())
 }
 
+/// ntcp's settings of the port
+fn port_config(config: &NtcpMlx5Config) -> Result<PortConfig> {
+    let mut port = PortConfig::new(config.device.clone());
+    port.queues = config.members.len() as u16;
+    port.mtu = config.mtu;
+    // Only the members' IPv4 traffic and ARP; the kernel keeps the rest
+    port.isolate = true;
+    // As the DPDK backend's port: one queue per member with its address
+    // steered to it, checksum offload, and neither TSO nor LRO
+    port.rss = false;
+    port.tcp_segmentation = false;
+    port.tcp_lro = false;
+    port.checksum_offload = true;
+    port.rx_timestamps = false;
+    port.tx_timestamps = false;
+    port.tx_scheduling = false;
+    port.tx_chunk_size = TX_CHUNK_SIZE;
+    port.tx_chunks_per_queue = TX_CHUNKS;
+    if let Some(buffers) = config.rx_buffers_per_queue {
+        port.rx_buffers_per_queue = buffers;
+    }
+    if let Some(rx_desc) = config.rx_desc {
+        port.rx_desc = rx_desc;
+    }
+    port.rx_buf_size = rx_buf_size(config.mtu, config.rx_buf_size, port.rx_buf_size)?;
+    Ok(port)
+}
+
 impl NtcpMlx5Port {
     /// Open the port and install the members' flow rules, on the calling
     /// thread
@@ -328,27 +358,9 @@ impl NtcpMlx5Port {
         check_members(&config.members)?;
         let members = config.members.len();
         let device = &config.device;
-        let mut port_config = PortConfig::new(device.clone());
-        port_config.queues = members as u16;
-        port_config.mtu = config.mtu;
-        // Only the members' IPv4 traffic and ARP; the kernel keeps the rest
-        port_config.isolate = true;
-        // As the DPDK backend's port: one queue per member with its address
-        // steered to it, checksum offload, and neither TSO nor LRO
-        port_config.rss = false;
-        port_config.tcp_segmentation = false;
-        port_config.tcp_lro = false;
-        port_config.checksum_offload = true;
-        port_config.rx_timestamps = false;
-        port_config.tx_timestamps = false;
-        port_config.tx_scheduling = false;
-        port_config.tx_chunk_size = TX_CHUNK_SIZE;
-        port_config.tx_chunks_per_queue = TX_CHUNKS;
-        if let Some(buffers) = config.rx_buffers_per_queue {
-            port_config.rx_buffers_per_queue = buffers;
-        }
-        port_config.rx_buf_size =
-            rx_buf_size(config.mtu, config.rx_buf_size, port_config.rx_buf_size)?;
+        let port_config = port_config(&config)?;
+        // The driver makes the ring this size or fails: nothing adjusts it
+        let rx_desc = port_config.rx_desc;
         let (buffers, buf_size) = (port_config.rx_buffers_per_queue, port_config.rx_buf_size);
         let rx_bytes = u64::from(buffers) * u64::from(buf_size);
         let tx_bytes = (TX_CHUNKS * TX_CHUNK_SIZE) as u64;
@@ -380,7 +392,8 @@ impl NtcpMlx5Port {
         let mac = port.mac_address().map_err(|e| io_error("read the port's MAC address", e))?;
         tracing::info!(
             "ntcp mlx5: port {device} (netdev {netdev}, ifindex {}, {}, {}) mac={} queues={} \
-             mtu={} rx_mode={:?} rx_buffers_per_queue={buffers} rx_buf_size={buf_size} \
+             mtu={} rx_mode={:?} rx_desc={rx_desc} rx_buffers_per_queue={buffers} \
+             rx_buf_size={buf_size} \
              tx_chunks={TX_CHUNKS}x{TX_CHUNK_SIZE} isolated={} rx_checksum={} tx_checksum={} \
              empw={} vport_tx_packets={tx_packets}",
             vport.ifindex,
@@ -509,7 +522,7 @@ impl TransportFactory for NtcpMlx5Factory {
             tracing::warn!(
                 "ntcp mlx5: queue {} ({}) has a frame budget of {budget} RX buffers: every \
                  received frame will be copied instead of held by reference; raise \
-                 ntcp.mlx5.rx_buffers_per_queue to hold them",
+                 ntcp.mlx5.rx_buffers_per_queue or lower ntcp.mlx5.rx_desc to hold them",
                 self.member,
                 member.local_ip,
             );
@@ -584,6 +597,37 @@ mod tests {
             let error = rx_buf_size(9000, Some(size), 2048).unwrap_err().to_string();
             assert!(error.contains(&format!("ntcp.mlx5.rx_buf_size {size} must be")), "{error}");
             assert!(error.contains("9018-byte frame of ntcp.mtu 9000"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_configured_ring_and_buffers_reach_the_port() {
+        let mut config = NtcpMlx5Config {
+            device: "data1".to_string(),
+            mtu: 9000,
+            prefix_len: 24,
+            gateway: None,
+            rx_buffers_per_queue: None,
+            rx_desc: None,
+            rx_buf_size: None,
+            members: vec![NtcpMlx5Member {
+                local_ip: [10, 0, 0, 2].into(),
+                max_connections: 4,
+            }],
+        };
+        // ntcp's defaults, which xylem-cli's profile check repeats
+        // (MLX5_DEFAULT_RX_DESC, MLX5_DEFAULT_RX_BUFFERS)
+        let port = port_config(&config).unwrap();
+        assert_eq!((port.rx_desc, port.rx_buffers_per_queue), (1024, 16384));
+        port.validate().unwrap();
+        (config.rx_desc, config.rx_buffers_per_queue) = (Some(4096), Some(8192));
+        let port = port_config(&config).unwrap();
+        assert_eq!((port.rx_desc, port.rx_buffers_per_queue), (4096, 8192));
+        port.validate().unwrap();
+        // What the profile check refuses, ntcp would too
+        for (rx_desc, buffers) in [(1, 16384), (1000, 16384), (4096, 4096)] {
+            (config.rx_desc, config.rx_buffers_per_queue) = (Some(rx_desc), Some(buffers));
+            assert!(port_config(&config).unwrap().validate().is_err(), "{rx_desc} {buffers}");
         }
     }
 
@@ -728,6 +772,7 @@ mod tests {
             prefix_len: env("XYLEM_MLX5_PREFIX_LEN").parse().unwrap(),
             gateway: None,
             rx_buffers_per_queue: Some(4096),
+            rx_desc: None,
             rx_buf_size: None,
             members: members.clone(),
         })

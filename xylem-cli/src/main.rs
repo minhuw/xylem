@@ -1398,6 +1398,7 @@ fn start_ntcp_dpdk(
         prefix_len: dpdk.prefix_len,
         gateway: dpdk.gateway,
         mbufs_per_queue: dpdk.mbufs_per_queue,
+        rx_desc: dpdk.rx_desc,
         members,
     })
     .with_context(|| format!("Failed to start the DPDK port {}", dpdk.device))?;
@@ -1487,6 +1488,7 @@ fn start_ntcp_mlx5(
         prefix_len: mlx5.prefix_len,
         gateway: mlx5.gateway,
         rx_buffers_per_queue: mlx5.rx_buffers_per_queue,
+        rx_desc: mlx5.rx_desc,
         rx_buf_size: mlx5.rx_buf_size,
         members,
     })

@@ -311,6 +311,7 @@ fn memif_client_helper() {
         prefix_len: 24,
         gateway: None,
         mbufs_per_queue: None,
+        rx_desc: None,
         members: vec![NtcpDpdkMember {
             local_ip: CLIENT_IP,
             max_connections: 4,
@@ -397,6 +398,7 @@ fn memif_multi_queue_helper() {
         prefix_len: 24,
         gateway: None,
         mbufs_per_queue: None,
+        rx_desc: None,
         members: vec![
             NtcpDpdkMember {
                 local_ip: Ipv4Addr::new(10, 77, 0, 2),

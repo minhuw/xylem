@@ -173,6 +173,15 @@ const TX_CHUNK_BYTES: u64 = (64 << 10) + 64 + 128;
 /// mlx5's take about 0.4 MB with ntcp's 1024 descriptors each
 const RING_BYTES: u64 = 1 << 20;
 
+/// The same allowance for one descriptor, which larger rings take:
+/// [`RING_BYTES`] over ntcp's 1024 RX and 1024 TX descriptors
+const DESC_BYTES: u64 = RING_BYTES / 2048;
+
+/// The allowance for rings of `rx_desc` and `tx_desc` descriptors
+fn ring_bytes(rx_desc: u16, tx_desc: u16) -> u64 {
+    ((u64::from(rx_desc) + u64::from(tx_desc)) * DESC_BYTES).max(RING_BYTES)
+}
+
 /// struct rte_mempool (192 bytes), RTE_MAX_LCORE (128) rte_mempool_cache
 /// (8256 bytes each) and the pktmbuf pool's private area, a cache line
 const MEMPOOL_HEADER_BYTES: u64 = 192 + 128 * 8256 + 64;
@@ -189,6 +198,7 @@ fn gcd(a: u64, b: u64) -> u64 {
 }
 
 impl PortMemory {
+    /// With ntcp's default rings; [`ring_bytes`] gives `rings` for others
     fn new(queues: u16, mbufs: u32, data_size: u16, page_size: u64) -> Self {
         let (queues, mbufs) = (u64::from(queues), u64::from(mbufs));
         // rte_mbuf (128) and RTE_PKTMBUF_HEADROOM (128) before the data,
@@ -448,6 +458,9 @@ pub struct NtcpDpdkConfig {
     /// ([`PortConfig::mbufs_per_queue`]); `Port::start` refuses a number not
     /// above the queue's RX and TX descriptors
     pub mbufs_per_queue: Option<u32>,
+    /// RX descriptors asked for each queue, or ntcp's default
+    /// ([`PortConfig::rx_desc`], 1024); the device may grant another number
+    pub rx_desc: Option<u16>,
     /// Queue `i` belongs to member `i`
     pub members: Vec<NtcpDpdkMember>,
 }
@@ -464,6 +477,10 @@ pub struct NtcpDpdkPort {
     queues: Vec<Mutex<Option<QueueHandle>>>,
     /// Mbufs in each queue's pool, the configured number or ntcp's default
     mbufs_per_queue: u32,
+    /// Descriptors asked for each queue's rings, which the device may have
+    /// adjusted
+    rx_desc: u16,
+    tx_desc: u16,
     /// Destroyed when the port is dropped, after the workers' groups
     _flows: Mutex<Vec<Flow>>,
 }
@@ -545,6 +562,33 @@ fn eal_args(config: &NtcpDpdkConfig, cpu: usize) -> Vec<String> {
     args
 }
 
+/// ntcp's settings of the port, but for the mbufs' size, which depends on
+/// the device
+fn port_config(config: &NtcpDpdkConfig) -> PortConfig {
+    let mut port = PortConfig::new(config.device.clone());
+    port.queues = config.members.len() as u16;
+    port.mtu = config.mtu;
+    port.isolate = false;
+    port.rx_timestamps = config.members.iter().any(|m| m.nic_timestamps);
+    if let Some(mbufs) = config.mbufs_per_queue {
+        port.mbufs_per_queue = mbufs;
+    }
+    if let Some(rx_desc) = config.rx_desc {
+        port.rx_desc = rx_desc;
+    }
+    port
+}
+
+/// The frame budget of a queue whose device grants the rings asked for, by
+/// ntcp's formula (ntcp-io-dpdk's `rx_frame_budget`): its pool less the RX
+/// ring, a prefetched RX burst (32), twice the TX ring, and what the lcore
+/// cache of the thread keeps, 1.5 times its size (`ntcp_dpdk_pool_create`)
+fn requested_frame_budget(mbufs: u32, rx_desc: u16, tx_desc: u16) -> usize {
+    let cache = (mbufs / 2).min(256);
+    let kept = u32::from(rx_desc) + 32 + 2 * u32::from(tx_desc) + cache * 3 / 2;
+    mbufs.saturating_sub(kept) as usize
+}
+
 impl NtcpDpdkPort {
     /// Initialize EAL (once per process), start the port and install the
     /// members' flow rules, on the calling thread
@@ -566,15 +610,9 @@ impl NtcpDpdkPort {
         set_affinity(&original).map_err(|e| io_error("restore the CPU affinity after EAL", e))?;
         let eal = eal.map_err(|e| io_error("DPDK EAL initialization", e))?;
 
-        let mut port_config = PortConfig::new(config.device.clone());
-        port_config.queues = members as u16;
-        port_config.mtu = config.mtu;
-        port_config.isolate = false;
-        port_config.rx_timestamps = config.members.iter().any(|m| m.nic_timestamps);
-        if let Some(mbufs) = config.mbufs_per_queue {
-            port_config.mbufs_per_queue = mbufs;
-        }
+        let mut port_config = port_config(&config);
         let mbufs = port_config.mbufs_per_queue;
+        let (rx_desc, tx_desc) = (port_config.rx_desc, port_config.tx_desc);
         let facts = port_facts(&config.device)?;
         port_config.mbuf_data_size =
             mbuf_data_size(config.mtu, facts.l2_overhead, port_config.mbuf_data_size)?;
@@ -586,8 +624,15 @@ impl NtcpDpdkPort {
                 config.mtu, config.device, facts.max_frame
             )));
         }
-        let need =
-            PortMemory::new(port_config.queues, mbufs, port_config.mbuf_data_size, facts.page_size);
+        let need = PortMemory {
+            rings: ring_bytes(rx_desc, tx_desc),
+            ..PortMemory::new(
+                port_config.queues,
+                mbufs,
+                port_config.mbuf_data_size,
+                facts.page_size,
+            )
+        };
         let node = u32::try_from(facts.socket).ok();
         // Without hugepages, or with all of them mapped at init, DPDK has
         // only what is free in its heap
@@ -627,12 +672,15 @@ impl NtcpDpdkPort {
         check_rx_scatter(&port, &config.device)?;
         let mac = port.mac_address().map_err(|e| io_error("read the port's MAC address", e))?;
         tracing::info!(
-            "ntcp DPDK: port {} ({}) mac={} queues={} mbufs_per_queue={} mbuf_data_size={} \
-             rx_timestamps={} rx_checksum={} tx_checksum={} shim_build={}",
+            "ntcp DPDK: port {} ({}) mac={} queues={} rx_desc={} (requested) mbufs_per_queue={} \
+             mbuf_data_size={} rx_timestamps={} rx_checksum={} tx_checksum={} shim_build={}",
             port.port_id(),
             config.device,
             mac.map(|o| format!("{o:02x}")).join(":"),
             port.queues(),
+            // ntcp's Port does not tell what the device granted: the frame
+            // budget shows it once a queue is attached (`create_group`)
+            rx_desc,
             mbufs,
             mbuf_data_size,
             port.clock().is_some(),
@@ -684,6 +732,8 @@ impl NtcpDpdkPort {
             neighbors,
             queues,
             mbufs_per_queue: mbufs,
+            rx_desc,
+            tx_desc,
             _flows: Mutex::new(flows),
         }))
     }
@@ -724,6 +774,18 @@ impl TransportFactory for NtcpDpdkFactory {
         let budget = queue.rx_frame_budget().ok_or_else(|| {
             Error::Config(format!("DPDK queue {} reports no frame budget", self.member))
         })?;
+        let requested =
+            requested_frame_budget(self.port.mbufs_per_queue, self.port.rx_desc, self.port.tx_desc);
+        // Every queue of the port has the same rings
+        if self.member == 0 && budget != requested {
+            tracing::warn!(
+                "ntcp DPDK: the device granted other descriptor rings than requested \
+                 (rx_desc={}, {} TX descriptors): each queue's frame budget is {budget}, not \
+                 {requested}",
+                self.port.rx_desc,
+                self.port.tx_desc,
+            );
+        }
         // ntcp copies an arrival while more than 3/4 F frames are out, the
         // arrival included
         if budget * 3 / 4 == 0 {
@@ -731,7 +793,7 @@ impl TransportFactory for NtcpDpdkFactory {
                 "ntcp DPDK: queue {} ({}) has a frame budget of {budget} mbufs \
                  (mbufs_per_queue={} less the RX and TX rings and the lcore cache): every \
                  received frame will be copied instead of held by reference; raise \
-                 ntcp.dpdk.mbufs_per_queue to hold them",
+                 ntcp.dpdk.mbufs_per_queue or lower ntcp.dpdk.rx_desc to hold them",
                 self.member,
                 member.local_ip,
                 self.port.mbufs_per_queue,
@@ -781,8 +843,37 @@ mod tests {
             prefix_len: 24,
             gateway: None,
             mbufs_per_queue: None,
+            rx_desc: None,
             members: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_configured_rings_and_pools_reach_the_port() {
+        let ntcp = PortConfig::new("net_ring0");
+        let mut config = config("net_ring0", &[]);
+        let port = port_config(&config);
+        assert_eq!((port.rx_desc, port.mbufs_per_queue), (ntcp.rx_desc, ntcp.mbufs_per_queue));
+        assert_eq!((port.rx_desc, port.tx_desc, port.mbufs_per_queue), (1024, 1024, 16383));
+        (config.rx_desc, config.mbufs_per_queue) = (Some(4096), Some(32767));
+        let port = port_config(&config);
+        assert_eq!((port.rx_desc, port.tx_desc, port.mbufs_per_queue), (4096, 1024, 32767));
+    }
+
+    #[test]
+    fn the_requested_frame_budget_is_ntcp_s_for_granted_rings() {
+        // Both seen on a net_af_packet port, which grants what it is asked
+        assert_eq!(requested_frame_budget(16383, 1024, 1024), 12_895);
+        assert_eq!(requested_frame_budget(16383, 4096, 1024), 9_823);
+        assert_eq!(requested_frame_budget(3071, 1024, 1024), 0);
+    }
+
+    #[test]
+    fn the_ring_allowance_grows_with_the_rings_and_never_shrinks() {
+        assert_eq!(ring_bytes(1024, 1024), RING_BYTES);
+        assert_eq!(ring_bytes(64, 1024), RING_BYTES);
+        assert_eq!(ring_bytes(4096, 1024), 5 << 19);
+        assert_eq!(ring_bytes(u16::MAX, u16::MAX), 2 * 65535 * 512);
     }
 
     #[test]

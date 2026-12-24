@@ -26,8 +26,14 @@ pub const SUPPORTED_AF_XDP: bool = cfg!(all(target_os = "linux", feature = "ntcp
 /// Whether this build can run the ntcp transport's mlx5 backend
 pub const SUPPORTED_MLX5: bool = cfg!(all(target_os = "linux", feature = "ntcp-mlx5"));
 
-/// ntcp's mlx5 RX descriptors of each queue, which xylem leaves at ntcp's
+/// ntcp's mbufs in each DPDK queue's pool unless `mbufs_per_queue` is set
+pub const DPDK_DEFAULT_MBUFS: u32 = 16383;
+
+/// The TX descriptors of each DPDK queue, which xylem leaves at ntcp's
 /// default
+pub const DPDK_TX_DESC: u16 = 1024;
+
+/// ntcp's mlx5 RX descriptors of each queue unless `rx_desc` is set
 pub const MLX5_DEFAULT_RX_DESC: u16 = 1024;
 
 /// ntcp's mlx5 RX buffers of each queue unless `rx_buffers_per_queue` is set
@@ -145,6 +151,16 @@ pub struct NtcpDpdk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub mbufs_per_queue: Option<u32>,
+    /// RX descriptors asked for each queue (ntcp's default when unset:
+    /// 1024): how many frames the NIC can hand over while the thread does
+    /// something else. With the queue's 1024 TX descriptors they must stay
+    /// below `mbufs_per_queue`. The device may grant another number within
+    /// its limits; use a power of two, to which mlx5 rounds up. A larger
+    /// ring lowers the number of held frames past which ntcp copies
+    /// received frames: 9671 at 1024 and 7367 at 4096 with the default pool
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub rx_desc: Option<u16>,
 }
 
 /// The network interface of backend "af_xdp"
@@ -197,12 +213,21 @@ pub struct NtcpMlx5 {
     /// Router for destinations outside that network
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<Ipv4Addr>,
-    /// RX buffers of each queue, more than its 1024 RX descriptors (ntcp's
-    /// default when unset: 16384), allocated whole when the queue attaches:
-    /// 148 MB a queue at 16384 buffers of 9024 bytes (MTU 9000)
+    /// RX buffers of each queue, more than its RX descriptors, `rx_desc`
+    /// (ntcp's default when unset: 16384), allocated whole when the queue
+    /// attaches: 148 MB a queue at 16384 buffers of 9024 bytes (MTU 9000)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 1025))]
+    #[schemars(range(min = 3))]
     pub rx_buffers_per_queue: Option<u32>,
+    /// RX descriptors of each queue, a power of two below
+    /// `rx_buffers_per_queue` (ntcp's default when unset: 1024): how many
+    /// frames the NIC can hand over while the thread does something else. A
+    /// larger ring lowers the number of held frames past which ntcp copies
+    /// received frames: 11472 at 1024 and 9168 at 4096 with the default
+    /// buffers
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 2))]
+    pub rx_desc: Option<u16>,
     /// Bytes of each RX buffer, a multiple of 64 that holds a frame of
     /// `ntcp.mtu` plus 18 bytes (when unset: that frame rounded up to 64
     /// bytes, 9024 at MTU 9000, and 2048 at least). ntcp receives each frame
@@ -381,6 +406,21 @@ fn validate_dpdk(config: &NtcpConfig, threads: &[usize]) -> Result<()> {
              got 0; leave it out for ntcp's default"
         );
     }
+    if let Some(rx_desc) = dpdk.rx_desc {
+        if rx_desc == 0 {
+            bail!("ntcp.dpdk.rx_desc must be above 0, got 0; leave it out for ntcp's default");
+        }
+        // Without it the port alone judges the pool, by the rings its device
+        // grants
+        let mbufs = dpdk.mbufs_per_queue.unwrap_or(DPDK_DEFAULT_MBUFS);
+        if u32::from(rx_desc) + u32::from(DPDK_TX_DESC) >= mbufs {
+            bail!(
+                "ntcp.dpdk.rx_desc {rx_desc} and the queue's {DPDK_TX_DESC} TX descriptors must \
+                 together stay below its {mbufs} mbufs (ntcp.dpdk.mbufs_per_queue, \
+                 {DPDK_DEFAULT_MBUFS} when left out)"
+            );
+        }
+    }
     validate_addresses("dpdk", &dpdk.local_ips, dpdk.prefix_len, dpdk.gateway, threads)
 }
 
@@ -431,14 +471,20 @@ fn validate_mlx5(config: &NtcpConfig, threads: &[usize]) -> Result<()> {
             config.mtu
         );
     }
-    if let Some(buffers) = mlx5.rx_buffers_per_queue {
-        if buffers <= u32::from(MLX5_DEFAULT_RX_DESC) {
-            bail!(
-                "ntcp.mlx5.rx_buffers_per_queue must be more than the queue's \
-                 {MLX5_DEFAULT_RX_DESC} RX descriptors, got {buffers}; leave it out for ntcp's \
-                 default ({MLX5_DEFAULT_RX_BUFFERS})"
-            );
-        }
+    let rx_desc = mlx5.rx_desc.unwrap_or(MLX5_DEFAULT_RX_DESC);
+    if rx_desc < 2 || !rx_desc.is_power_of_two() {
+        bail!(
+            "ntcp.mlx5.rx_desc must be a power of two, 2 or more, got {rx_desc}; leave it out \
+             for ntcp's default ({MLX5_DEFAULT_RX_DESC})"
+        );
+    }
+    let buffers = mlx5.rx_buffers_per_queue.unwrap_or(MLX5_DEFAULT_RX_BUFFERS);
+    if buffers <= u32::from(rx_desc) {
+        bail!(
+            "ntcp.mlx5.rx_buffers_per_queue must be more than the queue's {rx_desc} RX \
+             descriptors, got {buffers}; when left out, ntcp.mlx5.rx_buffers_per_queue is \
+             {MLX5_DEFAULT_RX_BUFFERS} and ntcp.mlx5.rx_desc {MLX5_DEFAULT_RX_DESC}"
+        );
     }
     if let Some(size) = mlx5.rx_buf_size {
         if u32::from(size) < frame || size % 64 != 0 {
@@ -602,7 +648,7 @@ prefix_len = 24
         assert_eq!(dpdk.eal_args, ["--in-memory"]);
         assert_eq!(dpdk.local_ips[1].to_string(), "10.80.0.13");
         assert_eq!((dpdk.prefix_len, dpdk.gateway), (24, None));
-        assert_eq!(dpdk.mbufs_per_queue, None);
+        assert_eq!((dpdk.mbufs_per_queue, dpdk.rx_desc), (None, None));
 
         for ms in [0, 1000] {
             let section = DPDK.replace("[ntcp]", &format!("[ntcp]\ncounters_interval_ms = {ms}"));
@@ -612,9 +658,21 @@ prefix_len = 24
             );
         }
 
-        let sized = DPDK.replace("prefix_len = 24", "prefix_len = 24\nmbufs_per_queue = 4095");
-        let dpdk = profile(&[("tcp", "[0]")], &sized).ntcp.unwrap().dpdk.unwrap();
-        assert_eq!(dpdk.mbufs_per_queue, Some(4095));
+        let sized = DPDK
+            .replace("prefix_len = 24", "prefix_len = 24\nmbufs_per_queue = 8191\nrx_desc = 4096");
+        let mut config = profile(&[("tcp", "[0]")], &sized);
+        config.validate().unwrap();
+        let dpdk = config.ntcp.unwrap().dpdk.unwrap();
+        assert_eq!((dpdk.mbufs_per_queue, dpdk.rx_desc), (Some(8191), Some(4096)));
+    }
+
+    /// The numbers the check of `ntcp.dpdk.rx_desc` counts on
+    #[cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
+    #[test]
+    fn dpdk_defaults_are_ntcp_s() {
+        let port = ntcp_io_dpdk::PortConfig::new("net_ring0");
+        assert_eq!(port.mbufs_per_queue, super::DPDK_DEFAULT_MBUFS);
+        assert_eq!(port.tx_desc, super::DPDK_TX_DESC);
     }
 
     const AF_XDP: &str = r#"
@@ -700,18 +758,20 @@ prefix_len = 24
         assert_eq!(mlx5.local_ips[1].to_string(), "10.80.0.31");
         assert_eq!((mlx5.prefix_len, mlx5.gateway), (24, None));
         assert_eq!((mlx5.rx_buffers_per_queue, mlx5.rx_buf_size), (None, None));
+        assert_eq!(mlx5.rx_desc, None);
         profile(&[("tcp", "[0]")], MLX5).validate().unwrap();
 
         let sized = MLX5.replace(
             "prefix_len = 24",
             "prefix_len = 24\ngateway = \"10.80.0.1\"\nrx_buffers_per_queue = 4096\n\
-             rx_buf_size = 9088",
+             rx_buf_size = 9088\nrx_desc = 2048",
         );
         let mut config = profile(&[("tcp", "[0]")], &sized);
         config.validate().unwrap();
         let mlx5 = config.ntcp.unwrap().mlx5.unwrap();
         assert_eq!(mlx5.gateway.unwrap().to_string(), "10.80.0.1");
         assert_eq!((mlx5.rx_buffers_per_queue, mlx5.rx_buf_size), (Some(4096), Some(9088)));
+        assert_eq!(mlx5.rx_desc, Some(2048));
         // A PCI address or an RDMA device name select the port too
         for device in ["0000:3b:00.0", "mlx5_0"] {
             let section = MLX5.replace("\"data1\"", &format!("\"{device}\""));
@@ -724,10 +784,10 @@ prefix_len = 24
         let section =
             "backend = \"mlx5\"\n[mlx5]\ndevice = \"d\"\nlocal_ips = []\nprefix_len = 24\n";
         assert!(toml::from_str::<super::NtcpConfig>(section).is_ok());
-        // Isolation, the RX ring and the TX chunks are the backend's, not the
+        // Isolation, the TX ring and the TX chunks are the backend's, not the
         // profile's
         for extra in
-            ["isolate = false", "rx_desc = 1024", "tx_chunks_per_queue = 256", "queues = 2"]
+            ["isolate = false", "tx_desc = 1024", "tx_chunks_per_queue = 256", "queues = 2"]
         {
             let error =
                 toml::from_str::<super::NtcpConfig>(&format!("{section}{extra}\n")).unwrap_err();
@@ -735,6 +795,8 @@ prefix_len = 24
         }
         for (key, value) in [
             ("rx_buf_size", "65536"),
+            ("rx_desc", "65536"),
+            ("rx_desc", "-1"),
             ("rx_buffers_per_queue", "-1"),
             ("rx_buffers_per_queue", "\"4096\""),
         ] {
@@ -788,6 +850,33 @@ prefix_len = 24
             ),
             (
                 "prefix_len = 24",
+                "prefix_len = 24\nrx_desc = 0",
+                "ntcp.mlx5.rx_desc must be a power of two, 2 or more, got 0",
+            ),
+            (
+                "prefix_len = 24",
+                "prefix_len = 24\nrx_desc = 1",
+                "ntcp.mlx5.rx_desc must be a power of two, 2 or more, got 1",
+            ),
+            (
+                "prefix_len = 24",
+                "prefix_len = 24\nrx_desc = 3000",
+                "ntcp.mlx5.rx_desc must be a power of two, 2 or more, got 3000",
+            ),
+            (
+                "prefix_len = 24",
+                "prefix_len = 24\nrx_desc = 4096\nrx_buffers_per_queue = 4096",
+                "ntcp.mlx5.rx_buffers_per_queue must be more than the queue's 4096 RX descriptors, \
+                 got 4096",
+            ),
+            (
+                "prefix_len = 24",
+                "prefix_len = 24\nrx_desc = 16384",
+                "more than the queue's 16384 RX descriptors, got 16384; when left out, \
+                 ntcp.mlx5.rx_buffers_per_queue is 16384 and ntcp.mlx5.rx_desc 1024",
+            ),
+            (
+                "prefix_len = 24",
                 "prefix_len = 24\nrx_buf_size = 9018",
                 "ntcp.mlx5.rx_buf_size 9018 must be a multiple of 64 and hold a 9018-byte frame",
             ),
@@ -805,6 +894,9 @@ prefix_len = 24
             "prefix_len = 24\nrx_buffers_per_queue = 1025",
             "prefix_len = 24\nrx_buf_size = 9024",
             "prefix_len = 24\nrx_buffers_per_queue = 65536",
+            "prefix_len = 24\nrx_desc = 8192",
+            "prefix_len = 24\nrx_desc = 2\nrx_buffers_per_queue = 3",
+            "prefix_len = 24\nrx_desc = 32768\nrx_buffers_per_queue = 32769",
         ] {
             profile(&tcp, &MLX5.replace("prefix_len = 24", ok)).validate().unwrap();
         }
@@ -856,9 +948,43 @@ prefix_len = 24
                 "prefix_len = 24\nmbufs_per_queue = 0",
                 "ntcp.dpdk.mbufs_per_queue must be more than",
             ),
+            (
+                "prefix_len = 24",
+                "prefix_len = 24\nrx_desc = 0",
+                "ntcp.dpdk.rx_desc must be above 0, got 0",
+            ),
+            (
+                "prefix_len = 24",
+                "prefix_len = 24\nrx_desc = 15359",
+                "ntcp.dpdk.rx_desc 15359 and the queue's 1024 TX descriptors must together stay \
+                 below its 16383 mbufs (ntcp.dpdk.mbufs_per_queue, 16383 when left out)",
+            ),
+            (
+                "prefix_len = 24",
+                "prefix_len = 24\nrx_desc = 4096\nmbufs_per_queue = 5120",
+                "ntcp.dpdk.rx_desc 4096 and the queue's 1024 TX descriptors must together stay \
+                 below its 5120 mbufs",
+            ),
         ] {
             let message = error(&tcp, &DPDK.replace(from, to));
             assert!(message.contains(expected), "{to}: {message}");
+        }
+        for ok in [
+            "prefix_len = 24\nrx_desc = 1",
+            "prefix_len = 24\nrx_desc = 15358",
+            "prefix_len = 24\nrx_desc = 4096\nmbufs_per_queue = 5121",
+            // Without rx_desc the port judges the pool, as before
+            "prefix_len = 24\nmbufs_per_queue = 1500",
+        ] {
+            profile(&tcp, &DPDK.replace("prefix_len = 24", ok)).validate().unwrap();
+        }
+        for value in ["65536", "-1"] {
+            let section = format!(
+                "backend = \"dpdk\"\n[dpdk]\ndevice = \"d\"\nlocal_ips = []\nprefix_len = 24\n\
+                 rx_desc = {value}\n"
+            );
+            let error = toml::from_str::<super::NtcpConfig>(&section).unwrap_err().to_string();
+            assert!(error.contains("rx_desc"), "{value}: {error}");
         }
         let gateway = DPDK.replace("prefix_len = 24", "prefix_len = 24\ngateway = \"10.80.0.1\"");
         profile(&tcp, &gateway).validate().unwrap();
