@@ -65,6 +65,11 @@
 
 #![warn(missing_debug_implementations)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
+// The documentation links to `Context` and `Listener`, which only `verbs` has
+#![cfg_attr(
+    not(all(target_os = "linux", feature = "verbs")),
+    allow(rustdoc::broken_intra_doc_links)
+)]
 
 mod api;
 #[cfg_attr(not(all(target_os = "linux", feature = "verbs")), allow(dead_code))]
