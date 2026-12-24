@@ -10,12 +10,15 @@
 use crate::mux::{Interest, Multiplexer};
 use crate::{Error, Result, TxRange};
 use std::os::fd::{AsRawFd, RawFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use crate::{hw_timestamp, TxTimestampInfo};
 #[cfg(target_os = "linux")]
 use std::io;
+
+/// Longest wait for a connect to complete (see [`GroupCore::wait_for_connect`])
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Source of the timestamps a connection group reports (Linux only)
 #[cfg(target_os = "linux")]
@@ -357,18 +360,22 @@ impl<C: GroupSocket> GroupCore<C> {
         let mut temp_mux = Multiplexer::new()?;
         temp_mux.register_fd(socket, 0, Interest::BOTH)?;
 
-        // Poll for connection complete
-        for _ in 0..50 {
-            let events = temp_mux.wait(Some(Duration::from_millis(100)))?;
+        // Poll for connection complete, once more after the deadline: the
+        // process may have been stopped until then
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let events = temp_mux.wait(Some(left))?;
 
             let connected = events.iter().any(|e| e.id == 0 && e.writable);
             if connected {
                 let _ = temp_mux.deregister_fd(socket);
                 return Ok(());
             }
+            if left.is_zero() {
+                return Err(Error::Connection("Connection timeout".to_string()));
+            }
         }
-
-        Err(Error::Connection("Connection timeout".to_string()))
     }
 
     /// Register a connected socket with the group's multiplexer for reads
@@ -581,6 +588,27 @@ impl<C: GroupSocket> GroupCore<C> {
 mod tests {
     use super::*;
     use std::os::fd::OwnedFd;
+
+    /// Signals neither fail a connect nor use up its time: the server's queue
+    /// is full, so the connect waits until its SYN is sent again, after 1 s
+    #[test]
+    fn a_connect_outlasts_signals() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // SAFETY: an open listener, whose queue this shortens to one
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _queued = std::net::TcpStream::connect(addr).unwrap();
+        let mut group = crate::tcp::TcpConnectionGroup::new().unwrap();
+        let accepting = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            [listener.accept().unwrap(), listener.accept().unwrap()]
+        });
+        crate::mux::tests::interrupted(|| {
+            crate::ConnectionGroup::add_connection(&mut group, &addr)
+        })
+        .unwrap();
+        accepting.join().unwrap();
+    }
 
     #[test]
     fn a_socket_that_cannot_enable_its_timestamps_fails_naming_option_and_errno() {

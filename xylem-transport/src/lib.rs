@@ -510,6 +510,9 @@ pub trait ConnectionGroup {
     /// [`Self::set_write_interest`]) that can take more bytes. This is the
     /// key efficiency gain: one syscall checks all connections.
     ///
+    /// A signal can end the wait early, with whatever is ready by then; the
+    /// caller polls again for the time it has left.
+    ///
     /// Level-triggered: a connection keeps being reported until a `recv`
     /// returns `RecvOutcome::WouldBlock`, or while it has write interest and
     /// can take more bytes.

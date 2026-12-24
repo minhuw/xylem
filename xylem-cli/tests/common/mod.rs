@@ -61,6 +61,11 @@ pub fn cpu() -> usize {
 /// fails the test if it runs longer than [`CLI_LIMIT`]. Its connections end
 /// with it, so a fake server needs no time limit of its own.
 pub fn cli_output(command: &mut Command) -> Output {
+    cli_output_with_pid(command, |_| {})
+}
+
+/// [`cli_output`] that calls `started` with xylem's process ID at its start
+pub fn cli_output_with_pid(command: &mut Command, started: impl FnOnce(u32)) -> Output {
     fn collect(mut pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -74,6 +79,7 @@ pub fn cli_output(command: &mut Command) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    started(child.id());
     let stdout = collect(child.stdout.take().unwrap());
     let stderr = collect(child.stderr.take().unwrap());
     let deadline = Instant::now() + CLI_LIMIT;

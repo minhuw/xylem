@@ -39,14 +39,17 @@ pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     check(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })
 }
 
-/// Wait until `fd` is readable; false if the time is over first
+/// Wait until `fd` is readable; false if the time is over first, or if a
+/// signal ended the wait: the caller waits again for the time that is left
 pub fn wait_readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {
     let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
     // SAFETY: one valid `pollfd`
     let ready = unsafe { libc::poll(&raw mut poll, 1, ms) };
-    check(ready)?;
-    Ok(ready > 0)
+    match check(ready) {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+        checked => checked.map(|()| ready > 0),
+    }
 }
 
 impl Sleeper {
@@ -117,6 +120,8 @@ impl Sleeper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
 
     #[test]
     fn the_timer_wakes_and_is_no_name() {
@@ -128,5 +133,35 @@ mod tests {
         assert_eq!(sleeper.ready().unwrap().count(), 0);
         sleeper.set_timer(None).unwrap();
         assert!(!wait_readable(set, Duration::from_millis(1)).unwrap());
+    }
+
+    #[test]
+    fn a_signal_ends_a_wait_early_without_an_error() {
+        extern "C" fn ignore(_: libc::c_int) {}
+        // SAFETY: a valid action, whose handler touches nothing
+        let installed = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as usize;
+            libc::sigaction(libc::SIGUSR1, &raw const action, std::ptr::null_mut())
+        };
+        assert_eq!(installed, 0);
+        // SAFETY: no arguments
+        let waiting = unsafe { libc::pthread_self() };
+        let done = AtomicBool::new(false);
+        let (limit, started) = (Duration::from_secs(60), Instant::now());
+        let ready = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Some end, so that a wait which starts over ends too, if late
+                for _ in (0..10_000).take_while(|_| !done.load(Ordering::Relaxed)) {
+                    std::thread::sleep(Duration::from_millis(1));
+                    // SAFETY: the waiting thread joins this one before it ends
+                    unsafe { libc::pthread_kill(waiting, libc::SIGUSR1) };
+                }
+            });
+            let ready = wait_readable(Sleeper::new().unwrap().fd().as_raw_fd(), limit);
+            done.store(true, Ordering::Relaxed);
+            ready
+        });
+        assert!(!ready.unwrap() && started.elapsed() < limit);
     }
 }

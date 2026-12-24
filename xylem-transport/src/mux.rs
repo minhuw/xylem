@@ -11,6 +11,8 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
+use nix::errno::Errno;
+#[cfg(target_os = "linux")]
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
 #[cfg(target_os = "linux")]
 use std::os::fd::BorrowedFd;
@@ -108,14 +110,25 @@ impl Multiplexer {
     }
 
     /// Wait up to `timeout` (`None` blocks) for ready file descriptors
+    ///
+    /// A signal can end a wait with a timeout early: a handler that ran, or
+    /// SIGCONT after a stop. It then returns what is ready by now, and the
+    /// caller waits again for the time it has left. To do that here would take
+    /// a clock reading before every wait.
     pub fn wait(&mut self, timeout: Option<Duration>) -> Result<Vec<Event>> {
-        let timeout = match timeout {
+        let mut timeout = match timeout {
             // Cap at u32::MAX ms (~49 days) to avoid overflow
             Some(d) => EpollTimeout::try_from(d.as_millis().min(u32::MAX as u128) as u32)
                 .unwrap_or(EpollTimeout::NONE),
             None => EpollTimeout::NONE,
         };
-        let n = self.epoll.wait(&mut self.events, timeout)?;
+        let n = loop {
+            match self.epoll.wait(&mut self.events, timeout) {
+                Err(Errno::EINTR) if timeout.is_none() => {}
+                Err(Errno::EINTR) => timeout = EpollTimeout::ZERO,
+                result => break result?,
+            }
+        };
         Ok(self.events[..n]
             .iter()
             .map(|e| {
@@ -169,9 +182,15 @@ impl Multiplexer {
         Ok(())
     }
 
-    /// Wait up to `timeout` (`None` blocks) for ready file descriptors
-    pub fn wait(&mut self, timeout: Option<Duration>) -> Result<Vec<Event>> {
-        self.poll.poll(&mut self.events, timeout)?;
+    /// Wait up to `timeout` (`None` blocks) for ready file descriptors; a
+    /// signal can end a wait with a timeout early, as on Linux
+    pub fn wait(&mut self, mut timeout: Option<Duration>) -> Result<Vec<Event>> {
+        while let Err(error) = self.poll.poll(&mut self.events, timeout) {
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error.into());
+            }
+            timeout = timeout.map(|_| Duration::ZERO);
+        }
         Ok(self
             .events
             .iter()
@@ -202,7 +221,7 @@ impl Multiplexer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -248,5 +267,68 @@ mod tests {
         // Deregistered: no more events
         mux.deregister_fd(&stream).unwrap();
         assert!(mux.wait(Some(Duration::ZERO)).unwrap().is_empty());
+    }
+
+    /// Where the handler of [`interrupted`]'s signal writes a byte, unless -1
+    #[cfg(target_os = "linux")]
+    static WAKE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+    /// Call `wait` while signals reach the calling thread, one a millisecond
+    #[cfg(target_os = "linux")]
+    pub(crate) fn interrupted<T>(wait: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        extern "C" fn handler(_: libc::c_int) {
+            let fd = WAKE.load(Relaxed);
+            if fd >= 0 {
+                // SAFETY: one valid byte; a handler may call write(2)
+                unsafe { libc::write(fd, [0u8].as_ptr().cast(), 1) };
+            }
+        }
+        // SAFETY: a valid action
+        let installed = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler as extern "C" fn(libc::c_int) as usize;
+            libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut())
+        };
+        assert_eq!(installed, 0);
+        // SAFETY: no arguments
+        let waiting = unsafe { libc::pthread_self() };
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                // Some end, so that a wait which starts over ends too, if late
+                for _ in (0..10_000).take_while(|_| !done.load(Relaxed)) {
+                    thread::sleep(Duration::from_millis(1));
+                    // SAFETY: the waiting thread joins this one before it ends
+                    unsafe { libc::pthread_kill(waiting, libc::SIGUSR1) };
+                }
+            });
+            let result = wait();
+            done.store(true, Relaxed);
+            result
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_signal_ends_a_wait_early_with_what_is_ready_by_then() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let mut mux = Multiplexer::new().unwrap();
+        mux.register_fd(&reader, 7, Interest::READABLE).unwrap();
+        let limit = Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        let events = interrupted(|| mux.wait(Some(limit))).unwrap();
+        assert!(events.is_empty() && started.elapsed() < limit, "{events:?}");
+
+        // The handler runs after the kernel gave up the wait
+        WAKE.store(writer.as_raw_fd(), Relaxed);
+        for timeout in [Some(limit), None] {
+            let events = interrupted(|| mux.wait(timeout)).unwrap();
+            assert!(events.iter().any(|e| e.id == 7 && e.readable), "{timeout:?}: {events:?}");
+            (&reader).read_exact(&mut [0]).unwrap();
+        }
+        WAKE.store(-1, Relaxed);
     }
 }
