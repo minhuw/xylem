@@ -29,13 +29,13 @@ retries = 0
 [test-groups]
 # Tests that assert on late sends, achieved rates, latency or CPU time
 timing = { max-threads = 1 }
-# Each NVMe/TCP memif case pins its client and server to the same pair of CPUs.
-# Its in-process SERIAL mutex covers libtest; nextest runs cases in separate processes.
-nvme-memif = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary(=ntcp_nvme_tcp_memif)'
-test-group = 'nvme-memif'
+filter = 'binary(=ntcp_nvme_tcp_memif) | binary(=ntcp_memif)'
+# They pin busy-polling threads to CPUs whose cores are idle, and fail if there
+# are none, so nothing of the suite may run beside them. Each runs in a process
+# of its own, where their in-process lock doesn't keep them apart.
+threads-required = 'num-test-threads'
 
 [[profile.integration.overrides]]
 filter = '''

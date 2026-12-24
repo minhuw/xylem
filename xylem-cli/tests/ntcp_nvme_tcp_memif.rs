@@ -1,5 +1,9 @@
 #![cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
 
+#[path = "../../xylem-transport/tests/memif/mod.rs"]
+mod memif;
+
+use memif::{idle_cpus, serial, TestChild};
 use ntcp_io::{PacketIo, PacketLayer, TxOutcome};
 use ntcp_io_dpdk::{Eal, Port, PortConfig};
 use ntcp_native::{
@@ -9,11 +13,11 @@ use ntcp_native::{
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::env;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use xylem_transport::time_ns;
 
@@ -22,6 +26,8 @@ const SOCKET_ENV: &str = "XYLEM_NVME_MEMIF_SOCKET";
 const PREFIX_ENV: &str = "XYLEM_NVME_MEMIF_PREFIX";
 const PORT_ENV: &str = "XYLEM_NVME_MEMIF_PORT";
 const CPU_ENV: &str = "XYLEM_NVME_MEMIF_CPU";
+/// What the test tells the server helper once xylem exited with 0
+const CLIENT_DONE: &str = "CLIENT_DONE";
 
 const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 1, 1);
 const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 1, 2);
@@ -64,37 +70,7 @@ const MAXH2CDATA: u32 = 16384;
 const C2H_SPLIT: usize = 16384;
 const MQES: u16 = 127;
 
-/// Serialize DPDK memif tests so concurrent tests do not allocate multiple
-/// 512 MiB `--no-huge` pools or contend for the same pinned CPUs.
-static SERIAL: Mutex<()> = Mutex::new(());
 static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Ensures a spawned helper child is terminated and reaped if the parent test
-/// unwinds early.
-struct ChildGuard(Option<Child>);
-
-impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self(Some(child))
-    }
-
-    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
-        self.0.as_mut().and_then(|c| c.stdout.take())
-    }
-
-    fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
-        self.0.take().expect("child already waited").wait()
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
 
 /// Short temporary directory under `/tmp` so both the memif socket path and
 /// DPDK's `<XDG_RUNTIME_DIR>/dpdk/<prefix>/dpdk_telemetry.v2` stay well within
@@ -104,13 +80,6 @@ fn short_tempdir() -> tempfile::TempDir {
         .prefix("xnm-")
         .tempdir_in("/tmp")
         .expect("create temporary dir in /tmp")
-}
-
-fn allowed_cpus() -> Vec<usize> {
-    let cpus = xylem_core::threading::get_available_core_ids()
-        .expect("read allowed CPUs via sched_getaffinity");
-    assert!(!cpus.is_empty(), "calling thread has no allowed CPUs");
-    cpus
 }
 
 fn u16_at(buf: &[u8], offset: usize) -> u16 {
@@ -211,6 +180,12 @@ impl FakeNvmeTarget {
 
     fn is_empty(&self) -> bool {
         self.conns.is_empty()
+    }
+
+    /// Whether the server closed every connection left, having read its
+    /// peer's FIN
+    fn all_closing(&self) -> bool {
+        self.conns.values().all(|state| state.close == CloseState::Closing)
     }
 
     fn receive(&mut self, conn: ConnId, data: &[u8]) {
@@ -582,6 +557,16 @@ fn nvme_tcp_memif_server_helper() {
     let tcp_port: u16 = env::var(PORT_ENV).expect("port env").parse().expect("port");
     let cpu: usize = env::var(CPU_ENV).expect("cpu env").parse().expect("cpu");
 
+    // Before EAL pins this thread, so that the reader does not share its CPU
+    let client_done = Arc::new(AtomicBool::new(false));
+    std::thread::spawn({
+        let client_done = Arc::clone(&client_done);
+        move || {
+            let told = std::io::stdin().lines().any(|line| line.is_ok_and(|l| l == CLIENT_DONE));
+            client_done.store(told, Ordering::Release);
+        }
+    });
+
     let device = format!("net_memif,role=server,socket={sock}");
     let eal_args = vec![
         "--vdev".to_string(),
@@ -659,6 +644,14 @@ fn nvme_tcp_memif_server_helper() {
 
         flush_server_writes(&mut net, &mut target);
 
+        // The client's last ACK may be lost: it stops its port once it sent
+        // it, which frees the memif ring, read or not. Once the client is
+        // done, no more comes, and a connection is closed if both FINs went
+        // out. One still open, or whose responses are not all sent, fails.
+        if accepted_any && client_done.load(Ordering::Acquire) && target.all_closing() {
+            closed_all = true;
+        }
+
         if closed_all {
             let linger = Instant::now() + Duration::from_millis(50);
             while Instant::now() < linger {
@@ -729,6 +722,12 @@ file = "{results}"
     )
 }
 
+/// Start `command`, a run of xylem, and collect its output
+fn spawn_xylem(command: &mut Command) -> TestChild {
+    let piped = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    TestChild::spawn("xylem", piped)
+}
+
 fn run_nvme_memif_case(
     name: &str,
     connections_per_thread: usize,
@@ -740,14 +739,13 @@ fn run_nvme_memif_case(
         return;
     }
 
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = serial();
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
 
-    // The last CPUs: the workers of the other CLI tests run on the first
-    let cpus = allowed_cpus();
-    let server_cpu = cpus[cpus.len() - 1];
-    let client_cpu = cpus[cpus.len().saturating_sub(2)];
+    // One CPU for both only if this process may run on no other
+    let cpus = idle_cpus(2);
+    let (server_cpu, client_cpu) = (cpus[0], cpus[cpus.len() - 1]);
 
     let tmp_dir = short_tempdir();
     let sock_path = tmp_dir.path().join("m.sock");
@@ -755,7 +753,8 @@ fn run_nvme_memif_case(
     let cli_prefix = format!("xnm-c-{pid}-{seq}");
     let exe = env::current_exe().expect("current_exe");
 
-    let mut server = ChildGuard::new(
+    let mut server = TestChild::spawn(
+        "the server helper",
         Command::new(&exe)
             .args(["--exact", "nvme_tcp_memif_server_helper", "--nocapture"])
             .env(HELPER_ENV, "server")
@@ -764,24 +763,11 @@ fn run_nvme_memif_case(
             .env(PORT_ENV, SERVER_PORT.to_string())
             .env(CPU_ENV, server_cpu.to_string())
             .env("XDG_RUNTIME_DIR", tmp_dir.path())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn NVMe/TCP memif server helper"),
+            .stderr(Stdio::inherit()),
     );
-
-    let server_stdout = server.take_stdout().expect("server stdout");
-    let mut reader = BufReader::new(server_stdout);
-    let mut ready = false;
-    let mut line = String::new();
-    while reader.read_line(&mut line).expect("read server stdout") > 0 {
-        if line.trim() == "SERVER_READY" {
-            ready = true;
-            break;
-        }
-        line.clear();
-    }
-    assert!(ready, "{name}: server failed before printing SERVER_READY");
+    server.wait_for_line("SERVER_READY");
 
     let results_path = tmp_dir.path().join("results.json");
     let profile_path = tmp_dir.path().join("profile.toml");
@@ -799,23 +785,21 @@ fn run_nvme_memif_case(
     );
     std::fs::write(&profile_path, &profile_toml).expect("write profile.toml");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
-        .arg("-P")
-        .arg(&profile_path)
-        .env_remove("XYLEM_NTCP_COUNTERS")
-        .env("XDG_RUNTIME_DIR", tmp_dir.path())
-        .output()
-        .expect("run xylem binary");
-
-    let server_status = server.wait().expect("wait server helper");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "{name}: xylem exited with {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        output.status
+    let mut xylem = spawn_xylem(
+        Command::new(env!("CARGO_BIN_EXE_xylem"))
+            .arg("-P")
+            .arg(&profile_path)
+            .env_remove("XYLEM_NTCP_COUNTERS")
+            .env("XDG_RUNTIME_DIR", tmp_dir.path()),
     );
+    let status = xylem.wait(&[&server]);
+    let (stdout, stderr) = (xylem.stdout(), xylem.stderr());
+    assert!(
+        status.success(),
+        "{name}: xylem exited with {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    server.tell(CLIENT_DONE);
+    let server_status = server.wait(&[]);
     assert!(
         server_status.success(),
         "{name}: server helper exited with {server_status}\nxylem stderr:\n{stderr}"
@@ -979,10 +963,9 @@ fn memif_refuses_mtu_9000_before_starting_the_port() {
         return;
     }
 
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = serial();
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let cpus = allowed_cpus();
-    let client_cpu = cpus[cpus.len().saturating_sub(2)];
+    let client_cpu = idle_cpus(1)[0];
     let tmp_dir = short_tempdir();
     let sock_path = tmp_dir.path().join("m.sock");
     let results_path = tmp_dir.path().join("results.json");
@@ -1001,14 +984,15 @@ fn memif_refuses_mtu_9000_before_starting_the_port() {
     );
     std::fs::write(&profile_path, &profile_toml).expect("write profile.toml");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_xylem"))
-        .arg("-P")
-        .arg(&profile_path)
-        .env("XDG_RUNTIME_DIR", tmp_dir.path())
-        .output()
-        .expect("run xylem binary");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "stderr:\n{stderr}");
+    let mut xylem = spawn_xylem(
+        Command::new(env!("CARGO_BIN_EXE_xylem"))
+            .arg("-P")
+            .arg(&profile_path)
+            .env("XDG_RUNTIME_DIR", tmp_dir.path()),
+    );
+    let status = xylem.wait(&[]);
+    let stderr = xylem.stderr();
+    assert_eq!(status.code(), Some(1), "stderr:\n{stderr}");
     let refusal = format!(
         "ntcp.mtu 9000 makes 9018-byte frames, but DPDK port net_memif,role=client,socket={} \
          receives frames of at most 1518 bytes (max_rx_pktlen)",

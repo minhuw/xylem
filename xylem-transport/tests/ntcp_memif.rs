@@ -1,18 +1,21 @@
 #![cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
 
+mod memif;
+
+use memif::{idle_cpus, serial, TestChild};
 use ntcp_io::PacketIo;
 use ntcp_io_dpdk::{Eal, Port, PortConfig};
 use ntcp_native::{
     EthernetNextHop, Event, Link, Network, NetworkConfig, ReadOutcome, WorkBudget, WriteOptions,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt;
-use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use xylem_transport::{
     time_ns, ConnectionGroup, NtcpDpdkConfig, NtcpDpdkMember, NtcpDpdkPort, RecvOutcome,
@@ -23,6 +26,9 @@ const HELPER_ENV: &str = "XYLEM_MEMIF_HELPER";
 const SOCKET_ENV: &str = "XYLEM_MEMIF_SOCKET";
 const PREFIX_ENV: &str = "XYLEM_MEMIF_PREFIX";
 const PORT_ENV: &str = "XYLEM_MEMIF_PORT";
+const CPU_ENV: &str = "XYLEM_MEMIF_CPU";
+/// What the test tells the server helper once the client exited with 0
+const CLIENT_DONE: &str = "CLIENT_DONE";
 
 const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
 const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
@@ -88,43 +94,9 @@ impl Drop for SocketCleanup {
     }
 }
 
-/// Ensures a spawned helper child is terminated and reaped if the parent test
-/// unwinds early.
-struct ChildGuard(Option<Child>);
-
-impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self(Some(child))
-    }
-
-    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
-        self.0.as_mut().and_then(|c| c.stdout.take())
-    }
-
-    fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
-        self.0.take().expect("child already waited").wait()
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn first_allowed_cpu() -> usize {
-    // SAFETY: an all-zero cpu_set_t is a valid empty CPU set.
-    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    // SAFETY: writes into `set` for the calling thread (pid 0).
-    let rc = unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) };
-    assert_eq!(rc, 0, "sched_getaffinity failed");
-    (0..libc::CPU_SETSIZE as usize)
-        // SAFETY: `cpu` is strictly below `CPU_SETSIZE`.
-        .find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) })
-        .expect("calling thread has at least one allowed CPU")
+/// EAL's argument for the CPU the test chose for a helper
+fn lcores_arg() -> String {
+    format!("--lcores=0@{}", env::var(CPU_ENV).expect("cpu env"))
 }
 
 /// Create a short temporary directory under `/tmp` for `XDG_RUNTIME_DIR` so
@@ -143,6 +115,7 @@ fn drain_server_reads<P: PacketIo>(
     conn: ntcp_native::ConnId,
     read_buf: &mut [u8],
     pending_out: &mut HashMap<ntcp_native::ConnId, Vec<u8>>,
+    closing: &mut HashSet<ntcp_native::ConnId>,
 ) {
     loop {
         match net.try_read(conn, read_buf) {
@@ -153,6 +126,7 @@ fn drain_server_reads<P: PacketIo>(
             }
             Ok(ReadOutcome::Eof) => {
                 let _ = net.close(conn);
+                closing.insert(conn);
                 break;
             }
             Ok(ReadOutcome::EmptyBuffer) | Err(ntcp_native::Error::WouldBlock(_)) => break,
@@ -193,14 +167,23 @@ fn memif_server_helper() {
     let sock = env::var(SOCKET_ENV).expect("socket env");
     let prefix = env::var(PREFIX_ENV).expect("prefix env");
     let tcp_port: u16 = env::var(PORT_ENV).expect("port env").parse().expect("port");
-    let cpu = first_allowed_cpu();
+
+    // Before EAL pins this thread, so that the reader does not share its CPU
+    let client_done = Arc::new(AtomicBool::new(false));
+    std::thread::spawn({
+        let client_done = Arc::clone(&client_done);
+        move || {
+            let told = std::io::stdin().lines().any(|line| line.is_ok_and(|l| l == CLIENT_DONE));
+            client_done.store(told, Ordering::Release);
+        }
+    });
 
     let device = format!("net_memif,role=server,socket={sock}");
     let eal_args = vec![
         "--vdev".to_string(),
         device.clone(),
         "--no-pci".to_string(),
-        format!("--lcores=0@{cpu}"),
+        lcores_arg(),
         "--no-huge".to_string(),
         "-m".to_string(),
         "512".to_string(),
@@ -238,6 +221,8 @@ fn memif_server_helper() {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut events = vec![Event::NetworkStopped; 64];
     let mut pending_out: HashMap<ntcp_native::ConnId, Vec<u8>> = HashMap::new();
+    // Connections whose peer's FIN was read and that are closed here
+    let mut closing = HashSet::new();
     let mut read_buf = vec![0u8; 65536];
     let mut accepted_any = false;
     let mut closed_all = false;
@@ -256,7 +241,13 @@ fn memif_server_helper() {
                     }
                 }
                 Event::Readable(conn) => {
-                    drain_server_reads(&mut net, conn, &mut read_buf, &mut pending_out);
+                    drain_server_reads(
+                        &mut net,
+                        conn,
+                        &mut read_buf,
+                        &mut pending_out,
+                        &mut closing,
+                    );
                 }
                 Event::Closed { connection, .. } => {
                     pending_out.remove(&connection);
@@ -269,6 +260,16 @@ fn memif_server_helper() {
         }
 
         flush_server_writes(&mut net, &mut pending_out);
+
+        // The client's last ACK may be lost: it stops its port once it sent
+        // it, which frees the memif ring, read or not. Once the client is
+        // done, no more comes, and a connection closed here is closed.
+        if accepted_any
+            && client_done.load(Ordering::Acquire)
+            && pending_out.iter().all(|(conn, out)| closing.contains(conn) && out.is_empty())
+        {
+            closed_all = true;
+        }
 
         if closed_all {
             let linger = Instant::now() + Duration::from_millis(50);
@@ -304,6 +305,7 @@ fn memif_client_helper() {
             "--no-huge".to_string(),
             "-m".to_string(),
             "512".to_string(),
+            lcores_arg(),
             "--file-prefix".to_string(),
             prefix,
         ],
@@ -391,6 +393,7 @@ fn memif_multi_queue_helper() {
             "--no-huge".to_string(),
             "-m".to_string(),
             "512".to_string(),
+            lcores_arg(),
             "--file-prefix".to_string(),
             prefix,
         ],
@@ -463,6 +466,10 @@ fn memif_copy_mode_echo() {
         return;
     }
 
+    let _guard = serial();
+    // One CPU for both only if this process may run on no other
+    let cpus = idle_cpus(2);
+    let (server_cpu, client_cpu) = (cpus[0], cpus[cpus.len() - 1]);
     let pid = std::process::id();
     let sock_path = PathBuf::from(format!("/tmp/xylem-memif-test-{pid}.sock"));
     let _sock_guard = SocketCleanup(sock_path.clone());
@@ -471,46 +478,45 @@ fn memif_copy_mode_echo() {
     let runtime_dir = dpdk_runtime_dir();
     let exe = env::current_exe().expect("current_exe");
 
-    let mut server = ChildGuard::new(
+    let mut server = TestChild::spawn(
+        "the server helper",
         Command::new(&exe)
             .args(["--exact", "memif_server_helper", "--nocapture"])
             .env(HELPER_ENV, "server")
             .env(SOCKET_ENV, &sock_path)
             .env(PREFIX_ENV, format!("xm-srv-{pid}"))
             .env(PORT_ENV, SERVER_PORT.to_string())
+            .env(CPU_ENV, server_cpu.to_string())
+            .env("XDG_RUNTIME_DIR", runtime_dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit()),
+    );
+    server.wait_for_line("SERVER_READY");
+
+    let mut client = TestChild::spawn(
+        "the client helper",
+        Command::new(&exe)
+            .args(["--exact", "memif_client_helper", "--nocapture"])
+            .env(HELPER_ENV, "client")
+            .env(SOCKET_ENV, &sock_path)
+            .env(PREFIX_ENV, format!("xm-cli-{pid}"))
+            .env(PORT_ENV, SERVER_PORT.to_string())
+            .env(CPU_ENV, client_cpu.to_string())
             .env("XDG_RUNTIME_DIR", runtime_dir.path())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn server helper"),
+            .stderr(Stdio::piped()),
     );
-
-    let server_stdout = server.take_stdout().expect("server stdout");
-    let mut reader = BufReader::new(server_stdout);
-    let mut ready = false;
-    let mut line = String::new();
-    while reader.read_line(&mut line).expect("read server stdout") > 0 {
-        if line.trim() == "SERVER_READY" {
-            ready = true;
-            break;
-        }
-        line.clear();
-    }
-    assert!(ready, "server failed before printing SERVER_READY");
-
-    let client_status = Command::new(&exe)
-        .args(["--exact", "memif_client_helper", "--nocapture"])
-        .env(HELPER_ENV, "client")
-        .env(SOCKET_ENV, &sock_path)
-        .env(PREFIX_ENV, format!("xm-cli-{pid}"))
-        .env(PORT_ENV, SERVER_PORT.to_string())
-        .env("XDG_RUNTIME_DIR", runtime_dir.path())
-        .status()
-        .expect("run client helper");
-
-    let server_status = server.wait().expect("wait server helper");
-    assert!(client_status.success(), "client helper failed: {client_status}");
-    assert!(server_status.success(), "server helper failed: {server_status}");
+    let status = client.wait(&[&server]);
+    assert!(
+        status.success(),
+        "client helper failed: {status}\nstdout:\n{}\nstderr:\n{}",
+        client.stdout(),
+        client.stderr()
+    );
+    server.tell(CLIENT_DONE);
+    let status = server.wait(&[]);
+    assert!(status.success(), "server helper failed: {status}");
 }
 
 #[test]
@@ -519,6 +525,8 @@ fn memif_multi_queue_requires_rte_flow() {
         return;
     }
 
+    let _guard = serial();
+    let cpu = idle_cpus(1)[0];
     let pid = std::process::id();
     let sock_path = PathBuf::from(format!("/tmp/xylem-memif-mq-{pid}.sock"));
     let _sock_guard = SocketCleanup(sock_path.clone());
@@ -527,14 +535,16 @@ fn memif_multi_queue_requires_rte_flow() {
     let runtime_dir = dpdk_runtime_dir();
     let exe = env::current_exe().expect("current_exe");
 
-    let status = Command::new(&exe)
-        .args(["--exact", "memif_multi_queue_helper", "--nocapture"])
-        .env(HELPER_ENV, "multi_queue")
-        .env(SOCKET_ENV, &sock_path)
-        .env(PREFIX_ENV, format!("xm-mq-{pid}"))
-        .env("XDG_RUNTIME_DIR", runtime_dir.path())
-        .status()
-        .expect("run multi_queue helper");
-
+    let mut helper = TestChild::spawn(
+        "the multi_queue helper",
+        Command::new(&exe)
+            .args(["--exact", "memif_multi_queue_helper", "--nocapture"])
+            .env(HELPER_ENV, "multi_queue")
+            .env(SOCKET_ENV, &sock_path)
+            .env(PREFIX_ENV, format!("xm-mq-{pid}"))
+            .env(CPU_ENV, cpu.to_string())
+            .env("XDG_RUNTIME_DIR", runtime_dir.path()),
+    );
+    let status = helper.wait(&[]);
     assert!(status.success(), "multi_queue helper failed: {status}");
 }
