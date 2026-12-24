@@ -5527,6 +5527,10 @@ pub(crate) mod test_support {
                     io.connecting.iter().copied().filter(|id| !ready.contains(id)).collect();
                 ready.extend(connecting);
             }
+            // On a test's clock, a poll that finds nothing waits its timeout
+            if ready.is_empty() {
+                crate::timing::test_clock::advance(timeout);
+            }
             Ok(())
         }
 

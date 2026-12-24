@@ -3571,9 +3571,19 @@ mod tests {
     #[test]
     fn busy_poll_spins_after_each_send_then_waits_as_without_it() {
         const MS: u64 = 1_000_000;
-        for busy_poll in [None, Some(Duration::from_millis(5))] {
+        // When the polls that wait start and end, in ms from the start. All
+        // others spin: without busy polling, only in the millisecond before a
+        // send, for rate-policy precision; with it, also in the 5 ms after
+        // each send.
+        for (busy_poll, expected) in [
+            (None, [(0, 14), (15, 25)]),
+            (Some(Duration::from_millis(5)), [(5, 14), (20, 25)]),
+        ] {
+            // The time off the CPU doesn't count: only polls that wait and
+            // the worker's own reads move the clock
+            let _clock = timing::test_clock::TestClock::start();
             let factory = FakeFactory::default();
-            // Sends at the start and about 15 ms after it
+            // Sends at the start and 15 ms after it
             let mut worker = fake_worker(
                 &factory,
                 2,
@@ -3585,26 +3595,26 @@ mod tests {
             worker.run_at(start).unwrap();
             assert_eq!(worker.stats.request_counts_global().sent, 2);
             let io = factory.0.lock().unwrap();
-            // When each poll was made, from the start, and whether it waited
-            let polls: Vec<(u64, bool)> = io
+            // The window's polls; the drain's come after it
+            let waits: Vec<(u64, u64)> = io
                 .poll_times
                 .iter()
                 .zip(&io.timeouts)
-                .map(|(&time, timeout)| (time - start, !timeout.is_zero()))
+                .map(|(&time, timeout)| (time - start, timeout.as_nanos() as u64))
+                .filter(|&(time, timeout)| time < 25 * MS && timeout > 0)
+                .map(|(time, timeout)| (time, time + timeout))
                 .collect();
-            let spins_in = |from: u64, to: u64| {
-                polls
-                    .iter()
-                    .any(|&(time, waits)| !waits && (from * MS..to * MS).contains(&time))
-            };
-            // Without busy polling, only the millisecond before a send spins,
-            // for rate-policy precision; with it, the 5 ms after each send too
-            assert_eq!(spins_in(1, 5), busy_poll.is_some(), "{busy_poll:?}: {polls:?}");
-            assert_eq!(spins_in(17, 20), busy_poll.is_some(), "{busy_poll:?}: {polls:?}");
-            // Then polls wait again, until the next send's early wakeup
-            assert!(!spins_in(7, 13), "{busy_poll:?}: {polls:?}");
-            assert!(!spins_in(22, 25), "{busy_poll:?}: {polls:?}");
-            assert!(polls.iter().any(|&(time, waits)| waits && (7 * MS..13 * MS).contains(&time)));
+            // Each read of the clock moves it by a microsecond: a pass of the
+            // loop, with its few reads, may come that much late
+            let near = |time: u64, ms: u64| time.abs_diff(ms * MS) < MS / 10;
+            assert!(
+                waits.len() == expected.len()
+                    && waits
+                        .iter()
+                        .zip(expected)
+                        .all(|(wait, (from, to))| near(wait.0, from) && near(wait.1, to)),
+                "{busy_poll:?}: waits {waits:?} ns, not {expected:?} ms"
+            );
         }
     }
 
@@ -5083,7 +5093,9 @@ mod tests {
         factory.0.lock().unwrap().capacity = Some(12);
         let start_ns = worker.pool.get_state(0).unwrap().intended_send_time().unwrap();
         timing::busy_wait_until(start_ns + 10_000_000);
-        worker.send_requests().unwrap();
+        // The arrivals at 0 and 10 ms, however late this runs: the one at 20
+        // ms may be due by now too
+        worker.send_requests_before(timing::time_ns(), start_ns + 20_000_000).unwrap();
         let counts = worker.stats.request_counts_global();
         assert_eq!(counts.sent, 1);
 
@@ -7026,13 +7038,15 @@ mod tests {
 
     /// Run worker `id` of [`a_slow_nic_read_delays_no_window_start`] from
     /// `start`: worker 0 publishes a NIC port whose reads take `read_ns`.
-    /// Returns its window's start and its reads.
+    /// Returns when it was called, before it arrives at the start gate, its
+    /// window's start and its reads.
     fn run_slow_read_worker(
         id: usize,
         start: StartTicket,
         ticket: Option<PreloadTicket>,
         (preload, warmup, read_ns): (u64, Duration, u64),
-    ) -> Result<(u64, Vec<crate::connection::test_support::NicTxRead>)> {
+    ) -> Result<(u64, u64, Vec<crate::connection::test_support::NicTxRead>)> {
+        let called_ns = timing::time_ns();
         let factory = FakeFactory::default();
         {
             let mut io = factory.0.lock().unwrap();
@@ -7052,7 +7066,7 @@ mod tests {
         worker.set_warmup_preparation(ticket);
         worker.run_with_start(start)?;
         let reads = factory.0.lock().unwrap().nic_tx_reads.clone();
-        Ok((worker.stats.experiment_start_ns(), reads))
+        Ok((called_ns, worker.stats.experiment_start_ns(), reads))
     }
 
     /// A NIC read slower than the start delay delays no worker's window: its
@@ -7063,16 +7077,16 @@ mod tests {
     fn a_slow_nic_read_delays_no_window_start() {
         let read_ns = 3 * crate::threading::START_DELAY_NS;
         let warmup = Duration::from_millis(10);
-        // (preload requests, warmup, rendezvous after warmup, sends before the
-        // read): the start set at the start gate, the preload barrier, the
-        // rendezvous, and the start gate before a warmup
+        // (preload requests, warmup, rendezvous after warmup): the start set
+        // at the start gate, the preload barrier, the rendezvous, and the
+        // start gate before a warmup
         let cases = [
-            (0, Duration::ZERO, false, 0),
-            (1, Duration::ZERO, false, 1),
-            (0, warmup, true, 1),
-            (0, warmup, false, 0),
+            (0, Duration::ZERO, false),
+            (1, Duration::ZERO, false),
+            (0, warmup, true),
+            (0, warmup, false),
         ];
-        for (preload, warmup, rendezvous, sent) in cases {
+        for (preload, warmup, rendezvous) in cases {
             let case = format!("preload {preload}, warmup {warmup:?}, rendezvous {rendezvous}");
             let runtime = crate::threading::ThreadingRuntime::new(2);
             let results = runtime
@@ -7080,7 +7094,8 @@ mod tests {
                     run_slow_read_worker(id, start, ticket, (preload, warmup, read_ns))
                 })
                 .unwrap();
-            let [(start, reads), (other_start, other_reads)] = &results[..] else {
+            let [(called, start, reads), (other_called, other_start, other_reads)] = &results[..]
+            else {
                 panic!("{case}: {results:?}");
             };
             assert_eq!(start, other_start, "{case}");
@@ -7089,7 +7104,19 @@ mod tests {
                 panic!("{case}: reads {reads:?}");
             };
             assert!(first.ended_ns - first.started_ns >= read_ns, "{case}: {first:?}");
-            assert_eq!(first.sent, sent, "{case}");
+            if rendezvous {
+                // The read follows the warmup, which starts the start delay
+                // after the last arrival at the start gate, or later. How many
+                // requests the warmup sent doesn't tell: a worker that gets no
+                // CPU for all of it sends none.
+                let warmup_end = called.max(other_called)
+                    + crate::threading::START_DELAY_NS
+                    + warmup.as_nanos() as u64;
+                assert!(first.started_ns >= warmup_end, "{case}: {first:?}, {warmup_end}");
+            } else {
+                // It follows the preload, and precedes a warmup
+                assert_eq!(first.sent as u64, preload, "{case}");
+            }
             // A warmup without a rendezvous follows the start set after the read
             let after = crate::threading::START_DELAY_NS
                 + if rendezvous {
