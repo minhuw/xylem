@@ -224,3 +224,42 @@ fn a_lost_connection_invalidates_a_run_with_validity_disabled() {
         (&"lost_connections".into(), &false.into())
     );
 }
+
+/// A server that resets every connection during the warm-up leaves the
+/// window empty: the group recorded no request, but its losses are in the
+/// results and make the run invalid, with every other check disabled too
+#[test]
+fn a_run_that_loses_every_connection_in_the_warmup_is_invalid() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = listener.local_addr().unwrap().to_string();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().unwrap();
+            // Closed with a request unread, the socket is reset
+            assert_eq!(socket.peek(&mut [0; 1]).unwrap(), 1);
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let extra = serde_json::json!({
+        "experiment": {
+            "name": "lost-connection", "duration": "500ms", "warmup": "500ms", "seed": 7
+        },
+        "validity": { "enabled": false }
+    });
+    let output = run_cli(&target, serde_json::json!({}), extra, dir.path());
+    server.join().expect("HTTP stub failed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stdout}\n{stderr}");
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("results.json")).unwrap()).unwrap();
+    assert_eq!(json["verdict"], "invalid_run");
+    let group = &json["traffic_groups"][0];
+    assert_eq!(
+        group["lost_connections"],
+        serde_json::json!({ "count": 2, "errors": [{ "error": RESET, "count": 2 }] })
+    );
+    assert_eq!(group["connection_addrs"].as_array().unwrap().len(), 2);
+    assert_eq!(group["stats"]["requests"]["sent"], 0);
+    assert_eq!(group["stats"]["throughput_rps"], 0.0);
+}

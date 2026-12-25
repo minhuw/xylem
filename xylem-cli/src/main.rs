@@ -1220,8 +1220,6 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     detailed_results.experiment.warmup_secs = Some(config.experiment.warmup.as_secs_f64());
     detailed_results.nic_clock_calibration = calibrations;
     detailed_results.nic_clock_calibration.sort_by_key(|c| c.thread_id);
-    detailed_results.set_connection_addrs(local_addrs);
-    detailed_results.set_verification_reports(verification_reports);
     let mut lost_connections: std::collections::BTreeMap<usize, LostConnections> =
         std::collections::BTreeMap::new();
     for account in &accounts {
@@ -1229,6 +1227,14 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             lost_connections.entry(group_id).or_default().merge(lost);
         }
     }
+    // A group whose connections all ended in the warm-up recorded nothing
+    detailed_results.include_groups(
+        lost_connections.keys().copied(),
+        &stats,
+        &config.traffic_groups,
+    );
+    detailed_results.set_connection_addrs(local_addrs);
+    detailed_results.set_verification_reports(verification_reports);
     detailed_results.set_lost_connections(lost_connections);
     worker_threads.sort_by_key(|thread| thread.thread_id);
     detailed_results.worker_threads = worker_threads;

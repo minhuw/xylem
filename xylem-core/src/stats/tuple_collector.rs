@@ -2063,6 +2063,14 @@ impl TupleStatsCollector {
             .collect()
     }
 
+    /// What [`Self::aggregate_by_group`] gives for a group that recorded
+    /// something, all zero: the statistics of group `group_id`, which it
+    /// leaves out because it recorded nothing
+    pub fn aggregate_empty_group(&self, group_id: usize, duration: Duration) -> AggregatedStats {
+        let latency = LatencyStorage::from_policy(self.get_group_policy(group_id));
+        self.compute_aggregated_stats(&latency, 0, 0, 0, duration)
+    }
+
     /// The requests of each of a group's operations, in the order its
     /// protocol declares them (see [`Self::register_operations`]); empty for
     /// a protocol without operations. The operations' completed requests

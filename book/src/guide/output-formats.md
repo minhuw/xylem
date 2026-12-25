@@ -710,7 +710,9 @@ An entry of `traffic_groups` whose peer ended any of its connections after
 setup has `lost_connections`: how many, and their distinct errors, the first 8,
 each with the connections it ended (see
 [lost connections](./thresholds.md#lost-connections)). The field is absent
-when the group lost none.
+when the group lost none. A group that recorded no request in the window is
+left out of `traffic_groups`, unless it lost connections: then its entry is
+there with zero counts, also if every connection ended during the warmup.
 
 ```json
 "lost_connections": {

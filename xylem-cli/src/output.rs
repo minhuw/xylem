@@ -972,7 +972,8 @@ impl DetailedExperimentResults {
     /// in thread and connection order
     ///
     /// A group that recorded no requests is not in the results (see
-    /// [`Self::from_tuple_stats`]), and neither are its connections.
+    /// [`Self::from_tuple_stats`]), and neither are its connections, unless
+    /// [`Self::include_groups`] put it there.
     ///
     /// # Panics
     /// Panics if a connection has no window bytes: its thread's run ended
@@ -1010,13 +1011,46 @@ impl DetailedExperimentResults {
         }
     }
 
+    /// Put the traffic groups `group_ids` in the results even if they
+    /// recorded no requests, with the counts they have, such as `unsent`:
+    /// a group whose connections all ended in the warm-up must not vanish
+    /// from the results with them
+    pub fn include_groups(
+        &mut self,
+        group_ids: impl IntoIterator<Item = usize>,
+        tuple_stats: &TupleStatsCollector,
+        traffic_group_configs: &[xylem_core::traffic_group::TrafficGroupConfig],
+    ) {
+        let measured = Duration::from_secs_f64(self.experiment.measured_duration_secs);
+        for group_id in group_ids {
+            if self.traffic_groups.iter().any(|group| group.id == group_id) {
+                continue;
+            }
+            let aggregated = tuple_stats.aggregate_empty_group(group_id, measured);
+            self.traffic_groups.push(Self::group_results(
+                group_id,
+                &traffic_group_configs[group_id],
+                &aggregated,
+                tuple_stats,
+                measured,
+            ));
+        }
+        self.traffic_groups.sort_by_key(|group| group.id);
+    }
+
     /// Record each traffic group's lost connections, those of every thread
-    /// merged; a group that recorded no requests is not in the results
+    /// merged
+    ///
+    /// # Panics
+    /// Panics if a group that lost connections is not in the results: put it
+    /// there first (see [`Self::include_groups`]).
     pub fn set_lost_connections(&mut self, lost: BTreeMap<usize, LostConnections>) {
         for (group_id, lost) in lost {
-            if let Some(group) = self.traffic_groups.iter_mut().find(|group| group.id == group_id) {
-                group.lost_connections = Some(lost);
-            }
+            let group = self.traffic_groups.iter_mut().find(|group| group.id == group_id);
+            let group = group.unwrap_or_else(|| {
+                panic!("traffic group {group_id} lost connections and is not in the results")
+            });
+            group.lost_connections = Some(lost);
         }
     }
 
@@ -1120,57 +1154,14 @@ impl DetailedExperimentResults {
         };
 
         // Build per-group results
-        let mut traffic_groups = Vec::new();
-
-        for (group_id, config) in traffic_group_configs.iter().enumerate() {
-            if let Some(aggregated) = per_group_aggregated.get(&group_id) {
-                let protocol_name = config.protocol.clone();
-                let policy_str = Self::format_policy_config(&config.traffic_policy);
-
-                let group_result = TrafficGroupResults {
-                    id: group_id,
-                    name: config.name.clone(),
-                    target: config.target.clone(),
-                    protocol: protocol_name,
-                    threads: config.threads.clone(),
-                    connections: config.connections_per_thread * config.threads.len(),
-                    policy: policy_str,
-                    dispatch: config.traffic_policy.dispatch(),
-                    warmup_ramp: config.traffic_policy.warmup_ramp().map(|ramp| {
-                        WarmupRampResults {
-                            start_rate: ramp.start_rate,
-                            duration_secs: ramp.duration.as_secs_f64(),
-                        }
-                    }),
-                    stats: GroupStats {
-                        total_requests: aggregated.total_requests,
-                        throughput_rps: aggregated.throughput_rps,
-                        throughput_mbps: aggregated.throughput_mbps,
-                        tx_bytes: aggregated.tx_bytes,
-                        rx_bytes: aggregated.rx_bytes,
-                        tx_mbps: aggregated.tx_mbps,
-                        rx_mbps: aggregated.rx_mbps,
-                        latency: Self::latency_stats(aggregated),
-                        error_latency: Self::latency_stats(&tuple_stats.error_latency(group_id)),
-                        requests: tuple_stats.request_counts(group_id),
-                        send_lag: SendLagStats::new(&tuple_stats.send_lag(group_id)),
-                        latency_breakdown: LatencyBreakdownStats::new(
-                            &tuple_stats.latency_breakdown(group_id),
-                            config.timestamps.is_kernel(),
-                        ),
-                    },
-                    operations: OperationResults::list(
-                        &tuple_stats.aggregate_operations(group_id, measured),
-                    ),
-                    protocol_metadata: None,
-                    connection_addrs: Vec::new(),
-                    verification: None,
-                    lost_connections: None,
-                };
-
-                traffic_groups.push(group_result);
-            }
-        }
+        let traffic_groups = traffic_group_configs
+            .iter()
+            .enumerate()
+            .filter_map(|(group_id, config)| {
+                let aggregated = per_group_aggregated.get(&group_id)?;
+                Some(Self::group_results(group_id, config, aggregated, tuple_stats, measured))
+            })
+            .collect();
 
         DetailedExperimentResults {
             experiment: ExperimentMetadata {
@@ -1202,6 +1193,55 @@ impl DetailedExperimentResults {
             // `run_experiment` adds the worker threads' reports
             nic_clock_calibration: Vec::new(),
             worker_threads: Vec::new(),
+        }
+    }
+
+    /// The results of traffic group `group_id`, from its aggregated
+    /// statistics over the `measured` window and its counts
+    fn group_results(
+        group_id: usize,
+        config: &xylem_core::traffic_group::TrafficGroupConfig,
+        aggregated: &AggregatedStats,
+        tuple_stats: &TupleStatsCollector,
+        measured: Duration,
+    ) -> TrafficGroupResults {
+        TrafficGroupResults {
+            id: group_id,
+            name: config.name.clone(),
+            target: config.target.clone(),
+            protocol: config.protocol.clone(),
+            threads: config.threads.clone(),
+            connections: config.connections_per_thread * config.threads.len(),
+            policy: Self::format_policy_config(&config.traffic_policy),
+            dispatch: config.traffic_policy.dispatch(),
+            warmup_ramp: config.traffic_policy.warmup_ramp().map(|ramp| WarmupRampResults {
+                start_rate: ramp.start_rate,
+                duration_secs: ramp.duration.as_secs_f64(),
+            }),
+            stats: GroupStats {
+                total_requests: aggregated.total_requests,
+                throughput_rps: aggregated.throughput_rps,
+                throughput_mbps: aggregated.throughput_mbps,
+                tx_bytes: aggregated.tx_bytes,
+                rx_bytes: aggregated.rx_bytes,
+                tx_mbps: aggregated.tx_mbps,
+                rx_mbps: aggregated.rx_mbps,
+                latency: Self::latency_stats(aggregated),
+                error_latency: Self::latency_stats(&tuple_stats.error_latency(group_id)),
+                requests: tuple_stats.request_counts(group_id),
+                send_lag: SendLagStats::new(&tuple_stats.send_lag(group_id)),
+                latency_breakdown: LatencyBreakdownStats::new(
+                    &tuple_stats.latency_breakdown(group_id),
+                    config.timestamps.is_kernel(),
+                ),
+            },
+            operations: OperationResults::list(
+                &tuple_stats.aggregate_operations(group_id, measured),
+            ),
+            protocol_metadata: None,
+            connection_addrs: Vec::new(),
+            verification: None,
+            lost_connections: None,
         }
     }
 
@@ -2926,6 +2966,48 @@ mod raw_record_tests {
                 assert_eq!(round_trip[field], legacy[field]);
             }
         }
+    }
+
+    #[test]
+    fn a_group_that_lost_every_connection_before_the_window_is_in_the_results() {
+        let groups = [group(0, SamplingPolicy::Unlimited), group(1, SamplingPolicy::Unlimited)];
+        let mut collector =
+            TupleStatsCollector::new(SamplingPolicy::Unlimited, Duration::from_secs(3600));
+        // Group 1 recorded something, group 0 nothing
+        collector.record_latency(1, 0, Duration::from_micros(7));
+        collector.request_counts_mut(0).unsent = 3;
+        let mut results = build_results(&collector, &groups, false);
+        assert_eq!(results.traffic_groups.len(), 1);
+        let recorded = serde_json::to_value(&results.traffic_groups[0]).unwrap();
+        let mut lost = LostConnections::default();
+        lost.record("Connection closed by peer");
+        let lost = BTreeMap::from([(0, lost), (1, LostConnections::default())]);
+        results.include_groups(lost.keys().copied(), &collector, &groups);
+        // The other group is as it was
+        let ids: Vec<_> = results.traffic_groups.iter().map(|group| group.id).collect();
+        assert_eq!(ids, [0, 1]);
+        assert_eq!(serde_json::to_value(&results.traffic_groups[1]).unwrap(), recorded);
+        results.set_lost_connections(lost);
+        results.set_connection_addrs([(0, vec![connection(0, 0, (16, 0), (0, 0))])]);
+        let group = &results.traffic_groups[0];
+        assert_eq!((group.name.as_str(), group.connection_addrs.len()), ("group-0", 1));
+        assert_eq!(group.lost_connections.as_ref().map(|lost| lost.count), Some(1));
+        assert_eq!((group.stats.requests.sent, group.stats.requests.unsent), (0, 3));
+        // Zero counts, and no value in place of an unknown one
+        let latency = &group.stats.latency;
+        assert_eq!((latency.sample_count, latency.min_us, latency.max_us), (0, None, None));
+        assert_eq!((group.stats.total_requests, group.stats.throughput_rps), (0, 0.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "traffic group 1 lost connections and is not in the results")]
+    fn losses_of_a_group_that_is_not_in_the_results_are_a_bug() {
+        let groups = [group(0, SamplingPolicy::Unlimited), group(1, SamplingPolicy::Unlimited)];
+        let mut collector =
+            TupleStatsCollector::new(SamplingPolicy::Unlimited, Duration::from_secs(3600));
+        collector.record_latency(0, 0, Duration::from_micros(7));
+        let mut results = build_results(&collector, &groups, false);
+        results.set_lost_connections(BTreeMap::from([(1, LostConnections::default())]));
     }
 
     #[test]

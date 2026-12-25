@@ -212,7 +212,8 @@ A threshold fails when the run has no value for it, and its `observed` is
 - a percentile of either summary when `percentile_sample_count` is missing,
   `null` or zero, even if `sample_count` is positive;
 - a `rate` when nothing was sent;
-- a traffic group that recorded no requests, which is not in the results.
+- a traffic group that recorded no requests, which is not in the results
+  unless it [lost connections](#lost-connections).
 
 These rules apply to summary aggregations and full field paths. JSON uses a
 numeric zero placeholder for the mean when no latency was recorded, and for
@@ -282,7 +283,9 @@ A lost connection's pending measured requests count as `failed`, its unsent
 ones as `unsent`, and xylem logs `Connection disconnected: <error>` (WARN).
 The group's `lost_connections` in the results gives the count and the
 distinct errors (the first 8, each with how many connections it ended), and
-the `lost_connections` check fails, for closed loops as well. A peer ending a
+the `lost_connections` check fails, for closed loops as well. Connections
+lost during the warmup count too, even if none is left for the window and
+the group recorded no request. A peer ending a
 connection while the drain waits for its responses counts the same. Nothing
 turns the check off: `skip` cannot leave it out, and with `enabled = false`
 it is the one check that still runs, so a lost connection still makes the
