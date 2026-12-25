@@ -279,6 +279,12 @@ impl ConnectionGroup for RdmaConnectionGroup {
         self.context.as_ref()?.peer_addr((*self.conns.get(conn_id)?)?)
     }
 
+    /// Without what arrived since the last [`Self::poll`]
+    fn readable_bytes(&self, conn_id: usize) -> Option<usize> {
+        let info = self.context.as_ref()?.info((*self.conns.get(conn_id)?)?)?;
+        Some(info.unread_bytes as usize)
+    }
+
     fn len(&self) -> usize {
         self.open
     }
@@ -442,6 +448,7 @@ mod tests {
         assert!(matches!(group.try_send(0, b"x"), Err(Error::Connection(_))));
         assert!(matches!(group.recv(0, &mut [0]), Err(Error::Connection(_))));
         assert_eq!((group.local_addr(0), group.peer_addr(0)), (None, None));
+        assert_eq!(group.readable_bytes(0), None);
         group.close(0).unwrap();
         group.close_all().unwrap();
         assert_eq!((group.len(), group.close_linger_timeouts()), (0, Some(0)));

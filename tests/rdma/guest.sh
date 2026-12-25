@@ -310,6 +310,7 @@ case_d() {
     wait_xylem
     expect_status 2
     expect "open requests timed out" '.global.requests.timed_out == 32'
+    expect_log "still has pending requests after drain timeout .*pending=1 .*readable_bytes=0"
     gave_up_in_time
     # It read nothing, so requests fill its queues
     name=d-stopped-full

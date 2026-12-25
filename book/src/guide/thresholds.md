@@ -296,8 +296,8 @@ window or drain timeout, or skip the check.
 requests left after the drain, xylem logs `Connection still has pending requests
 after drain timeout` (WARN) with what is left and with `readable_bytes`, the
 bytes that arrived and that xylem has not read. With 0 the server is silent;
-with more, xylem missed their arrival, or they came at the last moment. The
-field is absent on `rdma`, which cannot tell.
+with more, xylem missed their arrival, or they came at the last moment. On
+`rdma`, bytes that came after xylem last looked for any are not counted.
 
 ### Lost connections
 
