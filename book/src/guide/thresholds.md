@@ -247,6 +247,8 @@ fourth that every group kept its connections:
 
 A closed-loop group is exempt from `unsent` and `late_sends`: it sends
 whenever a response frees its pipeline, so it has no schedule to fall behind.
+Its `requests.unsent` counts only requests that were never written in full (see
+[request accounting](./output-formats.md#request-accounting)).
 `kernel_split` applies to every group with `timestamps = "kernel"` or
 `{ hardware = ... }` that completed a request, closed loops included. It
 fails when none of the group's completed requests had a kernel split: the

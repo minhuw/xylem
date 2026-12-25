@@ -65,7 +65,8 @@ phases:
    `experiment.drain_timeout` (default 1 s) until no request is pending.
    Requests completed during the drain contribute their latency to the
    percentiles and statistics, but not to throughput. Requests still pending
-   when the drain ends count as `timed_out` and have no latency.
+   when the drain ends count as `timed_out` and have no latency; a closed
+   loop's request that is still not written in full then counts as `unsent`.
 
 An error that fails a thread, in any phase, stops every other thread within
 a pass of its loop (at most 100 ms in a poll) and fails the run with that
@@ -172,6 +173,13 @@ requests; warmup requests are excluded:
   took no more bytes, count as unsent too when the window ends or their
   connection fails. They stay unsent if they go out during the drain, and
   their responses are not counted.
+
+  A closed loop has no schedule, so its `unsent` is normally 0. It counts the
+  requests that were queued but not yet written in full when the drain ended
+  or their connection failed: the socket took no more bytes, or took them too
+  slowly. One that is written in full during the drain counts as sent, like
+  any request under way at the end of the window. One-way messages, as
+  `stream` groups send them, are in no request count.
 - `unsent_capped`: whether that walk stopped at its cap on some connection, so
   `unsent` is a lower bound.
 
@@ -520,10 +528,10 @@ On a NIC that does not measure `rx_missed`, `nic_rx_drops` reads:
   when due; `0` for closed-loop threads and for late sends caused by client
   stalls while slots were available.
 - `write_blocked_sends`: count of measured requests during the measurement
-  window (including unsent queued requests abandoned at window end, except a
-  closed loop's) that hit transport write backpressure (`WouldBlock` or a
-  partial write leaving bytes queued waiting for the connection to become
-  writable).
+  window (including unsent queued requests abandoned at window end, or for a
+  closed loop at the end of the drain) that hit transport write backpressure
+  (`WouldBlock` or a partial write leaving bytes queued waiting for the
+  connection to become writable).
 - `max_pending_depth`: highest `pending_count` observed on any connection of
   this thread during the measurement window.
 - `nic_rx_drops` (optional): the client NIC's receive drops over the

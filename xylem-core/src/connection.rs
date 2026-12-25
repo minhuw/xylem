@@ -406,6 +406,22 @@ pub struct ConnectionReport {
     pub window_bytes: Option<ConnectionBytes>,
 }
 
+/// The measurement requests a connection had left when the run stopped
+/// waiting for them; see [`ConnectionPool::give_up_unfinished`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Unfinished {
+    pub connection_id: usize,
+    pub group_id: usize,
+    /// See [`ConnectionReport::local_addr`]
+    pub local_addr: Option<SocketAddr>,
+    /// Requests sent, without a response
+    pub unanswered: u64,
+    /// Requests whose last byte the transport never took
+    pub unsent: u64,
+    /// Of `unsent`, those that hit transport write backpressure
+    pub write_blocked: u64,
+}
+
 /// Metadata for a request being queued onto a connection
 struct QueueMeta<ReqId> {
     req_id: ReqId,
@@ -1006,25 +1022,31 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         }
     }
 
-    /// Stop measuring the queued open-loop measurement requests whose last
-    /// byte the transport has not taken, and count them: they never went out
+    /// Stop measuring the queued measurement requests whose last byte the
+    /// transport has not taken, and count them: they never went out
     ///
     /// Their bytes stay queued, so a partly written request still finishes,
     /// but they no longer count as sent when they go out, nor do their
-    /// responses count. Closed-loop requests have no intended time and are
-    /// not counted. Also counts an open-loop arrival waiting on an in-flight
-    /// async reconnect.
+    /// responses count. Also counts an open-loop arrival waiting on an
+    /// in-flight async reconnect.
     pub fn abandon_unsent(&mut self) -> u64 {
-        self.abandon_unsent_with_write_blocked().0
+        self.abandon_unsent_with_write_blocked(true).0
     }
 
     /// Like [`Self::abandon_unsent`], also returning how many of the abandoned
-    /// queued requests had hit transport write backpressure.
-    fn abandon_unsent_with_write_blocked(&mut self) -> (u64, u64) {
+    /// queued requests had hit transport write backpressure
+    ///
+    /// Without `closed_loop`, a closed loop's requests, which have no
+    /// intended time, stay measured: they count if they still go out. Its
+    /// one-way requests are never counted, as they are in no count when they
+    /// do go out.
+    fn abandon_unsent_with_write_blocked(&mut self, closed_loop: bool) -> (u64, u64) {
         let mut abandoned = 0;
         let mut abandoned_write_blocked = 0;
         for request in self.requests.queued_mut() {
-            if request.intended_ns.is_some() && !request.is_warmup && !request.is_setup {
+            let counted =
+                request.intended_ns.is_some() || (closed_loop && request.expects_response);
+            if counted && !request.is_warmup && !request.is_setup {
                 request.is_warmup = true;
                 abandoned += 1;
                 if request.write_blocked {
@@ -3553,7 +3575,8 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// Stop measuring the open-loop requests still queued on every
     /// connection (see [`ConnectionState::abandon_unsent`]), calling
     /// `on_abandoned(connection_id, group_id, count)` for each connection
-    /// with some
+    /// with some. A closed loop's may still go out, and count, until the
+    /// drain ends.
     pub fn abandon_unsent(&mut self, mut on_abandoned: impl FnMut(usize, usize, u64)) {
         self.abandon_unsent_with_write_blocked(|connection_id, group_id, abandoned, _| {
             on_abandoned(connection_id, group_id, abandoned);
@@ -3565,7 +3588,8 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         mut on_abandoned: impl FnMut(usize, usize, u64, u64),
     ) {
         for state in self.connection_states.values_mut() {
-            let (abandoned, abandoned_write_blocked) = state.abandon_unsent_with_write_blocked();
+            let (abandoned, abandoned_write_blocked) =
+                state.abandon_unsent_with_write_blocked(false);
             if abandoned > 0 {
                 on_abandoned(
                     state.connection_id,
@@ -3575,6 +3599,33 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                 );
             }
         }
+    }
+
+    /// Stop measuring the requests still under way on the open connections,
+    /// once the run waits for them no more, and return what each connection
+    /// had left, by connection ID; those with nothing left are not listed
+    #[cold]
+    pub(crate) fn give_up_unfinished(&mut self) -> Vec<Unfinished> {
+        let mut unfinished = Vec::new();
+        for &connection_id in &self.connection_ids {
+            let Some(state) = self.connection_states.get_mut(&connection_id) else {
+                continue;
+            };
+            let unanswered = state.measured_pending_count() as u64;
+            let (unsent, write_blocked) = state.abandon_unsent_with_write_blocked(true);
+            if unanswered > 0 || unsent > 0 {
+                unfinished.push(Unfinished {
+                    connection_id,
+                    group_id: state.group_id,
+                    local_addr: state.local_addr,
+                    unanswered,
+                    unsent,
+                    write_blocked,
+                });
+            }
+        }
+        unfinished.sort_unstable_by_key(|left| left.connection_id);
+        unfinished
     }
 
     /// Count each connection's intended sends from its next intended time up

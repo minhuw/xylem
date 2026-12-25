@@ -9,7 +9,7 @@
 
 use crate::connection::{
     ConnectionPool, ConnectionReport, DeferredSample, ParseFailure, ReadBatch, SentRequest,
-    TrafficGroupConfig,
+    TrafficGroupConfig, Unfinished,
 };
 use crate::request_dump::RequestDumper;
 use crate::stats::{ReceivedAt, StatsRecorder, TupleStatsCollector, UNSENT_WALK_CAP};
@@ -2644,7 +2644,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// TX timestamps of responses that came before them, until none is
     /// pending or waiting or `drain_timeout` passes. Sends nothing.
     /// Measurement requests still pending then are counted as timed out,
-    /// without a latency.
+    /// without a latency, and those the transport never took in full, a
+    /// closed loop's, as unsent.
     fn drain_responses(&mut self) -> Result<()> {
         // Never wait on an unsent in-flight reconnect during post-window drain;
         // pending responses and DrainingForReconnect TX timestamps still drain.
@@ -2678,48 +2679,18 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
         }
 
-        let mut timed_out = 0;
-        for &connection_id in self.pool.connection_ids() {
-            let Some(state) = self.pool.get_state(connection_id) else {
-                continue;
-            };
-            let pending = state.measured_pending_count() as u64;
-            if pending > 0 {
-                let group_id = state.group_id();
-                let local_addr = state.local_addr();
-                self.stats.record_timed_out(group_id, connection_id, pending);
-                timed_out += pending;
-                if let Some(info) = self.pool.transport_info(connection_id) {
-                    tracing::warn!(
-                        thread_id = self.thread_id,
-                        group_id,
-                        connection_id,
-                        local_addr = ?local_addr,
-                        pending,
-                        state = info.state.unwrap_or("unknown"),
-                        unacked = info.unacked,
-                        total_retrans = info.total_retrans,
-                        rto_backoff = info.rto_backoff,
-                        rto_us = info.rto_us,
-                        notsent_bytes = info.notsent_bytes,
-                        send_used = info.send_used,
-                        receive_used = info.receive_used,
-                        cwnd = info.cwnd,
-                        max_send_window = info.max_send_window,
-                        last_data_recv_ms = info.last_data_recv_ms,
-                        "Connection still has pending requests after drain timeout"
-                    );
-                } else {
-                    tracing::warn!(
-                        thread_id = self.thread_id,
-                        group_id,
-                        connection_id,
-                        local_addr = ?local_addr,
-                        pending,
-                        "Connection still has pending requests after drain timeout"
-                    );
-                }
+        let (mut timed_out, mut unsent) = (0, 0);
+        for left in self.pool.give_up_unfinished() {
+            if left.unanswered > 0 {
+                self.stats.record_timed_out(left.group_id, left.connection_id, left.unanswered);
+                timed_out += left.unanswered;
             }
+            if left.unsent > 0 {
+                self.stats.record_unsent(left.group_id, left.connection_id, left.unsent, false);
+                self.write_blocked_sends += left.write_blocked;
+                unsent += left.unsent;
+            }
+            self.log_unfinished(&left);
         }
         if timed_out > 0 {
             tracing::warn!(
@@ -2729,7 +2700,44 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 "Requests still pending after the drain timeout count as timed out"
             );
         }
+        if unsent > 0 {
+            tracing::warn!(
+                thread_id = self.thread_id,
+                unsent_requests = unsent,
+                drain_timeout = ?self.config.drain_timeout,
+                "Requests still not written in full after the drain timeout count as unsent"
+            );
+        }
         Ok(())
+    }
+
+    /// Log the requests a connection had left after the drain timeout, with
+    /// what its transport tells about it
+    #[cold]
+    fn log_unfinished(&self, left: &Unfinished) {
+        let info = self.pool.transport_info(left.connection_id);
+        let info = info.as_ref();
+        // Fields without a value are left out of the line
+        tracing::warn!(
+            thread_id = self.thread_id,
+            group_id = left.group_id,
+            connection_id = left.connection_id,
+            local_addr = ?left.local_addr,
+            pending = left.unanswered,
+            unsent = (left.unsent > 0).then_some(left.unsent),
+            state = info.map(|info| info.state.unwrap_or("unknown")),
+            unacked = info.map(|info| info.unacked),
+            total_retrans = info.map(|info| info.total_retrans),
+            rto_backoff = info.map(|info| info.rto_backoff),
+            rto_us = info.map(|info| info.rto_us),
+            notsent_bytes = info.map(|info| info.notsent_bytes),
+            send_used = info.map(|info| info.send_used),
+            receive_used = info.map(|info| info.receive_used),
+            cwnd = info.map(|info| info.cwnd),
+            max_send_window = info.map(|info| info.max_send_window),
+            last_data_recv_ms = info.map(|info| info.last_data_recv_ms),
+            "Connection still has pending requests after drain timeout"
+        );
     }
 
     /// Whether a connection waits for a response, or its protocol holds
@@ -4290,6 +4298,64 @@ mod tests {
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.failed, counts.timed_out), (1, 1, 0));
         assert_eq!(lost(&worker).0, 1);
+    }
+
+    /// A closed-loop worker with one connection whose peer answers two
+    /// requests, then takes half of the third and nothing more
+    fn half_written_worker(factory: &FakeFactory) -> Worker<FakeGroup, FakeProtocol> {
+        {
+            let mut io = factory.0.lock().unwrap();
+            io.capacity = Some(20);
+            io.responses.extend((0..2u64).map(|id| Ok(id.to_le_bytes().to_vec())));
+        }
+        let mut worker = fake_worker(factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+        worker.config.drain_timeout = Duration::from_secs(1);
+        worker
+    }
+
+    #[test]
+    fn a_closed_loop_request_never_written_in_full_counts_as_unsent() {
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        let mut worker = half_written_worker(&factory);
+        worker.run_at(timing::time_ns()).unwrap();
+        assert_eq!(factory.0.lock().unwrap().sent.concat().len(), 20);
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.completed), (2, 2));
+        assert_eq!((counts.unsent, counts.timed_out, counts.failed), (1, 0, 0));
+        assert_eq!(worker.write_blocked_sends(), 1);
+    }
+
+    #[test]
+    fn a_closed_loop_request_finished_in_the_drain_counts_as_sent() {
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        let mut worker = half_written_worker(&factory);
+        let io = Arc::clone(&factory.0);
+        let resume = move || {
+            let mut io = io.lock().unwrap();
+            (io.capacity, io.writable) = (None, true);
+            io.responses.push_back(Ok(2u64.to_le_bytes().to_vec()));
+        };
+        let hook = MeasurementHook::new(1, || Ok(()), resume);
+        worker.set_measurement_hook(Some(Arc::new(hook)));
+        worker.run_at(timing::time_ns()).unwrap();
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.completed), (3, 3));
+        assert_eq!((counts.unsent, counts.timed_out, counts.failed), (0, 0, 0));
+        assert_eq!(worker.write_blocked_sends(), 1);
+    }
+
+    #[test]
+    fn a_closed_loop_request_half_written_on_a_lost_connection_counts_as_unsent() {
+        let factory = FakeFactory::default();
+        let mut worker = fake_worker(&factory, 2, Box::new(UniformPolicyScheduler::closed_loop()));
+        factory.0.lock().unwrap().capacity = Some(12);
+        worker.send_requests().unwrap();
+        factory.0.lock().unwrap().responses.push_back(Err(peer_closed()));
+        worker.process_responses(Duration::ZERO).unwrap();
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.failed, counts.unsent), (1, 1, 1));
     }
 
     /// The error of a connection its peer closed, as a transport reports it

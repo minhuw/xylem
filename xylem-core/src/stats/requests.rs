@@ -111,7 +111,9 @@ pub struct RequestCounts {
     /// [`LATE_SEND_THRESHOLD`]
     pub late_sends: u64,
     /// Intended sends scheduled before the end of the measurement window
-    /// that were never sent
+    /// that were never sent; in a closed loop, requests that the transport
+    /// had not taken in full by the drain deadline, or when their connection
+    /// failed
     pub unsent: u64,
     /// Whether counting `unsent` stopped at [`UNSENT_WALK_CAP`] on a connection,
     /// so `unsent` is a lower bound
