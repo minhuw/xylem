@@ -462,8 +462,8 @@ pub struct NtcpDpdkConfig {
     /// ([`PortConfig::mbufs_per_queue`]); `Port::start` refuses a number not
     /// above the queue's RX and TX descriptors
     pub mbufs_per_queue: Option<u32>,
-    /// RX descriptors asked for each queue, or ntcp's default
-    /// ([`PortConfig::rx_desc`], 1024); the device may grant another number
+    /// RX descriptors asked for each queue, 4096 when left out in this build
+    /// (ntcp's default is 1024); the device may grant another number
     pub rx_desc: Option<u16>,
     /// Hand the device TCP segments longer than a frame, for it to split
     /// (TSO); [`NtcpDpdkPort::start`] fails if the device does not offer it
@@ -583,9 +583,8 @@ fn port_config(config: &NtcpDpdkConfig) -> PortConfig {
     if let Some(mbufs) = config.mbufs_per_queue {
         port.mbufs_per_queue = mbufs;
     }
-    if let Some(rx_desc) = config.rx_desc {
-        port.rx_desc = rx_desc;
-    }
+    // This build only: four times ntcp's default of 1024
+    port.rx_desc = config.rx_desc.unwrap_or(4096);
     port.tcp_segmentation = config.tcp_segmentation;
     port
 }
@@ -882,11 +881,11 @@ mod tests {
         let ntcp = PortConfig::new("net_ring0");
         let mut config = config("net_ring0", &[]);
         let port = port_config(&config);
-        assert_eq!((port.rx_desc, port.mbufs_per_queue), (ntcp.rx_desc, ntcp.mbufs_per_queue));
-        assert_eq!((port.rx_desc, port.tx_desc, port.mbufs_per_queue), (1024, 1024, 16383));
-        (config.rx_desc, config.mbufs_per_queue) = (Some(4096), Some(32767));
+        assert_eq!((ntcp.rx_desc, port.mbufs_per_queue), (1024, ntcp.mbufs_per_queue));
+        assert_eq!((port.rx_desc, port.tx_desc, port.mbufs_per_queue), (4096, 1024, 16383));
+        (config.rx_desc, config.mbufs_per_queue) = (Some(2048), Some(32767));
         let port = port_config(&config);
-        assert_eq!((port.rx_desc, port.tx_desc, port.mbufs_per_queue), (4096, 1024, 32767));
+        assert_eq!((port.rx_desc, port.tx_desc, port.mbufs_per_queue), (2048, 1024, 32767));
     }
 
     #[test]
