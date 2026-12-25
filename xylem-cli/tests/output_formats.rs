@@ -487,6 +487,7 @@ const MASKED_JSON: &str = r#"{
     "name": "output-formats",
     "description": "Output format characterization",
     "duration_secs": 1.0,
+    "warmup_secs": 0.0,
     "measured_duration_secs": #,
     "seed": 7,
     "busy_poll_us": null
@@ -1085,6 +1086,56 @@ fn serve_echo_connections(
             handle.join().unwrap();
         }
     })
+}
+
+#[test]
+fn a_warmup_ramp_runs_in_both_dispatch_modes_and_is_recorded() {
+    for dispatch in ["connection", "group"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap();
+        let server = serve_echo_connections(listener, 2, Duration::ZERO);
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile.toml");
+        let config = serde_json::json!({
+            "experiment": {
+                "name": "warmup-ramp", "duration": "500ms", "warmup": "400ms", "seed": 7
+            },
+            "traffic_groups": [{
+                "name": "echo", "threads": [common::cpu()], "connections_per_thread": 2,
+                "target": target, "protocol": "xylem-echo",
+                "traffic_policy": {
+                    "type": "poisson", "rate": 2000.0, "dispatch": dispatch,
+                    "warmup_ramp": { "start_rate": 100.0, "duration": "250ms" }
+                }
+            }],
+            // How punctual this machine is does not matter here
+            "validity": { "skip": ["late_sends", "unsent"] },
+            "output": { "format": "json", "file": dir.path().join("results") }
+        });
+        std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
+        let output = common::cli_output(
+            Command::new(env!("CARGO_BIN_EXE_xylem"))
+                .arg("-P")
+                .arg(&profile)
+                .env("RUST_LOG", "off"),
+        );
+        if common::join_server(server, target, 2).is_err() {
+            panic!("echo server failed; CLI stderr: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        assert_success(&output);
+
+        let text = std::fs::read_to_string(dir.path().join("results.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["experiment"]["warmup_secs"], 0.4);
+        let group = &json["traffic_groups"][0];
+        assert_eq!(group["policy"], "poisson(2000)");
+        assert_eq!(group["dispatch"], dispatch);
+        assert_eq!(
+            group["warmup_ramp"],
+            serde_json::json!({ "start_rate": 100.0, "duration_secs": 0.25 })
+        );
+        assert!(group["stats"]["requests"]["sent"].as_u64().unwrap() > 0, "{text}");
+    }
 }
 
 #[test]

@@ -57,6 +57,7 @@ fn html_report_preserves_data_and_escapes_profile_text() {
         connections: 1,
         policy: text.into(),
         dispatch: Default::default(),
+        warmup_ramp: None,
         stats: GroupStats {
             total_requests: 1,
             throughput_rps: 12.3456,

@@ -692,6 +692,10 @@ pub struct ExperimentMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub duration_secs: f64,
+    /// The configured warm-up before the measurement window
+    /// (`experiment.warmup`), 0 without one; absent from older results
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_secs: Option<f64>,
     /// Seconds from the first measured request to the end of the run, which
     /// throughput is computed over. Excludes connection setup and warmup.
     #[serde(default)]
@@ -861,6 +865,9 @@ pub struct TrafficGroupResults {
     /// How the policy's arrivals reach the connections: "connection" or "group"
     #[serde(default)]
     pub dispatch: Dispatch,
+    /// The policy's gradual start during the warm-up; omitted without one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_ramp: Option<WarmupRampResults>,
     pub stats: GroupStats,
     /// The requests of each operation the group's protocol declares, in its
     /// order, such as NVMe/TCP's `read` and `write`; empty for a protocol
@@ -880,6 +887,15 @@ pub struct TrafficGroupResults {
     /// makes the run invalid; omitted when it lost none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost_connections: Option<LostConnections>,
+}
+
+/// How a group's rate rose to its policy's rate, from the start of the warm-up
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WarmupRampResults {
+    /// Rate at the start of the warm-up, in requests per second
+    pub start_rate: f64,
+    /// Time from there until the full rate
+    pub duration_secs: f64,
 }
 
 /// The local socket address of one connection, and the application bytes
@@ -1108,6 +1124,12 @@ impl DetailedExperimentResults {
                     connections: config.connections_per_thread * config.threads.len(),
                     policy: policy_str,
                     dispatch: config.traffic_policy.dispatch(),
+                    warmup_ramp: config.traffic_policy.warmup_ramp().map(|ramp| {
+                        WarmupRampResults {
+                            start_rate: ramp.start_rate,
+                            duration_secs: ramp.duration.as_secs_f64(),
+                        }
+                    }),
                     stats: GroupStats {
                         total_requests: aggregated.total_requests,
                         throughput_rps: aggregated.throughput_rps,
@@ -1143,6 +1165,8 @@ impl DetailedExperimentResults {
                 name: experiment_name,
                 description: experiment_description,
                 duration_secs,
+                // `run_experiment` records the profile's
+                warmup_secs: None,
                 measured_duration_secs: measured.as_secs_f64(),
                 actual_load_loop_start_unix_us: tuple_stats.actual_load_loop_unix_us().map(|v| v.0),
                 actual_load_loop_end_unix_us: tuple_stats.actual_load_loop_unix_us().map(|v| v.1),
@@ -2552,6 +2576,33 @@ mod raw_record_tests {
             .iter()
             .find(|record| record.group_id == group && record.connection_id == conn)
             .unwrap()
+    }
+
+    #[test]
+    fn a_warmup_ramp_is_recorded_beside_an_unchanged_policy_and_omitted_without_one() {
+        let mut collector =
+            TupleStatsCollector::new(SamplingPolicy::Unlimited, Duration::from_secs(1));
+        collector.record_latency(0, 0, Duration::from_micros(7));
+        let report = |traffic_policy: serde_json::Value| {
+            let mut group = group(0, SamplingPolicy::Unlimited);
+            group.traffic_policy = serde_json::from_value(traffic_policy).unwrap();
+            serde_json::to_value(build_results(&collector, &[group], false)).unwrap()
+        };
+        let plain = report(serde_json::json!({ "type": "poisson", "rate": 22498.0 }));
+        let mut ramped = report(serde_json::json!({
+            "type": "poisson", "rate": 22498.0,
+            "warmup_ramp": { "start_rate": 1000.0, "duration": "2500ms" }
+        }));
+        assert_eq!(plain["traffic_groups"][0]["policy"], "poisson(22498)");
+        // A reader finds one more key, and everything else as it was
+        let ramp = ramped["traffic_groups"][0].as_object_mut().unwrap().remove("warmup_ramp");
+        assert_eq!(ramp, Some(serde_json::json!({ "start_rate": 1000.0, "duration_secs": 2.5 })));
+        assert_eq!(ramped, plain);
+
+        // Results from before the two fields still parse, without a warm-up
+        let results: DetailedExperimentResults = serde_json::from_value(plain).unwrap();
+        assert_eq!(results.experiment.warmup_secs, None);
+        assert_eq!(results.traffic_groups[0].warmup_ramp, None);
     }
 
     #[test]

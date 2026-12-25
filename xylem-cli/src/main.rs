@@ -1211,6 +1211,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         config.stats.include_records,
     );
     detailed_results.experiment.busy_poll_us = config.experiment.busy_poll_us;
+    detailed_results.experiment.warmup_secs = Some(config.experiment.warmup.as_secs_f64());
     detailed_results.nic_clock_calibration = calibrations;
     detailed_results.nic_clock_calibration.sort_by_key(|c| c.thread_id);
     detailed_results.set_connection_addrs(local_addrs);
