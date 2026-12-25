@@ -2427,18 +2427,21 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             .protocols
             .get_mut(&group_id)
             .and_then(|protocol| protocol.on_connection_closed(connection_id));
-        if let Some(error_reply) = close_error {
-            self.stats.record_error_reply(
-                group_id,
-                connection_id,
-                None,
-                error_reply.kind,
-                Duration::ZERO,
-            );
-        }
         tracing::warn!(connection_id, "Connection disconnected: {}", error);
         if let Some(state) = self.pool.get_state_mut(connection_id) {
-            let failed = state.measured_pending_count() as u64;
+            let mut failed = state.measured_pending_count() as u64;
+            // The protocol's error reply completes the request whose answer
+            // was cut short, so that one did not fail as well
+            if let Some(reply) = close_error.filter(|_| state.oldest_pending_is_measured()) {
+                self.stats.record_error_reply(
+                    group_id,
+                    connection_id,
+                    None,
+                    reply.kind,
+                    Duration::ZERO,
+                );
+                failed -= 1;
+            }
             if failed > 0 {
                 self.stats.record_failed(group_id, connection_id, failed);
             }
@@ -2990,6 +2993,9 @@ mod tests {
         quota: Option<u64>,
         /// Take replies that answer no request
         unsolicited: bool,
+        /// A connection's end cuts an answer short, which the protocol
+        /// reports as an error reply of this kind
+        close_error: Option<&'static str>,
     }
 
     /// A masstree-like response the fake protocol parses when `tagged`: a
@@ -3072,6 +3078,10 @@ mod tests {
 
         fn accepts_unsolicited_responses(&self) -> bool {
             self.unsolicited
+        }
+
+        fn on_connection_closed(&mut self, _: usize) -> Option<ErrorReply<'static>> {
+            self.close_error.map(|kind| ErrorReply::new(kind, "cut short"))
         }
 
         fn name(&self) -> &'static str {
@@ -4356,6 +4366,40 @@ mod tests {
         worker.process_responses(Duration::ZERO).unwrap();
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.failed, counts.unsent), (1, 1, 1));
+    }
+
+    #[test]
+    fn an_error_reply_for_an_answer_cut_short_is_not_a_failed_request_too() {
+        let factory = FakeFactory::default();
+        let mut worker = fake_worker(&factory, 2, Box::new(UniformPolicyScheduler::closed_loop()));
+        worker.protocols.get_mut(&0).unwrap().close_error = Some("ShortBody");
+        worker.send_requests().unwrap();
+        factory.0.lock().unwrap().responses.push_back(Err(peer_closed()));
+        worker.process_responses(Duration::ZERO).unwrap();
+        // The answer to the first of two requests was cut short; the second
+        // got none
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.completed, counts.failed), (2, 1, 1));
+        assert_eq!((counts.errors, counts.errors_by_kind.get("ShortBody")), (1, 1));
+        assert_eq!(lost(&worker).0, 1);
+    }
+
+    #[test]
+    fn a_warmup_answer_cut_short_is_in_no_count() {
+        let factory = FakeFactory::default();
+        let mut worker = fake_worker(&factory, 2, Box::new(UniformPolicyScheduler::closed_loop()));
+        let protocol = worker.protocols.get_mut(&0).unwrap();
+        // The first request on the connection is a warmup request, the
+        // second a measured one
+        (protocol.close_error, protocol.warmup) = (Some("ShortBody"), 1);
+        worker.pool.send(0, &0u64.to_le_bytes(), 0, true).unwrap();
+        worker.pool.send(0, &1u64.to_le_bytes(), 1, false).unwrap();
+        worker.record_sent();
+        factory.0.lock().unwrap().responses.push_back(Err(peer_closed()));
+        worker.process_responses(Duration::ZERO).unwrap();
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.completed, counts.failed), (1, 0, 1));
+        assert!(counts.errors_by_kind.is_empty());
     }
 
     /// The error of a connection its peer closed, as a transport reports it

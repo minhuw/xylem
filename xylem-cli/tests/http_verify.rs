@@ -570,7 +570,15 @@ fn short_body_on_eof_fails_with_exit_3_and_exact_offset() {
     let json = json.expect("results.json missing");
     assert_eq!(json["verdict"], "invalid_run");
     let group = &json["traffic_groups"][0];
-    assert!(group["stats"]["requests"]["errors_by_kind"]["ShortBody"].as_u64().unwrap() >= 1);
+    let requests = &group["stats"]["requests"];
+    assert!(requests["errors_by_kind"]["ShortBody"].as_u64().unwrap() >= 1);
+    // Each request has one outcome: the one cut short did not fail as well
+    let count = |name: &str| requests[name].as_u64().unwrap();
+    assert_eq!(
+        count("sent"),
+        count("completed") + count("timed_out") + count("failed"),
+        "{requests}"
+    );
     assert!(group["verification"]["failures"].as_u64().unwrap() >= 1);
     let first = &group["verification"]["first_mismatch"];
     assert_eq!(first["kind"], "ShortBody");

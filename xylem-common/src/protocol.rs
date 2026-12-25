@@ -452,7 +452,8 @@ pub trait Protocol: Send {
 
     /// Called when a connection closes unexpectedly (e.g. EOF or I/O error).
     /// Protocols tracking an in-flight streaming response can clean up per-connection
-    /// state and optionally report a named error reply (e.g. `ShortBody`).
+    /// state and optionally report a named error reply (e.g. `ShortBody`), which
+    /// completes the request sent longest ago of those without a response.
     fn on_connection_closed(&mut self, _conn_id: usize) -> Option<ErrorReply<'static>> {
         None
     }

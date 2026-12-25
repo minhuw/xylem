@@ -927,6 +927,17 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         self.requests.count(|p| !p.is_warmup)
     }
 
+    /// Whether the pending request that the transport took first is a
+    /// measurement request; false without one. Of a warmup and a measurement
+    /// request taken in one write, the warmup request is the first.
+    pub(crate) fn oldest_pending_is_measured(&self) -> bool {
+        self.requests
+            .awaiting()
+            .map(|(_, request)| (request.send_ts.cycles(), !request.is_warmup))
+            .min()
+            .is_some_and(|(_, measured)| measured)
+    }
+
     /// Notify the policy that a request was sent
     pub fn on_request_sent(&mut self, sent_time_ns: u64) {
         self.policy.on_request_sent(sent_time_ns);

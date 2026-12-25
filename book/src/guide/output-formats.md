@@ -159,7 +159,10 @@ requests; warmup requests are excluded:
   zero for the other transports.
 - `failed`: pending on a connection that closed or failed. A connection its
   peer ended is also counted in the group's `lost_connections`, which makes
-  the run invalid.
+  the run invalid. A request whose response was cut short by the close, and
+  whose protocol reports that as an error reply (HTTP's
+  [`ShortBody`](protocols/http.md#verification-errors-and-run-verdict)), counts
+  in `completed` and `errors` instead.
 - `late_sends`: requests whose send lag exceeded 100 µs.
 - `unsent`: sends a rate-driven schedule intended before the end of the
   measurement window that never went out, because the sender could not keep
