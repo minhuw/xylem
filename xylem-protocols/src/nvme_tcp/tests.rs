@@ -570,6 +570,123 @@ fn large_writes_answer_r2ts_with_h2c_data_within_maxh2cdata() {
     assert_eq!(harness.target.storage[&slba], harness.protocol.write_data[..512]);
 }
 
+/// A harness whose I/O queue, connection 11, has eight writes of 128 KiB in
+/// flight, and has read the R2Ts for all of them
+fn eight_r2ts_to_answer(verify: bool, maxh2cdata: u32) -> (Harness, Vec<u8>) {
+    let config = config(serde_json::json!({
+        "block_size": 131072, "read_percent": 0, "verify": verify
+    }));
+    let target = FakeTarget {
+        nsze: 4096,
+        maxh2cdata,
+        ..Default::default()
+    };
+    let mut harness = Harness::new(config, 8, target, 1);
+    harness.set_up().unwrap();
+    for _ in 0..8 {
+        harness.send(11);
+    }
+    let r2ts = harness.target.tx.remove(&11).unwrap();
+    assert_eq!(r2ts.len(), 8 * 24);
+    harness.inbox.insert(11, r2ts.clone());
+    harness.parse_inbox(11, &mut Vec::new()).unwrap();
+    (harness, r2ts)
+}
+
+/// The answers to `r2ts` one after the other, each in whole PDUs of at most
+/// `maxh2cdata` bytes
+fn whole_answers(harness: &Harness, r2ts: &[u8], verify: bool, maxh2cdata: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    for r2t in r2ts.chunks(24) {
+        let r2t = DataHeader::parse(r2t);
+        let (slba, _, _) = harness.target.r2t_writes[&(11, r2t.cccid)];
+        let end = r2t.offset + r2t.len;
+        let mut offset = r2t.offset;
+        while offset < end {
+            let chunk = maxh2cdata.min(end - offset);
+            let last = offset + chunk == end;
+            pdu::h2c_data_header(r2t.cccid, r2t.ttag, offset, chunk, last, &mut out);
+            write_payload(verify, &harness.protocol.write_data, 512, slba, offset, chunk, &mut out);
+            offset += chunk;
+        }
+    }
+    out
+}
+
+#[test]
+fn pieces_of_h2c_data_add_up_to_the_same_bytes_and_say_where_a_pdu_is_open() {
+    // One PDU an R2T as SPDK grants it, several, several whose last is small
+    // enough for the room that the end of the one before leaves, and PDUs
+    // smaller than a piece
+    for (verify, maxh2cdata) in
+        [(false, 131072), (true, 131072), (false, 49152), (false, 40000), (false, 8192)]
+    {
+        for room in [32768, 10_001, 131072, usize::MAX] {
+            let (mut harness, r2ts) = eight_r2ts_to_answer(verify, maxh2cdata);
+            let whole = whole_answers(&harness, &r2ts, verify, maxh2cdata);
+            // After the read, there is no room: it only says what it has
+            let mut outbox = Outbox { room: 0, ..Default::default() };
+            harness.protocol.drain_outbox(11, &mut outbox);
+            assert!(outbox.data.is_empty());
+            assert_eq!(outbox.rest, Rest::WholeMessages);
+
+            let mut sent = Vec::new();
+            let mut open = false;
+            loop {
+                let mut outbox = Outbox { room, ..Default::default() };
+                harness.protocol.drain_outbox(11, &mut outbox);
+                sent.extend_from_slice(&outbox.data);
+                // Walk the PDUs sent so far
+                let (mut at, mut headers) = (0, 0);
+                while at < sent.len() {
+                    headers += usize::from(at + outbox.data.len() >= sent.len());
+                    at += u32_at(&sent, at + 4) as usize;
+                }
+                let payload = outbox.data.len() - headers * DATA_HLEN;
+                assert!(payload > 0 && payload <= room, "{payload} bytes into {room}");
+                assert_eq!(outbox.room, room - payload);
+                // A PDU's end is a piece's end if it went out in pieces
+                assert!(!open || headers == 0, "a PDU follows the end of an open one");
+                open = at > sent.len();
+                let rest = if open {
+                    Rest::OpenMessage
+                } else if sent.len() < whole.len() {
+                    Rest::WholeMessages
+                } else {
+                    Rest::Nothing
+                };
+                assert_eq!(outbox.rest, rest, "after {} bytes", sent.len());
+                // No room, no bytes: not even inside a PDU
+                let mut none = Outbox { room: 0, ..Default::default() };
+                harness.protocol.drain_outbox(11, &mut none);
+                assert_eq!((none.data.len(), none.rest), (0, rest));
+                if rest == Rest::Nothing {
+                    break;
+                }
+            }
+            assert!(sent == whole, "verify {verify}, MAXH2CDATA {maxh2cdata}, room {room}");
+            // The target takes them as the data of all eight writes
+            harness.target.receive(11, &sent);
+            assert_eq!(harness.deliver(11).unwrap().len(), 8);
+        }
+    }
+}
+
+#[test]
+fn a_write_that_completes_before_all_its_data_was_sent_fails_the_run() {
+    let (mut harness, r2ts) = eight_r2ts_to_answer(false, 131072);
+    let cid = DataHeader::parse(&r2ts).cccid;
+    let mut outbox = Outbox { room: 32768, ..Default::default() };
+    harness.protocol.drain_outbox(11, &mut outbox);
+    assert_eq!(outbox.rest, Rest::OpenMessage);
+    let error = harness
+        .protocol
+        .parse_response(11, &capsule_resp(cid, 0, 0, (0, 0)))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("completed before all its data was sent"), "{error}");
+}
+
 #[test]
 fn sequential_access_walks_the_range_and_wraps() {
     let config = config(serde_json::json!({
