@@ -45,19 +45,20 @@
 //! serializes them with the other queues' reads.
 
 use super::{
-    check_port_segmentation, check_queue_segmentation, NtcpBackend, NtcpConnectionGroup,
-    NIC_RX_TIMESTAMP_RANGES, NIC_TX_TIMESTAMP_SPARE, UNITS_PER_SECOND,
+    check_port_segmentation, check_queue_segmentation, stack_config, NtcpBackend,
+    NtcpConnectionGroup, NIC_RX_TIMESTAMP_RANGES, NIC_TX_TIMESTAMP_SPARE, UNITS_PER_SECOND,
 };
 use crate::{Error, NicRxDrops, Result, TransportFactory};
 use ntcp_io::{ClockDescriptor, DeviceCounters, PacketIo};
 use ntcp_io_dpdk::{Eal, Flow, HostedQueue, Port, PortConfig, QueueHandle};
-use ntcp_native::{EthernetNextHop, Link, NetworkConfig, SharedNeighborLimits, SharedNeighbors};
+use ntcp_native::{EthernetNextHop, Link, SharedNeighborLimits, SharedNeighbors};
 use std::ffi::{c_char, CString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Dynamic ARP entries of the port's shared table
 const NEIGHBOR_ENTRIES: usize = 64;
@@ -467,6 +468,9 @@ pub struct NtcpDpdkConfig {
     /// Hand the device TCP segments longer than a frame, for it to split
     /// (TSO); [`NtcpDpdkPort::start`] fails if the device does not offer it
     pub tcp_segmentation: bool,
+    /// Minimum of the connections' resend timer (RTO), or ntcp's default,
+    /// 200 ms
+    pub rto_min: Option<Duration>,
     /// Queue `i` belongs to member `i`
     pub members: Vec<NtcpDpdkMember>,
 }
@@ -825,8 +829,12 @@ impl TransportFactory for NtcpDpdkFactory {
             );
         }
 
-        let mut config = NetworkConfig::new(IpAddr::V4(member.local_ip), u32::from(port.mtu));
-        config.tcp.max_connections = member.max_connections.max(1);
+        let mut config = stack_config(
+            IpAddr::V4(member.local_ip),
+            u32::from(port.mtu),
+            member.max_connections,
+            port.rto_min,
+        );
         config.link = Link::Ethernet {
             local_mac: self.port.neighbors.local_mac(),
             next_hop: EthernetNextHop::Arp {
@@ -864,6 +872,7 @@ mod tests {
             mbufs_per_queue: None,
             rx_desc: None,
             tcp_segmentation: false,
+            rto_min: None,
             members: Vec::new(),
         }
     }

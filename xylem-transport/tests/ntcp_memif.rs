@@ -315,6 +315,7 @@ fn memif_client_helper() {
         mbufs_per_queue: None,
         rx_desc: None,
         tcp_segmentation: false,
+        rto_min: Some(Duration::from_millis(20)),
         members: vec![NtcpDpdkMember {
             local_ip: CLIENT_IP,
             max_connections: 4,
@@ -330,6 +331,7 @@ fn memif_client_helper() {
         Some(12_895),
         "unexpected rx_frame_budget for default mbufs_per_queue=16383 on single queue"
     );
+    assert_eq!(group.network().config().tcp.connection.rto_min_us, 20_000);
 
     let target = SocketAddr::new(IpAddr::V4(SERVER_IP), tcp_port);
     let conn_id = group.add_connection(&target).expect("client add_connection");
@@ -404,6 +406,7 @@ fn memif_multi_queue_helper() {
         mbufs_per_queue: None,
         rx_desc: None,
         tcp_segmentation: false,
+        rto_min: None,
         members: vec![
             NtcpDpdkMember {
                 local_ip: Ipv4Addr::new(10, 77, 0, 2),
@@ -453,6 +456,7 @@ fn memif_segmentation_helper() {
         mbufs_per_queue: None,
         rx_desc: None,
         tcp_segmentation: true,
+        rto_min: None,
         members: vec![NtcpDpdkMember {
             local_ip: CLIENT_IP,
             max_connections: 4,

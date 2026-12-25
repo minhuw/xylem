@@ -225,19 +225,24 @@ EOF
 }
 
 FAILED=0
-# run NAME TRANSPORT THREADS NTCP_ENDPOINTS
+# run NAME TRANSPORT THREADS NTCP_ENDPOINTS [RTO_MIN_MS]
 run() {
-    local name=$1 transport=$2 threads=$3 endpoints=$4
+    local name=$1 transport=$2 threads=$3 endpoints=$4 rto_min_ms=${5:-}
     profile "$name" "$transport" "$threads" 10.73.0.1 >"$WORK/$name.toml"
     # Keep only as many endpoints as threads run ntcp
     if [[ "$endpoints" == 1 ]]; then
         sed -i '/ntcp1/d' "$WORK/$name.toml"
     fi
+    if [[ -n "$rto_min_ms" ]]; then
+        sed -i "s/^backend = \"tun\"\$/&\nrto_min_ms = $rto_min_ms/" "$WORK/$name.toml"
+    fi
     local status=0
     "$XYLEM" -P "$WORK/$name.toml" >"$WORK/$name.out" 2>"$WORK/$name.err" || status=$?
-    python3 - "$name" "$status" "$WORK/$name.json" "$WORK/$name.out" "$WORK/$name.err" <<'EOF' || FAILED=1
+    python3 - "$name" "$status" "$rto_min_ms" "$WORK/$name.json" "$WORK/$name.out" \
+        "$WORK/$name.err" <<'EOF' || FAILED=1
 import json, re, sys
-name, status, result, logs = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4:]
+name, status, rto_min_ms, result, logs = (
+    sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:])
 problems = []
 warnings = []
 for log in logs:
@@ -249,7 +254,13 @@ if warnings:
     problems.append(f"{len(warnings)} warning/error log line(s)")
 try:
     with open(result) as f:
-        g = json.load(f)["global"]
+        results = json.load(f)
+    g = results["global"]
+    # Named only when the profile sets it
+    expected = {"ntcp_rto_min_ms": int(rto_min_ms)} if rto_min_ms else {}
+    named = {k: v for k, v in results["experiment"].items() if k == "ntcp_rto_min_ms"}
+    if named != expected:
+        problems.append(f"results name {named}, not {expected}")
 except Exception as e:
     g = None
     problems.append(f"no JSON results ({e})")
@@ -316,6 +327,7 @@ echo
 echo "xylem-echo, closed loop, $CONNECTIONS connections per thread, $DURATION"
 echo "-------------------------------------------------------------------------------"
 run ntcp-1thread ntcp "[$CPU0]" 1
+run ntcp-rto-20ms ntcp "[$CPU0]" 1 20
 run tcp-1thread tcp "[$CPU0]" 1
 run ntcp-2threads ntcp "[$CPU0, $CPU1]" 2
 run tcp-2threads tcp "[$CPU0, $CPU1]" 2

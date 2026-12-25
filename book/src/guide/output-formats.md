@@ -128,6 +128,12 @@ without one.
 or `null` when the worker threads did not busy-poll (see
 [busy polling](../reference/schema.md#busy-polling)).
 
+`experiment.ntcp_rto_min_ms` is the profile's
+[`ntcp.rto_min_ms`](transports/ntcp.md#minimum-resend-timer), the minimum
+resend timer of the run's ntcp connections in milliseconds. It is absent when
+the profile does not set the key, which leaves ntcp's 200 ms, or when no
+traffic group runs on ntcp.
+
 ## Request accounting
 
 Each `requests` object in JSON (global and per group) counts measurement

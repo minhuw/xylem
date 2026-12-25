@@ -1929,6 +1929,24 @@ pub fn set_memory_cap(
     Ok(())
 }
 
+/// The network configuration that every backend's factory starts from: ntcp's
+/// defaults for a stack of `max_connections` connections (at least 1) at
+/// `local_ip`, with `rto_min` as the minimum of its connections' resend timer
+/// (RTO) if set
+fn stack_config(
+    local_ip: IpAddr,
+    mtu: u32,
+    max_connections: usize,
+    rto_min: Option<Duration>,
+) -> NetworkConfig {
+    let mut config = NetworkConfig::new(local_ip, mtu);
+    config.tcp.max_connections = max_connections.max(1);
+    if let Some(rto_min) = rto_min {
+        config.tcp.connection.rto_min_us = u64::try_from(rto_min.as_micros()).unwrap_or(u64::MAX);
+    }
+    config
+}
+
 /// Refuse a started port that does not split TCP segments (TSO), which the
 /// profile's `setting` asks it to; `needs` says what ntcp needs of a port
 #[cfg(any(test, feature = "ntcp-dpdk", feature = "ntcp-mlx5"))]
@@ -2387,6 +2405,7 @@ pub struct NtcpTunFactory {
     local_ip: IpAddr,
     mtu: u32,
     max_connections: usize,
+    rto_min: Option<Duration>,
 }
 
 impl NtcpTunFactory {
@@ -2396,6 +2415,7 @@ impl NtcpTunFactory {
             local_ip,
             mtu,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            rto_min: None,
         }
     }
 
@@ -2408,6 +2428,13 @@ impl NtcpTunFactory {
         self.max_connections = max_connections.max(1);
         self
     }
+
+    /// Set the minimum of the connections' resend timer (RTO); `None` keeps
+    /// ntcp's default ([`NetworkConfig::new`], 200 ms)
+    pub fn with_rto_min(mut self, rto_min: Option<Duration>) -> Self {
+        self.rto_min = rto_min;
+        self
+    }
 }
 
 impl TransportFactory for NtcpTunFactory {
@@ -2417,8 +2444,7 @@ impl TransportFactory for NtcpTunFactory {
         let tun = ntcp_io_tun::Tun::open(&self.ifname).map_err(|e| {
             Error::Io(io::Error::new(e.kind(), format!("open TUN '{}': {e}", self.ifname)))
         })?;
-        let mut config = NetworkConfig::new(self.local_ip, self.mtu);
-        config.tcp.max_connections = self.max_connections;
+        let config = stack_config(self.local_ip, self.mtu, self.max_connections, self.rto_min);
         NtcpConnectionGroup::new(config, tun)
     }
 }
@@ -3613,6 +3639,35 @@ mod tests {
         assert_eq!(group.transport_info(id), None);
         assert_eq!(group.transport_info(99), None);
         group.close_all().unwrap();
+    }
+
+    /// What every backend's factory starts from: with a minimum the timer of
+    /// a sampled connection falls below ntcp's own 200 ms, without one never
+    #[test]
+    fn the_minimum_resend_timer_reaches_the_connections() {
+        let sampled_rto_us = |rto_min: Option<Duration>| {
+            let (a, b) = link();
+            let _server = EchoServer::start(b, true, ServerClose::OnEof);
+            let config = stack_config(CLIENT.parse().unwrap(), 1500, 16, rto_min);
+            let mut group = NtcpConnectionGroup::new(config, a).unwrap();
+            let id = group.add_connection(&server_addr()).unwrap();
+            // Enough round trips for the timer to settle on its minimum
+            for _ in 0..50 {
+                group.send(id, b"ping").unwrap();
+                assert_eq!(recv_exact(&mut group, id, 4), b"ping");
+            }
+            let configured = group.network().config().tcp.connection.rto_min_us;
+            let rto_us = group.transport_info(id).unwrap().rto_us;
+            group.close_all().unwrap();
+            (configured, rto_us)
+        };
+
+        let (configured, rto_us) = sampled_rto_us(None);
+        assert_eq!(configured, 200_000);
+        assert!(rto_us >= 200_000, "{rto_us}");
+        let (configured, rto_us) = sampled_rto_us(Some(Duration::from_millis(20)));
+        assert_eq!(configured, 20_000);
+        assert!((20_000..200_000).contains(&rto_us), "{rto_us}");
     }
 
     #[test]

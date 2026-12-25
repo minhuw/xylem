@@ -917,7 +917,8 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                         .with_max_connections(member_max_connections(
                             &config_for_worker,
                             groups_for_thread,
-                        )?);
+                        )?)
+                        .with_rto_min(ntcp.rto_min());
                         let worker = Worker::new_multi_group_with_targets(
                             &NtcpWorkerFactory { backend: factory, counters_interval_ms },
                             protocols,
@@ -1211,6 +1212,8 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         config.stats.include_records,
     );
     detailed_results.experiment.busy_poll_us = config.experiment.busy_poll_us;
+    detailed_results.experiment.ntcp_rto_min_ms =
+        config::ntcp::applied_rto_min_ms(config.ntcp.as_ref(), &config.traffic_groups);
     detailed_results.experiment.warmup_secs = Some(config.experiment.warmup.as_secs_f64());
     detailed_results.nic_clock_calibration = calibrations;
     detailed_results.nic_clock_calibration.sort_by_key(|c| c.thread_id);
@@ -1405,6 +1408,7 @@ fn start_ntcp_dpdk(
         mbufs_per_queue: dpdk.mbufs_per_queue,
         rx_desc: dpdk.rx_desc,
         tcp_segmentation: dpdk.tcp_segmentation,
+        rto_min: ntcp.rto_min(),
         members,
     })
     .with_context(|| format!("Failed to start the DPDK port {}", dpdk.device))?;
@@ -1453,6 +1457,7 @@ fn start_ntcp_af_xdp(
         mtu: ntcp.mtu,
         prefix_len: af_xdp.prefix_len,
         gateway: af_xdp.gateway,
+        rto_min: ntcp.rto_min(),
         members,
     })
     .with_context(|| format!("Failed to attach the AF_XDP backend to {}", af_xdp.ifname))?;
@@ -1497,6 +1502,7 @@ fn start_ntcp_mlx5(
         rx_desc: mlx5.rx_desc,
         rx_buf_size: mlx5.rx_buf_size,
         tcp_segmentation: mlx5.tcp_segmentation,
+        rto_min: ntcp.rto_min(),
         members,
     })
     .with_context(|| format!("Failed to start the mlx5 port {}", mlx5.device))?;

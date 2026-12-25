@@ -399,6 +399,16 @@
           "format": "uint32",
           "default": 1500,
           "minimum": 0
+        },
+        "rto_min_ms": {
+          "description": "Minimum of the resend timer (retransmission timeout) of every ntcp\nconnection, in milliseconds, 1 to 1048; for diagnosis. When omitted,\nntcp's own minimum of 200 ms, as Linux's. It must be longer than the\npeer may hold back an ACK (10 to 200 ms, depending on its stack):\nbelow that, ntcp resends data that was not lost",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "maximum": 1048,
+          "minimum": 1
         }
       },
       "additionalProperties": false

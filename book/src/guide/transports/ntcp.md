@@ -214,6 +214,7 @@ prefix_len = 24
 | `backend` | Packet backend: `"tun"` (default), an existing Linux TUN device without packet information headers per thread; `"dpdk"`, one DPDK port shared by the threads; `"af_xdp"`, AF_XDP sockets on one interface; or `"mlx5"`, one ConnectX port driven by ntcp's own mlx5 driver, shared by the threads. |
 | `mtu` | IP MTU that ntcp uses on every link, 68 to 65535. Match the device's MTU. ntcp offers and sends TCP segments of the MTU less 40 bytes (8960 at MTU 9000, 8948 bytes of data with the timestamp option). DPDK: each mbuf holds a whole frame, a data room of 9216 bytes at MTU 9000, and each queue takes about 163 MB of hugepage memory with the default pool (45 MB at MTU 1500), see [hugepage memory](#hugepage-memory). |
 | `counters_interval_ms` | Minimum time in milliseconds between `ntcp_counters` log lines per worker. Use `1000` for one second or `0` to disable. When omitted, `XYLEM_NTCP_COUNTERS=1` selects one second. Logging is off by default. |
+| `rto_min_ms` | Minimum of every connection's resend timer in milliseconds, 1 to 1048 (optional integer; ntcp's default, 200 as Linux's, when left out). For diagnosis, with every backend. It must be longer than the server may hold back an ACK, see [minimum resend timer](#minimum-resend-timer). |
 | `endpoints` | TUN: one `{ ifname, local_ip }` per worker thread that runs ntcp traffic groups. They map to those threads in ascending thread-ID order: with `threads = [4, 2]`, the first endpoint goes to thread 2 and the second to thread 4. |
 | `endpoints[].ifname` | Name of that thread's TUN device. |
 | `endpoints[].local_ip` | ntcp's own address on that device: unicast, not one of the kernel's addresses. |
@@ -236,6 +237,21 @@ prefix_len = 24
 | `mlx5.tcp_segmentation` | TCP segmentation offload, as for DPDK (optional boolean; `false` when left out). |
 
 Validation requires the `[ntcp]` section whenever a group uses ntcp, and checks the selected backend's settings: exactly one endpoint (TUN) or address (DPDK) per ntcp thread, each address used once, and for TUN a different device per endpoint. The other backend's settings are ignored, so a profile can keep both and switch with `--set ntcp.backend=dpdk`. Groups sharing a thread share its endpoint or address. Groups on a thread must all use the same transport, as with every transport.
+
+### Minimum resend timer
+
+`rto_min_ms` sets the minimum of the resend timer (retransmission timeout, RTO) of every ntcp connection, for finding out what part the timer plays in a result:
+
+```toml
+[ntcp]
+rto_min_ms = 20                # ntcp's default, 200, when left out
+```
+
+- **The timer.** ntcp resends data that has gone unacknowledged for SRTT + max(1 ms, 4 × RTTVAR), computed from the connection's round trips, but waits at least the minimum and at most 60 s. On a fast network the computed time is far below 200 ms, so the minimum is the timer. A minimum of 1 ms leaves ntcp's computed time as it is. Every expiry in a row doubles the wait, up to the 60 s. Until a connection has measured its first round trip the timer is 1 s, so the key does not change how soon a lost SYN is sent again.
+- **Loss probes.** ntcp sends a tail loss probe before the timer expires. With several segments in flight it does so after 2 × SRTT + 2 ms, which the minimum only shortens if it is less. With a single segment in flight, such as a small request, ntcp would leave the server 500 ms more to acknowledge it, but never waits longer than the timer: the probe goes out when the timer would expire, and the timer starts again. The minimum therefore decides when a lost small request is sent again.
+- **What a small value risks.** The minimum must be longer than the time the server may hold back an ACK, 10 to 200 ms depending on its stack (Linux: 40 ms, up to 200 ms). A server that acknowledges a request only with its response, and takes longer than the minimum, gets the request again although nothing was lost. That costs both sides frames, and if the second wait runs out too, it counts as a timeout and shrinks the congestion window. ntcp's allowance of 500 ms does not protect against this, since the timer cuts it short. Compare `loss_probes`, `timeouts`, `retransmitted_segments` and `dsack_received` in the [counters](#tcp-fast-path-counters) with those of a run without the key: D-SACKs report data that arrived twice.
+- **Limits.** xylem refuses 0, which ntcp does not take, and more than 1048: ntcp's TCP fast path (DPDK and mlx5) cannot hold a longer timer, so ntcp would keep every connection off it.
+- **In the results.** `experiment.ntcp_rto_min_ms` has the value. It is absent when the profile does not set the key or no group runs on ntcp.
 
 ## TCP recovery counters
 

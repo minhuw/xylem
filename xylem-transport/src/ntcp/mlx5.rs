@@ -36,19 +36,20 @@
 //! receive-drop check has nothing to read: `start` logs that once.
 
 use super::{
-    check_port_segmentation, check_queue_segmentation, NicTxReader, NtcpBackend,
+    check_port_segmentation, check_queue_segmentation, stack_config, NicTxReader, NtcpBackend,
     NtcpConnectionGroup, UNITS_PER_SECOND,
 };
 use crate::{Error, NicRxDrops, Result, TransportFactory};
 use ntcp_io::{DeviceCounters, PacketIo};
 use ntcp_io_mlx5::{Flow, HostedQueue, Port, PortConfig, QueueHandle};
-use ntcp_native::{EthernetNextHop, Link, NetworkConfig, SharedNeighborLimits, SharedNeighbors};
+use ntcp_native::{EthernetNextHop, Link, SharedNeighborLimits, SharedNeighbors};
 use std::ffi::{c_char, CString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// The profile's key for [`NtcpMlx5Config::tcp_segmentation`], for errors
 const TCP_SEGMENTATION: &str = "ntcp.mlx5.tcp_segmentation";
@@ -218,6 +219,9 @@ pub struct NtcpMlx5Config {
     /// Hand the NIC TCP segments longer than a frame, for it to split (TSO);
     /// [`NtcpMlx5Port::start`] fails if the NIC does not offer it
     pub tcp_segmentation: bool,
+    /// Minimum of the connections' resend timer (RTO), or ntcp's default,
+    /// 200 ms
+    pub rto_min: Option<Duration>,
     /// Queue `i` belongs to member `i`
     pub members: Vec<NtcpMlx5Member>,
 }
@@ -553,8 +557,12 @@ impl TransportFactory for NtcpMlx5Factory {
             );
         }
 
-        let mut config = NetworkConfig::new(IpAddr::V4(member.local_ip), u32::from(port.mtu));
-        config.tcp.max_connections = member.max_connections.max(1);
+        let mut config = stack_config(
+            IpAddr::V4(member.local_ip),
+            u32::from(port.mtu),
+            member.max_connections,
+            port.rto_min,
+        );
         config.link = Link::Ethernet {
             local_mac: self.port.neighbors.local_mac(),
             next_hop: EthernetNextHop::Arp {
@@ -631,6 +639,7 @@ mod tests {
             rx_desc: None,
             rx_buf_size: None,
             tcp_segmentation: false,
+            rto_min: None,
             members: vec![NtcpMlx5Member {
                 local_ip: [10, 0, 0, 2].into(),
                 max_connections: 4,
@@ -803,6 +812,7 @@ mod tests {
             rx_desc: None,
             rx_buf_size: None,
             tcp_segmentation: false,
+            rto_min: None,
             members: members.clone(),
         })
         .unwrap();

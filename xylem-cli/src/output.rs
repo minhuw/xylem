@@ -719,6 +719,11 @@ pub struct ExperimentMetadata {
     /// null when they did not busy-poll
     #[serde(default)]
     pub busy_poll_us: Option<u64>,
+    /// The minimum resend timer that the profile set for the run's ntcp
+    /// connections (`ntcp.rto_min_ms`); absent when it set none, which leaves
+    /// ntcp's 200 ms, or when no group ran on ntcp
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ntcp_rto_min_ms: Option<u64>,
 }
 
 /// Target metadata
@@ -1180,6 +1185,7 @@ impl DetailedExperimentResults {
                 seed,
                 // `run_experiment` records the profile's
                 busy_poll_us: None,
+                ntcp_rto_min_ms: None,
             },
             target: TargetMetadata {
                 address: target_address,

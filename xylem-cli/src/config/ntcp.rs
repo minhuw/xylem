@@ -9,6 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 use xylem_core::traffic_group::{TimestampSourceConfig, TrafficGroupConfig};
 
 /// Name of the transport in `traffic_groups[].transport`
@@ -43,6 +44,11 @@ pub const MLX5_DEFAULT_RX_BUFFERS: u32 = 16384;
 /// VLAN tag
 pub const MLX5_FRAME_OVERHEAD: u32 = 18;
 
+/// Longest `ntcp.rto_min_ms`: ntcp's TCP fast path holds a resend timer of
+/// at most 65535 x 16 us (1048.56 ms), so with a longer minimum ntcp keeps
+/// every connection off it
+pub const MAX_RTO_MIN_MS: u64 = 1048;
+
 /// User-space TCP (ntcp) settings, required when a traffic group uses
 /// `transport = "ntcp"`
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -70,6 +76,14 @@ pub struct NtcpConfig {
     /// Zero disables logging. When omitted, XYLEM_NTCP_COUNTERS=1 selects 1000 ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counters_interval_ms: Option<u64>,
+    /// Minimum of the resend timer (retransmission timeout) of every ntcp
+    /// connection, in milliseconds, 1 to 1048; for diagnosis. When omitted,
+    /// ntcp's own minimum of 200 ms, as Linux's. It must be longer than the
+    /// peer may hold back an ACK (10 to 200 ms, depending on its stack):
+    /// below that, ntcp resends data that was not lost
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 1048))]
+    pub rto_min_ms: Option<u64>,
     /// Backend "tun": one endpoint per worker thread that runs ntcp traffic
     /// groups, in ascending thread-id order (ignored by the other backends)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -272,6 +286,22 @@ impl NtcpConfig {
     ) -> Option<&NtcpEndpoint> {
         self.endpoints.get(thread_index(groups, thread_id)?)
     }
+
+    /// The minimum resend timer to give ntcp, if the profile sets one
+    #[cfg_attr(not(all(target_os = "linux", feature = "ntcp")), allow(dead_code))]
+    pub fn rto_min(&self) -> Option<Duration> {
+        self.rto_min_ms.map(Duration::from_millis)
+    }
+}
+
+/// The `rto_min_ms` that a run's connections had, for its results: none
+/// without an ntcp group, since a profile may keep an `[ntcp]` section that
+/// it does not use
+pub fn applied_rto_min_ms(
+    config: Option<&NtcpConfig>,
+    groups: &[TrafficGroupConfig],
+) -> Option<u64> {
+    config?.rto_min_ms.filter(|_| !thread_ids(groups).is_empty())
 }
 
 /// Worker threads that run ntcp traffic groups, ascending
@@ -324,6 +354,13 @@ pub fn validate(config: Option<&NtcpConfig>, groups: &[TrafficGroupConfig]) -> R
 
     if !(68..=65535).contains(&config.mtu) {
         bail!("ntcp.mtu must be between 68 and 65535, got {}", config.mtu);
+    }
+    if let Some(ms) = config.rto_min_ms.filter(|ms| !(1..=MAX_RTO_MIN_MS).contains(ms)) {
+        bail!(
+            "ntcp.rto_min_ms must be between 1 and {MAX_RTO_MIN_MS}, got {ms}; ntcp takes no 0, \
+             and a longer minimum would turn its TCP fast path off; leave it out for ntcp's \
+             default of 200 ms"
+        );
     }
     match config.backend {
         NtcpBackend::Tun => validate_tun(config, &threads)?,
@@ -675,6 +712,58 @@ prefix_len = 24
         config.validate().unwrap();
         let dpdk = config.ntcp.unwrap().dpdk.unwrap();
         assert_eq!((dpdk.mbufs_per_queue, dpdk.rx_desc), (Some(8191), Some(4096)));
+    }
+
+    #[test]
+    fn rto_min_ms_is_unset_unless_the_section_sets_it_whatever_the_backend() {
+        for section in [TWO_ENDPOINTS, DPDK, AF_XDP, MLX5] {
+            let with = |line: &str| {
+                let section = section.replace("[ntcp]\n", &format!("[ntcp]\n{line}"));
+                let mut config = profile(&[("tcp", "[0]")], &section);
+                config.validate().unwrap();
+                config.ntcp.unwrap()
+            };
+            assert_eq!(with("").rto_min(), None);
+            for ms in [1, 20, 200, super::MAX_RTO_MIN_MS] {
+                let ntcp = with(&format!("rto_min_ms = {ms}\n"));
+                assert_eq!(ntcp.rto_min(), Some(std::time::Duration::from_millis(ms)));
+            }
+            // Written back only when set: a profile without it stays the same
+            let text = |line: &str| toml::to_string(&with(line)).unwrap();
+            assert!(!text("").contains("rto_min_ms"));
+            assert_eq!(text("rto_min_ms = 20\n").replace("rto_min_ms = 20\n", ""), text(""));
+            // TOML has no null; JSON would show one
+            assert!(serde_json::to_value(with("")).unwrap().get("rto_min_ms").is_none());
+        }
+    }
+
+    #[test]
+    fn rto_min_ms_takes_only_what_ntcp_takes_and_keeps_its_fast_path() {
+        for ms in [0, super::MAX_RTO_MIN_MS + 1, 60_000, i64::MAX as u64] {
+            let section = DPDK.replace("[ntcp]\n", &format!("[ntcp]\nrto_min_ms = {ms}\n"));
+            let error = error(&[("tcp", "[0]")], &section);
+            let expected = format!("ntcp.rto_min_ms must be between 1 and 1048, got {ms}; ");
+            assert!(error.contains(&expected), "{error}");
+        }
+        for value in ["-1", "20.5", "\"20ms\""] {
+            let section = format!("rto_min_ms = {value}\n");
+            assert!(toml::from_str::<super::NtcpConfig>(&section).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn results_name_rto_min_ms_only_if_set_and_a_group_runs_on_ntcp() {
+        let set = TWO_ENDPOINTS.replace("[ntcp]\n", "[ntcp]\nrto_min_ms = 20\n");
+        for (transport, section, expected) in [
+            ("ntcp", set.as_str(), Some(20)),
+            ("ntcp", TWO_ENDPOINTS, None),
+            ("tcp", set.as_str(), None),
+            ("tcp", "", None),
+        ] {
+            let config = profile(&[(transport, "[0, 1]")], section);
+            let applied = super::applied_rto_min_ms(config.ntcp.as_ref(), &config.traffic_groups);
+            assert_eq!(applied, expected, "{transport} {section}");
+        }
     }
 
     #[test]

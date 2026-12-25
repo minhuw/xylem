@@ -23,17 +23,18 @@
 //! to the user's locked memory and refuses one past RLIMIT_MEMLOCK;
 //! `create_group` then fails naming the limit and the size the port needs.
 
-use super::{NtcpBackend, NtcpConnectionGroup, UNITS_PER_SECOND};
+use super::{stack_config, NtcpBackend, NtcpConnectionGroup, UNITS_PER_SECOND};
 use crate::{Error, NicRxDrops, Result, TransportFactory};
 /// Where ntcp's XDP program runs: in the driver or on socket buffers
 pub use ntcp_io_af_xdp::XdpMode;
 use ntcp_io_af_xdp::{Address, HostedQueue, Port, PortConfig, QueueHandle, Rule};
-use ntcp_native::{EthernetNextHop, Link, NetworkConfig, SharedNeighborLimits, SharedNeighbors};
+use ntcp_native::{EthernetNextHop, Link, SharedNeighborLimits, SharedNeighbors};
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Dynamic ARP entries of the port's shared table
 const NEIGHBOR_ENTRIES: usize = 64;
@@ -86,6 +87,9 @@ pub struct NtcpAfXdpConfig {
     /// through `gateway`
     pub prefix_len: u8,
     pub gateway: Option<Ipv4Addr>,
+    /// Minimum of the connections' resend timer (RTO), or ntcp's default,
+    /// 200 ms
+    pub rto_min: Option<Duration>,
     pub members: Vec<NtcpAfXdpMember>,
 }
 
@@ -338,8 +342,12 @@ impl TransportFactory for NtcpAfXdpFactory {
             socket_error(e, member.queue, port.members.len(), self.port.umem_bytes, memlock_limit())
         })?;
 
-        let mut config = NetworkConfig::new(IpAddr::V4(member.local_ip), port.mtu);
-        config.tcp.max_connections = member.max_connections.max(1);
+        let mut config = stack_config(
+            IpAddr::V4(member.local_ip),
+            port.mtu,
+            member.max_connections,
+            port.rto_min,
+        );
         config.link = Link::Ethernet {
             local_mac: self.port.neighbors.local_mac(),
             next_hop: EthernetNextHop::Arp {
