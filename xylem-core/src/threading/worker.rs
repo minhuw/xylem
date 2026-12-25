@@ -4510,6 +4510,60 @@ mod tests {
     }
 
     #[test]
+    fn a_warmup_ramp_leaves_the_arrivals_after_it_alone_through_a_connections_setup() {
+        use crate::scheduler::{GroupDispatchScheduler, GroupPolicyScheduler, PoissonPolicy};
+        // Far enough ahead that setup ends before it, whenever this runs
+        let start = timing::time_ns() + 3_600_000_000_000;
+        let ramp_end = start + 2_000_000_000;
+        // Intended times of a run's arrivals up to 1 s after the ramp
+        let schedule = |ramp: bool, group_dispatch: bool| -> Vec<u64> {
+            let policy = move || -> Box<dyn crate::scheduler::Policy> {
+                let policy = PoissonPolicy::with_seed(1000.0, Some(7)).unwrap();
+                Box::new(if ramp {
+                    policy.with_warmup_ramp(20.0, Duration::from_secs(2), Some(8)).unwrap()
+                } else {
+                    policy
+                })
+            };
+            let scheduler: Box<dyn crate::scheduler::PolicyScheduler> = if group_dispatch {
+                Box::new(GroupDispatchScheduler::new(policy()))
+            } else {
+                Box::new(GroupPolicyScheduler::new(0, move |_| policy()))
+            };
+            let factory = FakeFactory::default();
+            let mut worker = fake_worker(&factory, 100, scheduler);
+            let protocol = worker.protocols.get_mut(&0).unwrap();
+            protocol.setup = 2;
+            protocol.report_setup = true;
+            worker.anchor_schedules(start);
+            for id in 0u64..2 {
+                worker.send_requests().unwrap();
+                factory.0.lock().unwrap().responses.push_back(Ok(id.to_le_bytes().to_vec()));
+                worker.process_responses(Duration::ZERO).unwrap();
+            }
+            assert_eq!(factory.0.lock().unwrap().sent.len(), 2, "only setup went out");
+            let end = ramp_end + 1_000_000_000;
+            let mut times = Vec::new();
+            while let Some(pick) = worker.pool.pick_send_at(end) {
+                times.push(worker.pool.intended_send_time(pick).unwrap());
+                worker.pool.on_request_sent(pick, end);
+                let protocol = &worker.protocols[&0];
+                assert!(worker.pool.try_schedule_connection(pick.connection_id, protocol));
+            }
+            times
+        };
+        for group_dispatch in [false, true] {
+            let (plain, ramped) = (schedule(false, group_dispatch), schedule(true, group_dispatch));
+            let after = |times: &[u64]| -> Vec<u64> {
+                times.iter().copied().filter(|&ns| ns >= ramp_end).collect()
+            };
+            assert!(after(&plain).len() > 900, "{}", after(&plain).len());
+            assert_eq!(after(&ramped), after(&plain), "group dispatch {group_dispatch}");
+            assert!(ramped.len() + 700 < plain.len(), "{} of {}", ramped.len(), plain.len());
+        }
+    }
+
+    #[test]
     fn a_connection_stuck_in_setup_intends_no_sends() {
         for report_setup in [false, true] {
             let factory = FakeFactory::default();

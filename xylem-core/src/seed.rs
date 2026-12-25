@@ -89,6 +89,13 @@ pub fn poisson_dispatch_seed(master_seed: u64, group: usize, thread: usize) -> u
     derive_seed(master_seed, &format!("{}/{group}/{thread}", components::POISSON_DISPATCH))
 }
 
+/// Seed of the arrivals that a warm-up ramp drops from the Poisson process
+/// whose own seed is `arrivals_seed` ([`poisson_seed`] or
+/// [`poisson_dispatch_seed`])
+pub fn poisson_ramp_seed(arrivals_seed: u64) -> u64 {
+    derive_seed(arrivals_seed, components::POISSON_WARMUP_RAMP)
+}
+
 /// Standard component names for seed derivation
 ///
 /// Using constants ensures consistent naming across the codebase
@@ -103,6 +110,8 @@ pub mod components {
     pub const POISSON_POLICY: &str = "poisson_policy";
     /// Seed component for a traffic group's group-dispatched Poisson arrivals
     pub const POISSON_DISPATCH: &str = "poisson_dispatch";
+    /// Seed component for what a warm-up ramp drops from Poisson arrivals
+    pub const POISSON_WARMUP_RAMP: &str = "poisson_warmup_ramp";
     /// Seed component for a traffic group's protocol on one thread
     pub const PROTOCOL: &str = "protocol";
 }

@@ -37,6 +37,8 @@
 //! start begins at its first intended time from then on. An unanchored
 //! schedule starts at its first `next_send_time` call.
 
+use rand::rngs::SmallRng;
+use rand::{Rng, SeedableRng};
 use std::time::Duration;
 use xylem_common::ExponentialDistribution;
 
@@ -499,12 +501,62 @@ impl Policy for FixedRatePolicy {
 /// `next_send_time` call without one). A connection that can first send
 /// later skips the arrivals before then, so with a seeded generator its
 /// intended times do not depend on when it became ready.
+///
+/// With [`Self::with_warmup_ramp`] the rate rises to lambda over the first
+/// part of the schedule, by dropping some of its arrivals there.
 pub struct PoissonPolicy {
     dist: ExponentialDistribution,
     /// Start time shared by every connection, once anchored
     anchor_ns: Option<u64>,
-    /// Intended time of the next request, once the schedule has started
-    next_intended_ns: Option<u64>,
+    /// The next request's arrival, once the schedule has started
+    next: Option<Arrival>,
+    ramp: Option<WarmupThinning>,
+}
+
+/// An arrival of a Poisson schedule, by its intended time
+#[derive(Clone, Copy)]
+enum Arrival {
+    /// During the warm-up ramp, which may drop arrivals after it
+    Ramping(u64),
+    /// At the full rate, like every arrival after it. A schedule without a
+    /// ramp has no other, so sending one costs it no check for the ramp.
+    Full(u64),
+}
+
+impl Arrival {
+    fn intended_ns(self) -> u64 {
+        match self {
+            Arrival::Ramping(intended_ns) | Arrival::Full(intended_ns) => intended_ns,
+        }
+    }
+}
+
+/// Which arrivals of a Poisson schedule its warm-up ramp keeps
+///
+/// The ramp counts from the anchor. An arrival a share `x` into it is kept
+/// with probability `s + (1 - s)·x`, for a ramp that starts at the share `s`
+/// of the full rate, independently of the others. Such a thinned Poisson
+/// process is a Poisson process again, at the rate times that probability.
+struct WarmupThinning {
+    /// The ramp's start rate as a share of the full rate
+    start_share: f64,
+    duration_ns: u64,
+    /// The ramp's bounds. Empty until the schedule is anchored: a pool asks
+    /// for the first arrival when it opens a connection, before the anchor,
+    /// and that must take one sample, as it does without a ramp.
+    start_ns: u64,
+    end_ns: u64,
+    /// Not the arrivals' generator, which so draws the same arrivals as
+    /// without a ramp
+    rng: SmallRng,
+}
+
+impl WarmupThinning {
+    fn keeps(&mut self, intended_ns: u64) -> bool {
+        let elapsed = intended_ns.saturating_sub(self.start_ns) as f64 / self.duration_ns as f64;
+        let share = self.start_share + (1.0 - self.start_share) * elapsed;
+        self.rng.random::<f64>() < share
+    }
 }
 
 /// Most arrivals a Poisson schedule that starts late skips one at a time
@@ -536,8 +588,48 @@ impl PoissonPolicy {
         Ok(Self {
             dist,
             anchor_ns: None,
-            next_intended_ns: None,
+            next: None,
+            ramp: None,
         })
+    }
+
+    /// Raise the rate linearly from `start_rate` to lambda over the first
+    /// `duration` after the anchor
+    ///
+    /// The policy still samples its whole schedule at lambda, and drops
+    /// arrivals during the ramp only. So from the ramp's end on, the intended
+    /// times are those of the same policy without a ramp, and equal them with
+    /// the same arrival seed. `seed` is for what the ramp drops
+    /// (None = use entropy). A schedule that is never anchored has no ramp.
+    ///
+    /// # Returns
+    /// Error unless `start_rate` is from 0 to lambda and `duration` > 0
+    pub fn with_warmup_ramp(
+        mut self,
+        start_rate: f64,
+        duration: Duration,
+        seed: Option<u64>,
+    ) -> anyhow::Result<Self> {
+        let rate = self.lambda();
+        if !(0.0..=rate).contains(&start_rate) {
+            anyhow::bail!(
+                "a Poisson warm-up ramp starts at a rate from 0 to {rate}, not {start_rate}"
+            );
+        }
+        if duration.is_zero() {
+            anyhow::bail!("a Poisson warm-up ramp needs a duration > 0");
+        }
+        self.ramp = Some(WarmupThinning {
+            start_share: start_rate / rate,
+            duration_ns: duration.as_nanos().min(u64::MAX as u128) as u64,
+            start_ns: 0,
+            end_ns: 0,
+            rng: match seed {
+                Some(seed) => SmallRng::seed_from_u64(seed),
+                None => SmallRng::from_os_rng(),
+            },
+        });
+        Ok(self)
     }
 
     /// Get the current lambda (rate parameter)
@@ -550,22 +642,42 @@ impl PoissonPolicy {
         (self.dist.sample_inter_arrival() * 1_000_000_000.0) as u64
     }
 
-    /// Start the schedule at its first arrival at or after `current_time_ns`
-    fn start(&mut self, current_time_ns: u64) -> u64 {
-        if let Some(next) = self.next_intended_ns {
-            return next;
+    /// The arrival after `arrival`
+    fn after(&mut self, arrival: Arrival) -> Arrival {
+        match arrival {
+            Arrival::Full(ns) => Arrival::Full(ns.saturating_add(self.sample_ns())),
+            Arrival::Ramping(ns) => self.first_after(ns),
         }
-        let mut next = self.anchor_ns.unwrap_or(current_time_ns).saturating_add(self.sample_ns());
-        let mut skipped = 0;
-        while next < current_time_ns {
-            if skipped == POISSON_SKIP_LIMIT {
-                next = current_time_ns.saturating_add(self.sample_ns());
-                break;
+    }
+
+    /// The first arrival after `ns`, which may be in the warm-up ramp
+    fn first_after(&mut self, ns: u64) -> Arrival {
+        let mut next = ns.saturating_add(self.sample_ns());
+        while let Some(ramp) = self.ramp.as_mut().filter(|ramp| next < ramp.end_ns) {
+            if ramp.keeps(next) {
+                return Arrival::Ramping(next);
             }
             next = next.saturating_add(self.sample_ns());
+        }
+        Arrival::Full(next)
+    }
+
+    /// Start the schedule at its first arrival at or after `current_time_ns`
+    fn start(&mut self, current_time_ns: u64) -> u64 {
+        if let Some(next) = self.next {
+            return next.intended_ns();
+        }
+        let mut next = self.first_after(self.anchor_ns.unwrap_or(current_time_ns));
+        let mut skipped = 0;
+        while next.intended_ns() < current_time_ns {
+            if skipped == POISSON_SKIP_LIMIT {
+                next = self.first_after(current_time_ns);
+                break;
+            }
+            next = self.after(next);
             skipped += 1;
         }
-        *self.next_intended_ns.insert(next)
+        self.next.insert(next).intended_ns()
     }
 }
 
@@ -575,38 +687,46 @@ impl Policy for PoissonPolicy {
     }
 
     fn intended_send_time(&self) -> Option<u64> {
-        self.next_intended_ns
+        self.next.map(Arrival::intended_ns)
     }
 
     fn on_request_sent(&mut self, sent_time_ns: u64) {
-        let intended = self.next_intended_ns.unwrap_or(sent_time_ns);
-        self.next_intended_ns = Some(intended.saturating_add(self.sample_ns()));
+        // The full rate first: without a ramp, or after it, no other check
+        self.next = Some(if let Some(Arrival::Full(ns)) = self.next {
+            Arrival::Full(ns.saturating_add(self.sample_ns()))
+        } else {
+            self.first_after(self.next.map_or(sent_time_ns, Arrival::intended_ns))
+        });
     }
 
     /// Samples the remaining schedule forward with the policy's own generator.
     fn count_intended_before(&mut self, end_ns: u64, cap: u64) -> (u64, bool) {
-        let Some(mut next) = self.next_intended_ns else {
+        let Some(mut next) = self.next else {
             return (0, false);
         };
         let mut count = 0;
-        while next < end_ns {
+        while next.intended_ns() < end_ns {
             if count == cap {
                 return (count, true);
             }
             count += 1;
-            next = next.saturating_add(self.sample_ns());
+            next = self.after(next);
         }
-        self.next_intended_ns = Some(next);
+        self.next = Some(next);
         (count, false)
     }
 
     fn anchor(&mut self, start_ns: u64) {
         self.anchor_ns = Some(start_ns);
-        self.next_intended_ns = None;
+        self.next = None;
+        if let Some(ramp) = &mut self.ramp {
+            ramp.start_ns = start_ns;
+            ramp.end_ns = start_ns.saturating_add(ramp.duration_ns);
+        }
     }
 
     fn reset(&mut self) {
-        self.next_intended_ns = None;
+        self.next = None;
     }
 
     fn name(&self) -> &'static str {
@@ -1635,6 +1755,136 @@ mod tests {
         let mut late = PoissonPolicy::with_seed(1000.0, Some(1)).unwrap();
         late.anchor(start);
         assert_eq!(intended_times(&mut late, first[9] + 1, 990), first[10..]);
+    }
+
+    /// Intended times before `end_ns` of a policy ready at `ready_ns`, asked
+    /// for its first arrival before the anchor, as the pool does when it
+    /// opens the connection
+    fn poisson_times(
+        mut policy: PoissonPolicy,
+        start_ns: u64,
+        ready_ns: u64,
+        end_ns: u64,
+    ) -> Vec<u64> {
+        policy.next_send_time(start_ns - 1_000);
+        policy.anchor(start_ns);
+        policy.next_send_time(ready_ns);
+        let mut times = Vec::new();
+        while let Some(intended) = policy.intended_send_time().filter(|&ns| ns < end_ns) {
+            times.push(intended);
+            policy.on_request_sent(intended);
+        }
+        times
+    }
+
+    const RAMP: Duration = Duration::from_secs(2);
+    const RAMP_START_NS: u64 = 1_000_000_000;
+    const RAMP_END_NS: u64 = RAMP_START_NS + 2_000_000_000;
+
+    /// 1000 req/s, reached over the first 2 s from `start_rate`
+    fn ramped(start_rate: f64, seed: u64) -> PoissonPolicy {
+        PoissonPolicy::with_seed(1000.0, Some(seed))
+            .unwrap()
+            .with_warmup_ramp(start_rate, RAMP, Some(crate::seed::poisson_ramp_seed(seed)))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_warmup_ramp_only_drops_arrivals_and_only_before_its_end() {
+        let end = RAMP_END_NS + 3_000_000_000;
+        for seed in 0..20 {
+            let plain = PoissonPolicy::with_seed(1000.0, Some(seed)).unwrap();
+            let plain = poisson_times(plain, RAMP_START_NS, 0, end);
+            for start_rate in [0.0, 50.0, 500.0] {
+                let ramp = poisson_times(ramped(start_rate, seed), RAMP_START_NS, 0, end);
+                assert_eq!(ramp, poisson_times(ramped(start_rate, seed), RAMP_START_NS, 0, end));
+                // The schedules are sorted: what is before the ramp's end, and the rest
+                let split = |times: &[u64]| {
+                    let (before, after) =
+                        times.split_at(times.partition_point(|&ns| ns < RAMP_END_NS));
+                    (before.to_vec(), after.to_vec())
+                };
+                let ((plain_before, plain_after), (before, after)) = (split(&plain), split(&ramp));
+                assert_eq!(after, plain_after, "seed {seed} from {start_rate} req/s");
+                assert!(before.len() < plain_before.len());
+                assert!(before.iter().all(|ns| plain_before.binary_search(ns).is_ok()));
+            }
+            // A ramp from the full rate drops nothing
+            assert_eq!(poisson_times(ramped(1000.0, seed), RAMP_START_NS, 0, end), plain);
+        }
+    }
+
+    #[test]
+    fn a_warmup_ramp_is_a_poisson_process_at_the_rising_rate() {
+        // Counts per 200 ms of 1000 independent schedules, from 100 req/s
+        const SCHEDULES: usize = 1000;
+        let mut counts = vec![[0f64; 12]; SCHEDULES];
+        for (seed, counts) in counts.iter_mut().enumerate() {
+            let end = RAMP_START_NS + 12 * 200_000_000;
+            for ns in poisson_times(ramped(100.0, seed as u64), RAMP_START_NS, 0, end) {
+                counts[((ns - RAMP_START_NS) / 200_000_000) as usize] += 1.0;
+            }
+        }
+        for bucket in 0..12 {
+            // The rate at the middle of the bucket, times 0.2 s
+            let rate = (100.0 + 900.0 * (bucket as f64 * 0.2 + 0.1) / 2.0).min(1000.0);
+            let expected = rate * 0.2;
+            let n = SCHEDULES as f64;
+            let mean = counts.iter().map(|c| c[bucket]).sum::<f64>() / n;
+            let variance = counts.iter().map(|c| (c[bucket] - mean).powi(2)).sum::<f64>() / n;
+            // Four standard deviations of the mean of `n` Poisson counts
+            let tolerance = 4.0 * (expected / n).sqrt();
+            assert!((mean - expected).abs() < tolerance, "bucket {bucket}: {mean} vs {expected}");
+            // A Poisson count's variance is its mean; evenly spaced arrivals
+            // would have next to none. The ratio's deviation is about 0.045.
+            let dispersion = variance / mean;
+            assert!((0.8..1.2).contains(&dispersion), "bucket {bucket}: {dispersion}");
+        }
+    }
+
+    #[test]
+    fn a_connection_ready_late_joins_the_same_ramp() {
+        let end = RAMP_END_NS + 1_000_000_000;
+        let all = poisson_times(ramped(50.0, 3), RAMP_START_NS, 0, end);
+        for ready in [RAMP_START_NS + 700_000_000, RAMP_END_NS - 1, RAMP_END_NS + 400_000_000] {
+            let first = all.partition_point(|&ns| ns < ready);
+            assert!(first > 0);
+            assert_eq!(
+                poisson_times(ramped(50.0, 3), RAMP_START_NS, ready, end),
+                all[first..],
+                "ready {ready}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsent_arrivals_of_a_warmup_ramp_count_as_sent_ones_would() {
+        let end = RAMP_END_NS + 1_000_000_000;
+        let sent = poisson_times(ramped(50.0, 5), RAMP_START_NS, 0, end).len() as u64;
+        let started = || {
+            let mut policy = ramped(50.0, 5);
+            policy.next_send_time(RAMP_START_NS - 1_000);
+            policy.anchor(RAMP_START_NS);
+            policy.next_send_time(0);
+            policy
+        };
+        assert_eq!(started().count_intended_before(end, u64::MAX), (sent, false));
+        assert_eq!(started().count_intended_before(end, sent - 1), (sent - 1, true));
+    }
+
+    #[test]
+    fn a_warmup_ramp_needs_a_start_rate_up_to_the_rate_and_a_duration() {
+        let ramp = |start_rate: f64, duration: Duration| {
+            PoissonPolicy::new(1000.0)
+                .unwrap()
+                .with_warmup_ramp(start_rate, duration, None)
+                .is_ok()
+        };
+        for start_rate in [-1.0, 1000.1, f64::NAN, f64::INFINITY] {
+            assert!(!ramp(start_rate, RAMP), "{start_rate}");
+        }
+        assert!(!ramp(10.0, Duration::ZERO));
+        assert!(ramp(0.0, RAMP) && ramp(1000.0, RAMP));
     }
 
     #[test]
