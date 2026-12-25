@@ -5,7 +5,8 @@ use crate::format::{Hello, EXTRA_BUFFERS, MIN_MESSAGE};
 use crate::pool::{SendPool, Share};
 use crate::sleep::{wait_readable, Sleeper};
 use crate::stream::{
-    Drain, Drained, Limits, RecvBuf, Refusal, Returns, SendBuf, Stream, Wire, CONTROL_SENDS,
+    wait_buffers, Drain, Drained, Limits, RecvBuf, Refusal, Returns, SendBuf, Stream, Wire,
+    CONTROL_SENDS,
 };
 use crate::verbs::{self, Channel, CmEvent, CmId, CmKind, Completion, Failed, Qp, QpState};
 use crate::verbs::{Queues, Sizes, Status, Work, BATCH};
@@ -462,7 +463,7 @@ fn resolve(config: &Config) -> Result<(Config, Sizes), OpenError> {
     let allowed = format!("at least {recv}: max_connections * (slots + 3)");
     setting("recv_buffers", recv_buffers.into(), recv_buffers >= recv, allowed)?;
 
-    let waiting = config.wait_limit.div_ceil(send_message - HEADER_BYTES);
+    let waiting = wait_buffers(config.wait_limit, send_message);
     let send = connections * (u64::from(send_queue) + u64::from(waiting));
     let send_buffers = match config.send_buffers {
         Some(buffers) => buffers,
@@ -600,6 +601,7 @@ impl Context {
             send_message: sizes.send_message,
             send_queue: sizes.sends - CONTROL_SENDS,
             wait_limit: config.wait_limit as usize,
+            wait_buffers: wait_buffers(config.wait_limit, sizes.send_message) as usize,
         };
         Ok(Self {
             device,

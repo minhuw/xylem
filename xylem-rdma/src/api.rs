@@ -73,17 +73,30 @@ pub struct Config {
     pub send_queue: Option<u16>,
     /// Bytes of one connection that may wait here for a slot. With 0 a write
     /// takes only what goes out at once.
+    ///
+    /// They wait as messages, each in a send buffer, and a connection gets no
+    /// more buffers for them than this many bytes fill. So fewer bytes may
+    /// wait for a peer whose `max_message` is below `send_message`.
     pub wait_limit: u32,
     /// Most connections at once. A closed one counts until its close is
     /// complete, about `close_timeout` later at most.
+    ///
+    /// So does one whose peer's host has died while nothing was on its way to
+    /// it: there is no keepalive (see [`Cause::NotAnswering`]). Enough dead
+    /// clients fill all places of a server, which then refuses every new one,
+    /// as with TCP without keepalive. A server that must outlive them has to
+    /// close connections that are idle for too long.
     pub max_connections: u32,
     /// Receive buffers of the pool. `None`: `max_connections * (slots + 3)`,
     /// what the settings need. Fewer is an error.
     pub recv_buffers: Option<u32>,
     /// Send buffers of the pool, shared by all connections. `None`: enough
-    /// for `send_queue` and `wait_limit` of every connection at once. Fewer
-    /// is allowed, down to `max_connections`: one is kept for each, so that
-    /// a connection whose peer doesn't read can't stop the others.
+    /// for `send_queue` and `wait_limit` of every connection at once, so that
+    /// none ever waits for another's. Fewer is allowed, down to
+    /// `max_connections`: one is kept for each, so that a connection whose
+    /// peer doesn't read can't stop the others. The rest is for whoever comes
+    /// first, and a write that finds none is refused with
+    /// [`NoSendBuffer`](WriteError::NoSendBuffer).
     pub send_buffers: Option<u32>,
     /// Limit for a handshake, on both sides. The kernel's connection manager
     /// repeats a lost packet only after more than 4 s, so with less than about
@@ -194,12 +207,13 @@ pub enum ReadError {
 /// and `writable` follows as well.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteError {
-    /// The peer has no free slot, and `wait_limit` bytes wait here already.
-    /// `writable` follows once the peer has handed slots back, or `broken`.
+    /// The peer has no free slot, and as much waits here already as may (see
+    /// [`Config::wait_limit`]). `writable` follows once the peer has handed
+    /// slots back, or `broken`.
     NoSlot,
-    /// `send_queue` messages are on their way, and `wait_limit` bytes wait
-    /// here already. `writable` follows once the peer's device has confirmed
-    /// one, or `broken`.
+    /// `send_queue` messages are on their way, and as much waits here already
+    /// as may. `writable` follows once the peer's device has confirmed one, or
+    /// `broken`.
     QueueFull,
     /// The context's pool has no send buffer for this connection. `writable`
     /// follows once one is free, whichever connection it comes from, or
@@ -300,7 +314,8 @@ pub enum Cause {
     Disconnected,
     /// The peer's device doesn't answer any more. This is noticed only while a
     /// message is on its way to it: there is no keepalive yet. So a caller that
-    /// waits for an answer needs a time limit of its own.
+    /// waits for an answer needs a time limit of its own, and a server keeps the
+    /// places of such peers (see [`Config::max_connections`]).
     NotAnswering,
     /// The peer had no buffer posted for a message it had a slot for
     NoBuffer,

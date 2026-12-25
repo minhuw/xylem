@@ -40,6 +40,7 @@ const CASES: &[Case] = &[
     ("burst-of-connects", burst_of_connects),
     ("overload", overload),
     ("one-send-buffer-each", one_send_buffer_each),
+    ("small-messages", small_messages),
     ("pause", pause),
     // The rest of the interface
     ("limits", limits),
@@ -825,6 +826,31 @@ fn one_send_buffer_each() {
     });
     assert_eq!(writable.conn, conns[3][0]);
     assert!(pair.client.write(conns[3][0], b"x").is_ok());
+}
+
+/// A client that takes only messages of 64 bytes, and reads none, holds no more
+/// of the server's send buffers than its part: the next one gets all of its own
+fn small_messages() {
+    let mut pair = Pair::new(&config(16, 64, 0, 1), &config(16, 4096, 65_536, 2));
+    let data = vec![7; 1 << 20];
+    let [small, to_small] = pair.connect();
+    // 16 messages on their way, and 17 that wait
+    assert_eq!(pair.server.write(to_small, &data), Ok(33 * 56));
+    assert_eq!(pair.server.write(to_small, &data), Err(WriteError::NoSlot));
+    let mut other = open(CLIENT, &config(16, 4096, 0, 1));
+    std::mem::swap(&mut pair.client, &mut other);
+    let [_, to_other] = pair.connect();
+    assert_eq!(pair.server.write(to_other, &data), Ok(16 * 4088 + 65_536));
+    // It hears of room once the first client reads
+    std::mem::swap(&mut pair.client, &mut other);
+    let mut buffer = [0; 4096];
+    pair.until("writable", |pair| {
+        wait(&mut pair.client);
+        let _ = pair.client.read(small, &mut buffer);
+        let events = wait(&mut pair.server);
+        events.into_iter().find(|event| event.conn == to_small && event.writable)
+    });
+    assert!(pair.server.write(to_small, b"more").is_ok());
 }
 
 /// A server thread that doesn't come to `wait` for 100 ms, again and again,

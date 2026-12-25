@@ -58,7 +58,7 @@ wait_limit = 65536
 
 - `slots` (integer, 1 to 65,535, default 64): how many messages each connection can hold for the server until xylem reads them. When all are taken, the server has to wait with its answers. It is also the most messages of a connection that can be on their way to the server at once.
 - `max_message` (integer, at least 64, default 4,096): bytes of the largest message xylem receives and sends, its 8-byte header included. Longer requests are split into several messages, and each message takes a slot, however short it is.
-- `wait_limit` (integer, default 65,536): how many bytes of each connection's requests may wait in the transport while the server has no slot free, see [below](#sends-the-transport-holds-back). With 0 none do.
+- `wait_limit` (integer, default 65,536): how many bytes of each connection's requests may wait in the transport while the server has no slot free, see [below](#sends-the-transport-holds-back). With 0 none do. If the server's `max_message` is smaller than xylem's, fewer can wait: each waiting message takes a whole send buffer, and a connection gets no more of them than `wait_limit` bytes fill.
 
 The default `wait_limit` is meant for lost packets. RDMA repeats a lost packet after about a second, and until then the server hands no slots back. 64 KiB hold 1,000 requests of 64 bytes, on top of the 64 messages on their way. Raise it if a connection sends more than that in a second, or accept that xylem holds back what doesn't fit.
 
@@ -82,6 +82,8 @@ Both count as [lost connections](../thresholds.md#lost-connections) and make the
 A server process that hangs ends nothing: its open requests count in `requests.timed_out` once `experiment.drain_timeout` passes. It doesn't end its streams either, so xylem gives up closing the connections to it after 2 s. `close_linger_timeouts` of the [worker threads](../output-formats.md#worker-threads) counts them.
 
 A host that vanished is noticed only while a message is on its way to it: its connections count as broken after about 6 s without an answer. A connection that only waits for an answer then stays open, since there is no keepalive, and its request ends in `requests.timed_out` too. The same can happen if the server gives a connection up and the packet that says so is lost.
+
+The other way round, a server built on `xylem-rdma` keeps the place of an idle connection whose client's host died. Enough dead clients fill its `max_connections`, and it then refuses every new one, as a server on TCP without keepalive runs out of connections. Restart it, or let it close connections that are idle for too long.
 
 At the end of a run, xylem and the server both end their streams and disconnect. The last confirmation can get lost with that. It isn't an error, but `ended_data_unconfirmed` and `ended_control_unconfirmed` count such ends.
 

@@ -28,10 +28,18 @@ use std::marker::PhantomData;
 /// covers a completion that comes later than the peer's answer.
 pub const CONTROL_SENDS: u32 = 4;
 
+/// Send buffers of one connection that may wait for a slot: as many as
+/// `wait_limit` bytes need in messages of `send_message` bytes. The pool has
+/// that many for each connection.
+pub fn wait_buffers(wait_limit: u32, send_message: u32) -> u32 {
+    wait_limit.div_ceil(send_message - HEADER_BYTES)
+}
+
 /// A receive buffer this side holds: not posted. Not `Clone`, so it goes back
-/// once at most.
+/// once at most. `verbs` hands a slice of them to C as numbers.
 #[derive(Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(test, derive(Clone))] // The tests go through states by copying them
+#[repr(transparent)]
 pub struct RecvBuf(pub u32);
 
 /// A send buffer taken from the pool
@@ -162,6 +170,8 @@ pub struct Limits {
     pub send_message: u32,
     pub send_queue: u32,
     pub wait_limit: usize,
+    /// See [`wait_buffers`]
+    pub wait_buffers: usize,
 }
 
 #[derive(Debug)]
@@ -454,6 +464,22 @@ impl Stream {
         wire.send(Header { kind, credits, length }, buffer);
     }
 
+    /// Whether the next byte that has to wait needs a buffer of its own
+    fn tail_full(&self) -> bool {
+        self.waiting.back().is_none_or(|last| last.len == self.payload)
+    }
+
+    /// Bytes that may wait beside those that do. A peer of small messages gets
+    /// few bytes into each buffer, so the buffers have a limit as well: it
+    /// would take those of other connections. With full messages the bytes
+    /// always reach theirs first, or both at once.
+    fn wait_room(&self) -> usize {
+        if self.tail_full() && self.waiting.len() >= self.limits.wait_buffers {
+            return 0;
+        }
+        self.limits.wait_limit - self.waiting_bytes
+    }
+
     /// Take the first bytes of `data`, as many as go out now or may wait.
     /// The refusal says why the rest was not taken.
     pub fn write(
@@ -476,11 +502,7 @@ impl Stream {
         while taken < total {
             // Bytes that wait go first; `pump` left some only without a slot
             let now = self.waiting.is_empty() && self.can_send();
-            let room = if now {
-                usize::MAX
-            } else {
-                self.limits.wait_limit - self.waiting_bytes
-            };
+            let room = if now { usize::MAX } else { self.wait_room() };
             if room == 0 {
                 refusal = Some(if self.free_slots == 0 {
                     Refusal::NoSlot
@@ -489,8 +511,7 @@ impl Stream {
                 });
                 break;
             }
-            let full = self.waiting.back().is_none_or(|last| last.len == self.payload);
-            if full {
+            if self.tail_full() {
                 let Some(buffer) = wire.take() else {
                     refusal = Some(Refusal::NoSendBuffer);
                     break;
@@ -523,11 +544,10 @@ impl Stream {
             return Some(false);
         }
         let now = self.waiting.is_empty() && self.can_send();
-        if !now && self.waiting_bytes == self.limits.wait_limit {
+        if !now && self.wait_room() == 0 {
             return Some(false);
         }
-        let tail = self.waiting.back().is_some_and(|last| last.len < self.payload);
-        (tail || pool).then_some(true)
+        (!self.tail_full() || pool).then_some(true)
     }
 
     /// Copy what arrived into `out`. If messages were finished, call

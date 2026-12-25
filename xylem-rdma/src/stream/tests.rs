@@ -96,6 +96,7 @@ fn limits(setup: &Setup, side: usize) -> Limits {
         send_message: setup.message[side],
         send_queue: setup.queue,
         wait_limit: setup.wait_limit,
+        wait_buffers: wait_buffers(setup.wait_limit as u32, setup.message[side]) as usize,
     }
 }
 
@@ -133,6 +134,20 @@ impl Pair {
         let result = stream.write(&slices, memory);
         *written += result.0;
         result
+    }
+
+    /// Whether a write got this refusal because too many buffers wait, not too
+    /// many bytes: never with a peer that takes full messages
+    fn out_of_buffers(&self, side: usize, refusal: Option<Refusal>) -> bool {
+        let Stream { limits, waiting, waiting_bytes, .. } = &self.0[side].stream;
+        let too_much = matches!(refusal, Some(Refusal::NoSlot | Refusal::QueueFull));
+        if !too_much || *waiting_bytes == limits.wait_limit {
+            return false;
+        }
+        assert!(self.0[side ^ PEER].stream.limits.hello.max_message < limits.send_message);
+        assert_eq!(waiting.len(), limits.wait_buffers);
+        assert_eq!(self.0[side].stream.room(true), Some(false));
+        true
     }
 
     /// Read up to `len` bytes and check them
@@ -220,6 +235,7 @@ impl Pair {
             }
             // Bytes wait only while nothing can go out
             assert!(mine.stream.waiting.is_empty() || !mine.stream.can_send());
+            assert!(mine.stream.waiting.len() <= mine.stream.limits.wait_buffers);
             let buffers = mine.memory.free.len()
                 + mine.stream.waiting.len()
                 + mine.memory.sending.iter().flatten().count();
@@ -294,7 +310,7 @@ impl Random {
 
 #[test]
 fn random_orders_keep_every_byte_and_every_slot() {
-    let (mut refused, mut joined, mut ended) = (0, 0, 0);
+    let (mut refused, mut joined, mut ended, mut out_of_buffers) = (0, 0, 0, 0);
     for seed in 0..600 {
         let mut random = Random(seed);
         let setup = Setup {
@@ -321,6 +337,7 @@ fn random_orders_keep_every_byte_and_every_slot() {
                     let (taken, refusal) = pair.write(side, len);
                     assert_eq!(taken > 0, before == Some(true), "room is what a write finds");
                     assert_eq!(taken < len, refusal.is_some());
+                    out_of_buffers += u32::from(pair.out_of_buffers(side, refusal));
                 }
                 1 => {
                     let coming = pair.0[side ^ PEER].memory.out.len();
@@ -355,6 +372,86 @@ fn random_orders_keep_every_byte_and_every_slot() {
         }
     }
     assert!(refused > 1000 && joined > 1000 && ended > 600, "{refused} {joined} {ended}");
+    assert!(out_of_buffers > 1000, "{out_of_buffers}");
+}
+
+/// The wire of several connections that share one pool, of which nothing
+/// arrives anywhere
+struct Common {
+    free: Vec<SendBuf>,
+}
+
+impl Wire for Common {
+    fn take(&mut self) -> Option<SendBuf> {
+        self.free.pop()
+    }
+    fn give_back(&mut self, buffer: SendBuf) {
+        self.free.push(buffer);
+    }
+    fn fill(&mut self, _: &SendBuf, _: usize, _: &[u8]) {}
+    fn copy_out(&self, _: &RecvBuf, _: usize, _: &mut [u8]) {}
+    fn send(&mut self, _: Header, _: Option<SendBuf>) {}
+}
+
+/// A peer that takes only small messages, and reads none, gets no more send
+/// buffers than any other: the pool has enough for one more connection
+#[test]
+fn a_peer_of_small_messages_takes_no_buffers_of_others() {
+    let (slots, message, wait_limit) = (64, 4096, 65_536);
+    let share = u32::from(slots) + wait_buffers(wait_limit, message);
+    let limits = Limits {
+        hello: Hello { slots, max_message: message },
+        send_message: message,
+        send_queue: slots.into(),
+        wait_limit: wait_limit as usize,
+        wait_buffers: wait_buffers(wait_limit, message) as usize,
+    };
+    let mut pool = Common {
+        free: (0..2 * share).map(SendBuf).collect(),
+    };
+    let data = vec![0; 1 << 20];
+    let data = [IoSlice::new(&data)];
+
+    let mut small = Stream::new(limits, Hello { slots, max_message: 64 });
+    let (taken, refusal) = small.write(&data, &mut pool);
+    let mut other = Stream::new(limits, limits.hello);
+    let full = usize::from(slots) * 4088 + 65_536;
+    assert_eq!(other.write(&data, &mut pool), (full, Some(Refusal::NoSlot)));
+
+    assert_eq!((taken, refusal), (share as usize * 56, Some(Refusal::NoSlot)));
+    assert_eq!(small.room(true), Some(false));
+    assert!(pool.free.is_empty(), "the pool is as large as both need");
+}
+
+/// Refused for its buffers, not its bytes, a write goes on as soon as a waiting
+/// message has gone out: when a slot is free again, or a message confirmed
+#[test]
+fn a_write_refused_for_its_waiting_buffers_goes_on_later() {
+    for (slots, queue, refusal) in [(2, 64, Refusal::NoSlot), (64, 2, Refusal::QueueFull)] {
+        let setup = Setup {
+            slots: [4, slots],
+            message: [1024, 64],
+            queue,
+            wait_limit: 5000,
+            send_buffers: 100,
+        };
+        let mut pair = Pair::new(&setup);
+        // 2 messages on their way, and 5 buffers wait, as many as 5000 bytes
+        // need in full messages
+        assert_eq!(pair.write(0, 3000), (7 * 56, Some(refusal)));
+        for pool in [true, false] {
+            assert_eq!(pair.0[0].stream.room(pool), Some(false));
+        }
+        assert_eq!(pair.write(0, 1), (0, Some(refusal)));
+        pair.process(1, 2);
+        pair.read(1, 4096);
+        pair.process(0, pair.0[1].memory.out.len());
+        pair.confirm(0);
+        pair.check();
+        assert_eq!(pair.0[0].stream.room(true), Some(true));
+        assert!(pair.write(0, 1).0 == 1);
+        pair.settle();
+    }
 }
 
 /// What tells one state from another. Contents follow from the positions, and
