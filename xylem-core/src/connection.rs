@@ -2904,6 +2904,17 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         !self.owing.is_empty()
     }
 
+    /// Whether the next piece goes on with an open message: its connection
+    /// comes first and takes more bytes
+    pub(crate) fn owes_open_message(&self) -> bool {
+        self.owing
+            .front()
+            .and_then(|id| self.connection_states.get(id))
+            .is_some_and(|state| {
+                state.rest == Rest::OpenMessage && !state.closed && !state.write_blocked
+            })
+    }
+
     /// Take the next connection whose protocol to ask for a piece, with its
     /// group and whether a message is open on it; [`Self::send_piece`] lists
     /// it again if there is more
