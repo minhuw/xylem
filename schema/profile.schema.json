@@ -1325,7 +1325,7 @@
           "const": "late_sends"
         },
         {
-          "description": "Fraction of the completed requests of a group with kernel or hardware\ntimestamps that had a kernel split; fails at zero",
+          "description": "Fraction of the completed requests of a group with kernel, hardware or\nNIC timestamps that had a kernel split; fails at zero",
           "type": "string",
           "const": "kernel_split"
         },
@@ -1342,7 +1342,7 @@
       ]
     },
     "ValidityConfig": {
-      "description": "Checks that a run applied the load it was configured with, and measured\nit with the timestamps it was configured with. \"requests_sent\" applies to\nevery traffic group and fails when it sent no requests (or transferred no\nbytes for `stream` groups). \"unsent\" and \"late_sends\" apply to every\ntraffic group with a rate-driven traffic policy (a closed loop has no\nschedule to fall behind); \"kernel_split\" to every traffic group with\n`timestamps = \"kernel\"` or `{ hardware = ... }` that completed a request:\nit fails when none of them had a kernel split. \"stalled_connections\" fails\nwhen a connection of any traffic group stood still at the end of the run.",
+      "description": "Checks that a run applied the load it was configured with, and measured\nit with the timestamps it was configured with. \"requests_sent\" applies to\nevery traffic group and fails when it sent no requests (or transferred no\nbytes for `stream` groups). \"unsent\" and \"late_sends\" apply to every\ntraffic group with a rate-driven traffic policy (a closed loop has no\nschedule to fall behind); \"kernel_split\" to every traffic group with\n`timestamps = \"kernel\"`, `{ hardware = ... }` or `\"nic\"` that completed a\nrequest: it fails when none of them had a kernel split. \"stalled_connections\" fails\nwhen a connection of any traffic group stood still at the end of the run.",
       "type": "object",
       "properties": {
         "enabled": {

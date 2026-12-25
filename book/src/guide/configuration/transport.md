@@ -185,7 +185,7 @@ user-space timestamps without saying so:
   (check `ethtool -T <interface>` on the interface that reaches the target);
   without RX timestamps, check software-receive, or for hardware timestamps
   the NIC's `hwstamp_ctl` RX filter. A group that split only some logs a
-  warning with the counts.
+  warning with the counts. This check covers `"nic"` groups too.
 
 - `unix` and `rdma` groups reject anything but `"user"`, and `ntcp` groups
   anything but `"user"` and (with the DPDK backend) `"nic"`: none has kernel

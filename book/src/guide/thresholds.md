@@ -236,7 +236,7 @@ such thresholds in the profile.
 A rate-driven traffic policy (every policy except `closed-loop`) gives each
 request an intended send time. Two checks compare each rate-driven traffic
 group's [request accounting](./output-formats.md#request-accounting) with that
-schedule, a third checks that a group with kernel or hardware
+schedule, a third checks that a group with kernel, hardware or NIC
 [timestamps](configuration/transport.md#timestamps) measured with them, and two
 that every group kept its connections and used them:
 
@@ -252,8 +252,9 @@ A closed-loop group is exempt from `unsent` and `late_sends`: it sends
 whenever a response frees its pipeline, so it has no schedule to fall behind.
 Its `requests.unsent` counts only requests that were never written in full (see
 [request accounting](./output-formats.md#request-accounting)).
-`kernel_split` applies to every group with `timestamps = "kernel"` or
-`{ hardware = ... }` that completed a request, closed loops included. It
+`kernel_split` applies to every group with `timestamps = "kernel"`,
+`{ hardware = ... }` or `"nic"` that completed a request, closed loops
+included; for `"nic"` it appears in the results only if a request had no split. It
 fails when none of the group's completed requests had a kernel split: the
 latencies were all measured in user-space cycles, not with the configured
 timestamps. Its `reason` gives the group's `kernel_split_missing` counts and

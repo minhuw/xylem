@@ -120,8 +120,8 @@ pub enum ValidityCheck {
     Unsent,
     /// Fraction of a rate-driven group's sends that went out late
     LateSends,
-    /// Fraction of the completed requests of a group with kernel or hardware
-    /// timestamps that had a kernel split; fails at zero
+    /// Fraction of the completed requests of a group with kernel, hardware or
+    /// NIC timestamps that had a kernel split; fails at zero
     KernelSplit,
     /// Fraction of verified responses that failed opt-in payload verification;
     /// fails on any mismatch or when zero responses were verified
@@ -214,8 +214,8 @@ impl ValidityResult {
 /// bytes for `stream` groups). "unsent" and "late_sends" apply to every
 /// traffic group with a rate-driven traffic policy (a closed loop has no
 /// schedule to fall behind); "kernel_split" to every traffic group with
-/// `timestamps = "kernel"` or `{ hardware = ... }` that completed a request:
-/// it fails when none of them had a kernel split. "stalled_connections" fails
+/// `timestamps = "kernel"`, `{ hardware = ... }` or `"nic"` that completed a
+/// request: it fails when none of them had a kernel split. "stalled_connections" fails
 /// when a connection of any traffic group stood still at the end of the run.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -905,7 +905,7 @@ fn record_timeout_default(
 
 /// Run the validity checks on every traffic group they apply to
 ///
-/// Warns about every group with kernel or hardware timestamps that split
+/// Warns about every group with kernel, hardware or NIC timestamps that split
 /// some, but not all, of its completed requests' round trips, and about
 /// one that split none if "kernel_split" does not run.
 fn check_validity(
@@ -1156,12 +1156,14 @@ struct KernelSplitOutcome {
 }
 
 /// The kernel split of a group with kernel or hardware timestamps that
-/// completed requests; `None` for any other group
+/// completed requests, or of one with a user-space stack's NIC timestamps
+/// that completed some without a split; `None` for any other group
 fn kernel_split(
     group: &TrafficGroupConfig,
     breakdown: &LatencyBreakdownStats,
 ) -> Option<KernelSplitOutcome> {
-    if !group.timestamps.is_kernel() {
+    let nic = group.timestamps == TimestampSourceConfig::Nic;
+    if !group.timestamps.is_kernel() && !nic {
         return None;
     }
     let completed = breakdown.service_us.sample_count;
@@ -1171,7 +1173,7 @@ fn kernel_split(
     }
     let observed = split as f64 / completed as f64;
     if split == completed {
-        return Some(KernelSplitOutcome { observed, reason: None });
+        return (!nic).then_some(KernelSplitOutcome { observed, reason: None });
     }
     let missing = breakdown.kernel_split_missing.unwrap_or_default();
     let hardware = matches!(group.timestamps, TimestampSourceConfig::Hardware(_));
@@ -1181,7 +1183,11 @@ fn kernel_split(
     };
     let mut fixes = Vec::new();
     if missing.tx > 0 {
-        fixes.push(if hardware {
+        fixes.push(if nic {
+            "no TX timestamps: ntcp did not report when it queued the requests to the NIC \
+             within `experiment.tx_timestamp_timeout` of their responses"
+                .to_string()
+        } else if hardware {
             format!(
                 "no TX timestamps: the NIC stamps no transmitted packet; check that \
                  `ethtool -T {interface}` lists hardware-transmit and that its hardware \
@@ -1196,7 +1202,12 @@ fn kernel_split(
         });
     }
     if missing.rx > 0 {
-        fixes.push(if hardware {
+        fixes.push(if nic {
+            "no RX timestamps: the NIC stamped none of the packets that completed a response, \
+             or its clock was never fitted to xylem's; check `unconverted_rx_stamps` and \
+             `ns_per_tick` in `nic_clock_calibration`"
+                .to_string()
+        } else if hardware {
             format!(
                 "no RX timestamps: the NIC's RX filter skips these packets; check that \
                  `ethtool -T {interface}` lists hardware-receive and that the rx_filter \
@@ -1216,9 +1227,10 @@ fn kernel_split(
                 .to_string(),
         );
     }
+    let stamped_by = if nic { "NIC" } else { "kernel" };
     let causes = format!(
-        "{} lacked a kernel TX timestamp, {} a kernel RX timestamp, and {} had TX and RX \
-         timestamps of different clocks",
+        "{} lacked a {stamped_by} TX timestamp, {} a {stamped_by} RX timestamp, and {} had TX \
+         and RX timestamps of different clocks",
         missing.tx, missing.rx, missing.clock_mismatch
     );
     let reason = if split == 0 {
@@ -2882,6 +2894,47 @@ enabled = false
         results.traffic_groups.iter_mut().for_each(|g| g.connection_addrs.clear());
         assert_eq!(evaluate(&mut results, &config), Verdict::Pass);
         assert!(results.validity.iter().all(|c| c.check != ValidityCheck::StalledConnections));
+    }
+
+    /// NIC timestamps are judged like kernel ones, but a run in which no
+    /// request lacks a split has the same results as before the check
+    #[test]
+    fn nic_timestamps_are_checked_when_a_request_has_no_split() {
+        use xylem_core::stats::SplitMiss::Rx;
+        let run = |splits: &[_]| {
+            let (config, mut results) = kernel_results(TimestampSourceConfig::Nic, "", splits);
+            let verdict = evaluate(&mut results, &config);
+            let check =
+                results.validity.iter().find(|c| c.check == ValidityCheck::KernelSplit).cloned();
+            let json = serde_json::to_value(&results).unwrap();
+            let missing =
+                |stats: &Value| stats["latency_breakdown"].get("kernel_split_missing").cloned();
+            let group = missing(&json["traffic_groups"][0]["stats"]);
+            assert_eq!(group, missing(&json["global"]));
+            (verdict, check, group)
+        };
+        let missing = |rx: u64| Some(serde_json::json!({ "tx": 0, "rx": rx, "clock_mismatch": 0 }));
+
+        let (verdict, check, group) = run(&[Some(Rx); 3]);
+        let check = check.unwrap();
+        assert_eq!((verdict, group), (Verdict::InvalidRun, missing(3)));
+        assert_eq!((check.observed, check.ok), (Some(0.0), false));
+        let reason = check.reason.unwrap();
+        assert!(
+            reason.starts_with(
+                "none of the 3 completed requests had a kernel split with timestamps = \"nic\": 0 \
+                 lacked a NIC TX timestamp, 3 a NIC RX timestamp, and 0 had TX and RX timestamps \
+                 of different clocks. Likely fix: no RX timestamps: the NIC stamped none"
+            ),
+            "{reason}"
+        );
+
+        let (verdict, check, group) = run(&[None, None, None, Some(Rx)]);
+        let check = check.unwrap();
+        assert_eq!((verdict, group), (Verdict::Pass, missing(1)));
+        assert_eq!((check.observed, check.ok, check.reason), (Some(0.75), true, None));
+
+        assert_eq!(run(&[None; 4]), (Verdict::Pass, None, None));
     }
 
     #[test]

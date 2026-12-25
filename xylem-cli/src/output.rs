@@ -22,7 +22,7 @@ use xylem_core::stats::{
     LATE_SEND_THRESHOLD,
 };
 use xylem_core::threading::LostConnections;
-use xylem_core::traffic_group::Dispatch;
+use xylem_core::traffic_group::{Dispatch, TimestampSourceConfig};
 
 /// Latency summary in microseconds. Optional min, max, standard deviation, and
 /// confidence interval fields use `null` in JSON when absent. Numeric mean and
@@ -127,7 +127,8 @@ pub struct LatencyBreakdownStats {
     /// TX timestamp), `rx` (no kernel RX timestamp; a request with neither
     /// counts in both) and `clock_mismatch` (both, from different clocks).
     /// Present only for traffic groups with `timestamps = "kernel"` or
-    /// `{ hardware = ... }`, and globally when any group has them.
+    /// `{ hardware = ... }`, for those with `"nic"` if it counts any request,
+    /// and globally when any group has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_split_missing: Option<SplitMissCounts>,
     /// Actual receive minus actual send, in the clock each latency uses: a
@@ -157,13 +158,13 @@ pub struct LatencyBreakdownStats {
 }
 
 impl LatencyBreakdownStats {
-    /// The breakdown of a scope; `kernel_timestamps`: some group of the
-    /// scope takes kernel timestamps, so its missing splits are reported
-    fn new(summary: &BreakdownSummary, kernel_timestamps: bool) -> Self {
+    /// The breakdown of a scope; `report_missing`: some group of the scope
+    /// reports its missing splits (see [`reports_missing_splits`])
+    fn new(summary: &BreakdownSummary, report_missing: bool) -> Self {
         Self {
             clock: summary.clock,
             kernel_split_count: summary.kernel_split_count,
-            kernel_split_missing: kernel_timestamps.then_some(summary.kernel_split_missing),
+            kernel_split_missing: report_missing.then_some(summary.kernel_split_missing),
             service_us: BreakdownPartStats::new(&summary.service),
             host_stack_us: summary.host_stack.as_ref().map(BreakdownPartStats::new),
             network_server_us: summary.network_server.as_ref().map(BreakdownPartStats::new),
@@ -200,6 +201,18 @@ impl LatencyBreakdownStats {
             Some(BreakdownClock::NicCalibrated) => "nic_calibrated",
             Some(BreakdownClock::Mixed) => "mixed",
         }
+    }
+}
+
+/// Whether a group with `timestamps` reports its requests without a kernel
+/// split by what they lacked: always with kernel timestamps, and with the NIC
+/// timestamps of a user-space stack if any request had none. If all had one,
+/// `kernel_split_count` equals the sample count and says so already.
+fn reports_missing_splits(timestamps: &TimestampSourceConfig, summary: &BreakdownSummary) -> bool {
+    match timestamps {
+        TimestampSourceConfig::User => false,
+        TimestampSourceConfig::Kernel | TimestampSourceConfig::Hardware(_) => true,
+        TimestampSourceConfig::Nic => summary.kernel_split_missing != SplitMissCounts::default(),
     }
 }
 
@@ -1154,7 +1167,10 @@ impl DetailedExperimentResults {
             send_lag: SendLagStats::new(&tuple_stats.send_lag_global()),
             latency_breakdown: LatencyBreakdownStats::new(
                 &tuple_stats.latency_breakdown_global(),
-                traffic_group_configs.iter().any(|group| group.timestamps.is_kernel()),
+                traffic_group_configs.iter().enumerate().any(|(group_id, group)| {
+                    let breakdown = tuple_stats.latency_breakdown(group_id);
+                    reports_missing_splits(&group.timestamps, &breakdown)
+                }),
             ),
             operations: OperationResults::list(&tuple_stats.aggregate_operations_global(measured)),
         };
@@ -1211,6 +1227,7 @@ impl DetailedExperimentResults {
         tuple_stats: &TupleStatsCollector,
         measured: Duration,
     ) -> TrafficGroupResults {
+        let breakdown = tuple_stats.latency_breakdown(group_id);
         TrafficGroupResults {
             id: group_id,
             name: config.name.clone(),
@@ -1237,8 +1254,8 @@ impl DetailedExperimentResults {
                 requests: tuple_stats.request_counts(group_id),
                 send_lag: SendLagStats::new(&tuple_stats.send_lag(group_id)),
                 latency_breakdown: LatencyBreakdownStats::new(
-                    &tuple_stats.latency_breakdown(group_id),
-                    config.timestamps.is_kernel(),
+                    &breakdown,
+                    reports_missing_splits(&config.timestamps, &breakdown),
                 ),
             },
             operations: OperationResults::list(

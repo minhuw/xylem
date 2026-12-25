@@ -415,8 +415,10 @@ in `service_us` alone.
   timestamp on the response;
   `clock_mismatch`, both, from different clocks. A request with neither
   timestamp counts in both `tx` and `rx`. Present only for traffic groups
-  with `timestamps = "kernel"` or `{ hardware = ... }`, and in the global
-  breakdown when any group has them. A group with these timestamps that
+  with `timestamps = "kernel"` or `{ hardware = ... }`, for those with
+  `timestamps = "nic"` when it counts any request (without it, each request had
+  a split), and in the global breakdown when any group has it. A group with
+  one of these timestamps that
   completed requests but split none makes the run invalid (the
   [`kernel_split` validity check](./thresholds.md#validity)); one that split
   only some logs a warning with these counts.
