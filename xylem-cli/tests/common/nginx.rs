@@ -15,12 +15,23 @@ pub struct NginxGuard {
 impl NginxGuard {
     /// Start Nginx and wait until it answers
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let stack = ComposeStack::start(&ComposeSpec {
-            name: "Nginx",
-            compose_file: "tests/nginx/docker-compose.test.yml",
-            image: None,
-            is_ready: |stack| stack.container_addr("nginx", 80).is_some_and(Self::is_nginx_ready),
-        })?;
+        Self::on(ComposeStack::start(&Self::SPEC)?)
+    }
+
+    /// [`Self::new`] with Nginx kept off `worker`, the CPU that xylem's
+    /// worker is pinned to; see [`ComposeStack::start_off_cpu`]
+    pub fn off_cpu(worker: usize) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::on(ComposeStack::start_off_cpu(&Self::SPEC, worker)?)
+    }
+
+    const SPEC: ComposeSpec = ComposeSpec {
+        name: "Nginx",
+        compose_file: "tests/nginx/docker-compose.test.yml",
+        image: None,
+        is_ready: |stack| stack.container_addr("nginx", 80).is_some_and(Self::is_nginx_ready),
+    };
+
+    fn on(stack: ComposeStack) -> Result<Self, Box<dyn std::error::Error>> {
         let addr = stack.container_addr("nginx", 80).ok_or("Nginx has no container address")?;
         Ok(Self { _stack: stack, addr })
     }

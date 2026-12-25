@@ -6,10 +6,10 @@
 //! tests reach each service at its container's address on the project
 //! network, so no `docker-proxy` relays their traffic. An override file pins
 //! every container to the CPUs the test process may run on, so a test run
-//! under `taskset` keeps its servers on the same CPUs. A guard names its
-//! compose file and a readiness probe; this module runs `up -d`, looks up the
-//! container addresses, polls the probe, and runs `down -v` on drop for the
-//! project it created. Images built from the repository's Dockerfiles are
+//! under `taskset` keeps its servers on the same CPUs; a test can keep them
+//! off its worker's. A guard names its compose file and a readiness probe;
+//! this module runs `up -d`, looks up the container addresses, polls the
+//! probe, and runs `down -v` on drop for the project it created. Images built from the repository's Dockerfiles are
 //! built with plain `docker build` under a fixed tag, once per test process:
 //! a compose build labels the image with its project, which gives every
 //! build a new image ID and leaves the previous one dangling.
@@ -133,6 +133,29 @@ impl ComposeStack {
         spec: &ComposeSpec,
         env: Vec<(String, String)>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_on(spec, env, &allowed_cpus()?)
+    }
+
+    /// [`Self::start`] with every container kept off `worker`, the CPU that
+    /// xylem's worker is pinned to, unless it is the only one allowed
+    ///
+    /// The kernel may well run a server on the worker's CPU, even with others
+    /// idle, and the time it takes there is the worker's: too much for a test
+    /// that asserts how punctual or how busy the worker is.
+    pub fn start_off_cpu(
+        spec: &ComposeSpec,
+        worker: usize,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let allowed = xylem_core::threading::get_available_core_ids()
+            .ok_or("could not read the allowed CPUs")?;
+        Self::start_on(spec, Vec::new(), &cpus_without(&allowed, worker))
+    }
+
+    fn start_on(
+        spec: &ComposeSpec,
+        env: Vec<(String, String)>,
+        cpus: &str,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or("No parent directory")?;
         let compose_file = root.join(spec.compose_file);
         if !compose_file.exists() {
@@ -144,7 +167,7 @@ impl ComposeStack {
             compose_file,
             new_project()?,
             env,
-            &allowed_cpus()?,
+            cpus,
             Box::new(DockerRuntime),
             PROBE_ATTEMPTS,
             PROBE_INTERVAL,
@@ -306,6 +329,16 @@ fn cpuset_override(services: &[String], cpus: &str) -> String {
         yaml += &format!("  \"{service}\":\n    cpuset: \"{cpus}\"\n");
     }
     yaml
+}
+
+/// `allowed` without `cpu`, or all of it if that leaves none, as Linux lists
+/// CPUs
+fn cpus_without(allowed: &[usize], cpu: usize) -> String {
+    let mut cpus: Vec<_> = allowed.iter().filter(|&&id| id != cpu).collect();
+    if cpus.is_empty() {
+        cpus.extend(allowed);
+    }
+    cpus.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
 }
 
 /// The CPUs this process may run on, as Linux lists them (`1,3,5` or `0-63`)
@@ -590,6 +623,14 @@ mod tests {
             assert_eq!(parse_network_ip(invalid, "xylemtest1_default"), None, "{invalid:?}");
         }
     }
+
+    #[test]
+    fn leaves_out_the_workers_cpu_unless_it_is_the_only_one() {
+        assert_eq!(cpus_without(&[1, 3, 5], 5), "1,3");
+        assert_eq!(cpus_without(&[1, 3, 5], 1), "3,5");
+        assert_eq!(cpus_without(&[5], 5), "5");
+    }
+
     #[test]
     fn parses_the_allowed_cpu_list() {
         let status = "Name:\txylem\nCpus_allowed:\taaaa\nCpus_allowed_list:\t1,3,5,7-9\n";

@@ -126,7 +126,7 @@ fn run_group_dispatch(target: &str, policy: &str) -> (serde_json::Value, f64) {
 
 #[test]
 fn group_dispatch_integration_poisson_http_has_no_late_sends_where_per_connection_has() {
-    let nginx = common::nginx::NginxGuard::new().expect("Failed to start nginx");
+    let nginx = common::nginx::NginxGuard::off_cpu(worker_cpu()).expect("Failed to start nginx");
     let target = nginx.addr().to_string();
 
     let (_, per_connection) = run(&target, serde_json::json!({ "type": "poisson", "rate": RATE }));
@@ -145,7 +145,7 @@ fn group_dispatch_integration_poisson_http_has_no_late_sends_where_per_connectio
 /// go to: that each goes to an idle one is for the Poisson test to show
 #[test]
 fn group_dispatch_integration_fixed_rate_http_keeps_its_rate() {
-    let nginx = common::nginx::NginxGuard::new().expect("Failed to start nginx");
+    let nginx = common::nginx::NginxGuard::off_cpu(worker_cpu()).expect("Failed to start nginx");
     let (group, _) = run_group_dispatch(&nginx.addr().to_string(), "fixed-rate");
     // Nearly every arrival completed in the window
     let completed = group["traffic_groups"][0]["stats"]["requests"]["completed"].as_u64().unwrap();

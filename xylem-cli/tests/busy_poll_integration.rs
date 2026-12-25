@@ -68,7 +68,7 @@ fn run(target: &str, busy_poll_us: Option<u64>) -> (serde_json::Value, f64) {
 
 #[test]
 fn busy_poll_integration_closed_loop_http_completes_and_spins_its_core() {
-    let nginx = common::nginx::NginxGuard::new().expect("Failed to start nginx");
+    let nginx = common::nginx::NginxGuard::off_cpu(worker_cpu()).expect("Failed to start nginx");
     let target = nginx.addr().to_string();
     let (waiting, waiting_cpu) = run(&target, None);
     let (busy, busy_cpu) = run(&target, Some(BUSY_POLL_US));
