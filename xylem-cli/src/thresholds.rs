@@ -11,8 +11,8 @@
 
 use crate::config::{ProfileConfig, ProtocolConfig};
 use crate::output::{
-    BreakdownPartStats, DetailedExperimentResults, GlobalStats, GroupStats, LatencyBreakdownStats,
-    LatencyStats, SendLagStats, VerificationStats,
+    BreakdownPartStats, ConnectionAddr, DetailedExperimentResults, GlobalStats, GroupStats,
+    LatencyBreakdownStats, LatencyStats, SendLagStats, VerificationStats,
 };
 use anyhow::{bail, Result};
 use schemars::JsonSchema;
@@ -126,6 +126,9 @@ pub enum ValidityCheck {
     /// Fraction of verified responses that failed opt-in payload verification;
     /// fails on any mismatch or when zero responses were verified
     Verification,
+    /// Connections of a group that stood still when the run ended, with a
+    /// request under way that is not in `requests.timed_out`; fails on any
+    StalledConnections,
     /// Connections of a group whose peer ended them after setup (reset,
     /// closed, refused their reconnect, or stopped answering until their
     /// transport gave up); fails on any. It cannot be skipped.
@@ -142,6 +145,7 @@ impl ValidityCheck {
             ValidityCheck::LateSends => "late_sends",
             ValidityCheck::KernelSplit => "kernel_split",
             ValidityCheck::Verification => "verification",
+            ValidityCheck::StalledConnections => "stalled_connections",
             ValidityCheck::LostConnections => "lost_connections",
         }
     }
@@ -180,9 +184,12 @@ impl ValidityResult {
     pub fn observed_text(&self) -> String {
         match (self.check, self.observed) {
             (_, None) => "n/a".to_string(),
-            (ValidityCheck::RequestsSent | ValidityCheck::LostConnections, Some(value)) => {
-                format!("{value:.0}")
-            }
+            (
+                ValidityCheck::RequestsSent
+                | ValidityCheck::StalledConnections
+                | ValidityCheck::LostConnections,
+                Some(value),
+            ) => format!("{value:.0}"),
             (_, Some(value)) => percent(value),
         }
     }
@@ -193,7 +200,9 @@ impl ValidityResult {
         match self.check {
             ValidityCheck::KernelSplit => format!("> {}", percent(self.limit)),
             ValidityCheck::RequestsSent => format!("> {:.0}", self.limit),
-            ValidityCheck::LostConnections => format!("{:.0}", self.limit),
+            ValidityCheck::StalledConnections | ValidityCheck::LostConnections => {
+                format!("{:.0}", self.limit)
+            }
             _ => percent(self.limit),
         }
     }
@@ -206,7 +215,8 @@ impl ValidityResult {
 /// traffic group with a rate-driven traffic policy (a closed loop has no
 /// schedule to fall behind); "kernel_split" to every traffic group with
 /// `timestamps = "kernel"` or `{ hardware = ... }` that completed a request:
-/// it fails when none of them had a kernel split.
+/// it fails when none of them had a kernel split. "stalled_connections" fails
+/// when a connection of any traffic group stood still at the end of the run.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ValidityConfig {
@@ -223,7 +233,8 @@ pub struct ValidityConfig {
     /// intended send time by more than 100 µs (default 0.01)
     #[serde(default = "default_max_late_send_ratio")]
     pub max_late_send_ratio: f64,
-    /// Checks to leave out: "requests_sent", "unsent", "late_sends", "kernel_split", "verification"
+    /// Checks to leave out: "requests_sent", "unsent", "late_sends", "kernel_split", "verification",
+    /// "stalled_connections"
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skip: Vec<ValidityCheck>,
 }
@@ -284,6 +295,7 @@ impl ValidityConfig {
             (ValidityCheck::LateSends, self.max_late_send_ratio),
             (ValidityCheck::KernelSplit, 0.0),
             (ValidityCheck::Verification, 0.0),
+            (ValidityCheck::StalledConnections, 0.0),
             (ValidityCheck::LostConnections, 0.0),
         ]
         .into_iter()
@@ -927,6 +939,7 @@ fn check_validity(
                 ValidityCheck::RequestsSent
                     | ValidityCheck::KernelSplit
                     | ValidityCheck::Verification
+                    | ValidityCheck::StalledConnections
                     | ValidityCheck::LostConnections
             ) || closed_loop
             {
@@ -949,6 +962,10 @@ fn check_validity(
         ) {
             outcomes.push(outcome);
         }
+        if checks.iter().any(|&(check, _)| check == ValidityCheck::StalledConnections) {
+            let connections = group_result.map_or(&[][..], |g| &g.connection_addrs);
+            outcomes.extend(check_stalled_connections_validity(group, connections));
+        }
         if checks.iter().any(|&(check, _)| check == ValidityCheck::LostConnections) {
             if let Some(outcome) = check_lost_connections_validity(
                 group,
@@ -959,6 +976,35 @@ fn check_validity(
         }
     }
     outcomes
+}
+
+/// Evaluate the stalled-connection validity check for one traffic group: it
+/// fails when any of the group's connections stood still at the end of the
+/// run, since the load then ran on fewer of them, and passes silently
+/// otherwise, like "lost_connections"
+fn check_stalled_connections_validity(
+    group: &TrafficGroupConfig,
+    connections: &[ConnectionAddr],
+) -> Option<ValidityResult> {
+    let stalled = connections.iter().filter(|connection| connection.stalled).count();
+    if stalled == 0 {
+        return None;
+    }
+    let reason = format!(
+        "{stalled} connection(s) stood still when the run ended (`stalled` in connection_addrs): \
+         each had a request under way, but no byte had moved in either direction since the \
+         window's start, or since its end where the request was not yet written in full, so the \
+         load ran on fewer connections than configured"
+    );
+    tracing::error!("Invalid run: traffic group '{}': {}", group.name, reason);
+    Some(ValidityResult {
+        check: ValidityCheck::StalledConnections,
+        group: Some(group.name.clone()),
+        observed: Some(stalled as f64),
+        limit: 0.0,
+        ok: false,
+        reason: Some(reason),
+    })
 }
 
 /// Evaluate the lost-connection validity check for one traffic group: it
@@ -1216,6 +1262,7 @@ fn check_group_validity(
         ValidityCheck::RequestsSent
         | ValidityCheck::KernelSplit
         | ValidityCheck::Verification
+        | ValidityCheck::StalledConnections
         | ValidityCheck::LostConnections => {
             unreachable!("check_validity checks these elsewhere")
         }
@@ -1251,6 +1298,7 @@ fn check_group_validity(
         ValidityCheck::RequestsSent
         | ValidityCheck::KernelSplit
         | ValidityCheck::Verification
+        | ValidityCheck::StalledConnections
         | ValidityCheck::LostConnections => {
             unreachable!("check_validity checks these elsewhere")
         }
@@ -2793,6 +2841,47 @@ enabled = false
         results.traffic_groups.iter_mut().for_each(|g| g.lost_connections = None);
         assert_eq!(evaluate(&mut results, &disabled), Verdict::Pass);
         assert!(results.validity.is_empty());
+    }
+
+    #[test]
+    fn a_stalled_connection_makes_the_run_invalid_unless_the_check_is_skipped() {
+        let config = profile("").unwrap();
+        let mut results = results(&config);
+        // The closed-loop group, which "unsent" does not cover
+        let batch = results.traffic_groups.iter_mut().find(|g| g.name == "batch").unwrap();
+        batch.connection_addrs = [false, true, true]
+            .into_iter()
+            .enumerate()
+            .map(|(connection_id, stalled)| ConnectionAddr {
+                thread_id: 1,
+                connection_id,
+                local_addr: None,
+                window_bytes_sent: 0,
+                window_bytes_received: 0,
+                bytes_sent: 8,
+                bytes_received: 0,
+                stalled,
+            })
+            .collect();
+        assert_eq!(evaluate(&mut results, &config), Verdict::InvalidRun);
+        let failed: Vec<_> = results.validity.iter().filter(|c| !c.ok).collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(
+            (failed[0].key(), failed[0].observed_text(), failed[0].limit_text()),
+            ("stalled_connections{group=batch}".into(), "2".into(), "0".into())
+        );
+        assert!(failed[0].reason.as_ref().unwrap().starts_with("2 connection(s) stood still"));
+        let json = serde_json::to_value(failed[0]).unwrap();
+        assert_eq!(json["check"], "stalled_connections");
+
+        for validity in ["skip = [\"stalled_connections\"]", "enabled = false"] {
+            let config = profile(&format!("[validity]\n{validity}")).unwrap();
+            assert_eq!(evaluate(&mut results, &config), Verdict::Pass, "{validity}");
+        }
+        // Without one, the results do not mention the check
+        results.traffic_groups.iter_mut().for_each(|g| g.connection_addrs.clear());
+        assert_eq!(evaluate(&mut results, &config), Verdict::Pass);
+        assert!(results.validity.iter().all(|c| c.check != ValidityCheck::StalledConnections));
     }
 
     #[test]

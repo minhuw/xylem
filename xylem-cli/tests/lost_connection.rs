@@ -1,7 +1,8 @@
 //! A connection its peer ends after setup is lost: the worker closes it
 //! without reconnecting, so the run measured fewer connections than
 //! configured, and it is invalid (exit status 3) with its results written.
-//! A close the protocol asks for loses nothing.
+//! A close the protocol asks for loses nothing. A connection that the server
+//! keeps open but stops serving makes the run invalid too.
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Output};
@@ -262,4 +263,53 @@ fn a_run_that_loses_every_connection_in_the_warmup_is_invalid() {
     assert_eq!(group["connection_addrs"].as_array().unwrap().len(), 2);
     assert_eq!(group["stats"]["requests"]["sent"], 0);
     assert_eq!(group["stats"]["throughput_rps"], 0.0);
+}
+
+/// A server that never answers one of two connections, from the warm-up on:
+/// the closed loop runs on the other alone, no request count shows it, and
+/// the run is invalid, marking the connection
+#[test]
+fn a_connection_the_server_never_serves_makes_the_run_invalid() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = listener.local_addr().unwrap().to_string();
+    let server = std::thread::spawn(move || {
+        let (served, _) = listener.accept().unwrap();
+        let (silent, _) = listener.accept().unwrap();
+        serve(served);
+        drop(silent);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let extra = serde_json::json!({
+        "experiment": {
+            "name": "stalled-connection", "duration": "500ms", "warmup": "200ms", "seed": 7
+        }
+    });
+    let output = run_cli(&target, serde_json::json!({}), extra, dir.path());
+    server.join().expect("HTTP stub failed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stdout}\n{stderr}");
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("results.json")).unwrap()).unwrap();
+    let group = &json["traffic_groups"][0];
+    let requests = &group["stats"]["requests"];
+    assert!(requests["completed"].as_u64().unwrap() > 10, "{requests}");
+    assert_eq!(requests["sent"], requests["completed"]);
+    let marks: Vec<_> = group["connection_addrs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|connection| connection.get("stalled").cloned())
+        .collect();
+    assert_eq!(marks, [None, Some(true.into())]);
+    let failed: Vec<_> = json["validity"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["ok"] == false)
+        .collect();
+    assert_eq!(failed.len(), 1, "{}", json["validity"]);
+    assert_eq!(failed[0]["check"], "stalled_connections");
+    assert_eq!((&failed[0]["group"], &failed[0]["observed"]), (&"web".into(), &1.0.into()));
+    assert!(stdout.contains("FAIL  stalled_connections{group=web}: 1 (limit 0)"), "{stdout}");
 }

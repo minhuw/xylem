@@ -928,6 +928,11 @@ pub struct ConnectionAddr {
     /// included
     pub bytes_sent: u64,
     pub bytes_received: u64,
+    /// Whether the connection stood still when the run ended, with a request
+    /// under way that `requests.timed_out` does not count (see
+    /// [`ConnectionReport::stalled`]); omitted when it did not
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stalled: bool,
 }
 
 /// Per-group statistics
@@ -1003,6 +1008,7 @@ impl DetailedExperimentResults {
                     window_bytes_received: window.received,
                     bytes_sent: report.bytes.sent,
                     bytes_received: report.bytes.received,
+                    stalled: report.stalled,
                 });
             }
         }
@@ -1013,8 +1019,8 @@ impl DetailedExperimentResults {
 
     /// Put the traffic groups `group_ids` in the results even if they
     /// recorded no requests, with the counts they have, such as `unsent`:
-    /// a group whose connections all ended in the warm-up must not vanish
-    /// from the results with them
+    /// a group whose connections all ended or stalled in the warm-up must not
+    /// vanish from the results with them
     pub fn include_groups(
         &mut self,
         group_ids: impl IntoIterator<Item = usize>,
@@ -3055,6 +3061,7 @@ mod raw_record_tests {
             local_addr: None,
             bytes: ConnectionBytes { sent: bytes.0, received: bytes.1 },
             window_bytes: Some(ConnectionBytes { sent: window.0, received: window.1 }),
+            stalled: false,
         }
     }
 
@@ -3068,8 +3075,11 @@ mod raw_record_tests {
         // Counts past 2^31 and 2^32 keep every bit
         let mut first = connection(0, 0, (5 << 30, 3 << 30), (1 << 32, 1 << 31));
         first.local_addr = Some("10.0.0.2:40112".parse().unwrap());
+        // Only a stalled connection says so
+        let mut stalled = connection(0, 0, (300, 200), (100, 50));
+        stalled.stalled = true;
         results.set_connection_addrs([
-            (1, vec![connection(0, 0, (300, 200), (100, 50))]),
+            (1, vec![stalled]),
             (0, vec![first, connection(0, 1, (24, 16), (0, 0))]),
         ]);
         let entries: Vec<_> = results.traffic_groups[0]
@@ -3088,7 +3098,7 @@ mod raw_record_tests {
                     + r#""bytes_sent":24,"bytes_received":16}"#,
                 r#"{"thread_id":1,"connection_id":0,"local_addr":null,"#.to_owned()
                     + r#""window_bytes_sent":100,"window_bytes_received":50,"#
-                    + r#""bytes_sent":300,"bytes_received":200}"#,
+                    + r#""bytes_sent":300,"bytes_received":200,"stalled":true}"#,
             ]
         );
         let json = serde_json::to_value(&results).unwrap();

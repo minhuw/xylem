@@ -696,6 +696,23 @@ application bytes it moved:
 IP is the unspecified address it is bound to, `0.0.0.0` or `::`; its port is
 the source port the server sees.
 
+`"stalled": true` marks a connection that stood still when the drain ended. A
+request was under way on it, but for a second or longer no byte had moved in
+either direction:
+
+- since the start of the measurement window, for a request sent during the
+  warmup. The connection carried none of the measured load, and no request
+  count shows it, as warmup requests are in none.
+- since the end of the window, for a closed loop's request that was not yet
+  written in full, which counts in `unsent`.
+
+The field is absent for every other connection, also for one whose measured
+request got no response, which counts in `timed_out`. A stalled connection
+makes the run invalid (see
+[stalled connections](./thresholds.md#stalled-connections)). A request from the
+warmup that is answered only during the drain does not mark its connection; its
+`window_bytes_received` of 0 tells.
+
 `bytes_sent` sums the bytes the transport accepted from the connection's
 writes (not the bytes offered to it), and `bytes_received` the bytes its reads
 returned, from connect to close: setup, warmup, the drain and the idle hold
@@ -711,8 +728,9 @@ setup has `lost_connections`: how many, and their distinct errors, the first 8,
 each with the connections it ended (see
 [lost connections](./thresholds.md#lost-connections)). The field is absent
 when the group lost none. A group that recorded no request in the window is
-left out of `traffic_groups`, unless it lost connections: then its entry is
-there with zero counts, also if every connection ended during the warmup.
+left out of `traffic_groups`, unless it lost connections or has stalled ones:
+then its entry is there with zero counts, also if every connection ended during
+the warmup.
 
 ```json
 "lost_connections": {

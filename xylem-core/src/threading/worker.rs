@@ -405,6 +405,9 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     /// Reused buffer for the samples of responses that waited for their TX
     /// timestamps
     deferred: Vec<DeferredSample>,
+    /// When the measurement window opened (a `timing::time_ns` value), with
+    /// the connections' byte counts at its start
+    window_opened_ns: Option<u64>,
     /// When the measurement window closed (a `timing::time_ns` value), just
     /// before [`StatsRecorder::end_measurement`]: responses received from
     /// then on were drained
@@ -583,6 +586,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             responses: ReadBatch::new(),
             sent: Vec::new(),
             deferred: Vec::new(),
+            window_opened_ns: None,
             window_closed_ns: None,
             ntcp_window: None,
             rdma_window: None,
@@ -971,6 +975,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.max_pending_depth = self.pool.max_current_pending_count();
         // Where the stats' window starts: after warmup, before the first
         // measured send
+        self.window_opened_ns = Some(t1);
         self.pool.snapshot_window_start();
         // Brackets the load loop: read before its first measured send
         #[cfg(target_os = "linux")]
@@ -2648,7 +2653,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// pending or waiting or `drain_timeout` passes. Sends nothing.
     /// Measurement requests still pending then are counted as timed out,
     /// without a latency, and those the transport never took in full, a
-    /// closed loop's, as unsent.
+    /// closed loop's, as unsent. Connections that stand still are marked
+    /// (see [`ConnectionReport::stalled`]).
     fn drain_responses(&mut self) -> Result<()> {
         // Never wait on an unsent in-flight reconnect during post-window drain;
         // pending responses and DrainingForReconnect TX timestamps still drain.
@@ -2683,7 +2689,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         }
 
         let (mut timed_out, mut unsent) = (0, 0);
-        for left in self.pool.give_up_unfinished() {
+        let window_ns = self.window_opened_ns.zip(self.window_closed_ns);
+        for left in self.pool.give_up_unfinished(timing::time_ns(), window_ns) {
             if left.unanswered > 0 {
                 self.stats.record_timed_out(left.group_id, left.connection_id, left.unanswered);
                 timed_out += left.unanswered;
@@ -2728,6 +2735,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             local_addr = ?left.local_addr,
             pending = left.unanswered,
             unsent = (left.unsent > 0).then_some(left.unsent),
+            unmeasured = (left.unmeasured > 0).then_some(left.unmeasured),
+            stalled = left.stalled.then_some(true),
             state = info.map(|info| info.state.unwrap_or("unknown")),
             unacked = info.map(|info| info.unacked),
             total_retrans = info.map(|info| info.total_retrans),
@@ -4310,6 +4319,20 @@ mod tests {
         assert_eq!(lost(&worker).0, 1);
     }
 
+    /// Queue a reply to the last request sent on `connection`
+    fn reply_to_last(io: &std::sync::Mutex<FakeIo>, connection: usize) {
+        let mut io = io.lock().unwrap();
+        let last = io.sent_on.iter().rposition(|&id| id == connection).unwrap();
+        let reply = io.sent[last][..8].to_vec();
+        io.responses.push_back(Ok(reply));
+        io.response_ids.push(connection);
+    }
+
+    /// Whether each connection of `worker` stood still, by connection ID
+    fn stalled(worker: &Worker<FakeGroup, FakeProtocol>) -> Vec<bool> {
+        worker.connection_reports().iter().map(|report| report.stalled).collect()
+    }
+
     /// A closed-loop worker with one connection whose peer answers two
     /// requests, then takes half of the third and nothing more
     fn half_written_worker(factory: &FakeFactory) -> Worker<FakeGroup, FakeProtocol> {
@@ -4334,6 +4357,84 @@ mod tests {
         assert_eq!((counts.sent, counts.completed), (2, 2));
         assert_eq!((counts.unsent, counts.timed_out, counts.failed), (1, 0, 0));
         assert_eq!(worker.write_blocked_sends(), 1);
+        // Nothing moved for the whole drain of a second
+        assert_eq!(stalled(&worker), [true]);
+    }
+
+    /// A request that is not written in full after the drain is unsent, but
+    /// its connection only stalled if nothing moved, for long enough
+    #[test]
+    fn a_half_written_request_that_moves_or_waited_briefly_stalls_no_connection() {
+        let _clock = timing::test_clock::TestClock::start();
+        for moves in [true, false] {
+            let factory = FakeFactory::default();
+            let mut worker = half_written_worker(&factory);
+            if moves {
+                // A part of a reply arrives in the drain
+                let io = Arc::clone(&factory.0);
+                let hook = MeasurementHook::new(
+                    1,
+                    || Ok(()),
+                    move || io.lock().unwrap().responses.push_back(Ok(vec![0; 3])),
+                );
+                worker.set_measurement_hook(Some(Arc::new(hook)));
+            } else {
+                worker.config.drain_timeout = Duration::from_millis(900);
+            }
+            worker.run_at(timing::time_ns()).unwrap();
+            assert_eq!(worker.stats.request_counts_global().unsent, 1);
+            assert_eq!(stalled(&worker), [false], "moves: {moves}");
+        }
+    }
+
+    /// Run a closed loop on two connections with a warmup: connection 0 is
+    /// answered in the warmup, in the window and in the drain, connection 1
+    /// never. Returns which stalled.
+    fn run_with_a_silent_connection(duration: Duration, drain_timeout: Duration) -> Vec<bool> {
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
+        let mut worker = two_connection_worker(&factory);
+        worker.config.duration = duration;
+        worker.config.drain_timeout = drain_timeout;
+        worker.set_warmup(Duration::from_millis(50));
+        let (start, end) = (Arc::clone(&factory.0), Arc::clone(&factory.0));
+        let hook = MeasurementHook::new(
+            1,
+            move || {
+                reply_to_last(&start, 0);
+                Ok(())
+            },
+            move || reply_to_last(&end, 0),
+        );
+        worker.set_measurement_hook(Some(Arc::new(hook)));
+        worker.run_at(timing::time_ns()).unwrap();
+        assert_eq!(factory.0.lock().unwrap().sent_on, [0, 1, 0, 0]);
+        // No count tells about connection 1
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.completed), (1, 1));
+        assert_eq!((counts.unsent, counts.timed_out, counts.failed), (0, 0, 0));
+        stalled(&worker)
+    }
+
+    #[test]
+    fn a_connection_silent_since_the_warmup_is_stalled() {
+        let _clock = timing::test_clock::TestClock::start();
+        let ms = Duration::from_millis;
+        assert_eq!(run_with_a_silent_connection(ms(100), ms(950)), [false, true]);
+        // Less than a second in all may be a slow answer
+        assert_eq!(run_with_a_silent_connection(ms(100), ms(850)), [false, false]);
+    }
+
+    #[test]
+    fn a_measured_request_without_a_response_is_timed_out_and_stalls_no_connection() {
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+        worker.config.drain_timeout = Duration::from_secs(2);
+        worker.run_at(timing::time_ns()).unwrap();
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.timed_out, counts.unsent), (1, 1, 0));
+        assert_eq!(stalled(&worker), [false]);
     }
 
     #[test]
@@ -4354,6 +4455,7 @@ mod tests {
         assert_eq!((counts.sent, counts.completed), (3, 3));
         assert_eq!((counts.unsent, counts.timed_out, counts.failed), (0, 0, 0));
         assert_eq!(worker.write_blocked_sends(), 1);
+        assert_eq!(stalled(&worker), [false]);
     }
 
     #[test]

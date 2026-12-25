@@ -213,7 +213,8 @@ A threshold fails when the run has no value for it, and its `observed` is
   `null` or zero, even if `sample_count` is positive;
 - a `rate` when nothing was sent;
 - a traffic group that recorded no requests, which is not in the results
-  unless it [lost connections](#lost-connections).
+  unless it has [lost](#lost-connections) or [stalled](#stalled-connections)
+  connections.
 
 These rules apply to summary aggregations and full field paths. JSON uses a
 numeric zero placeholder for the mean when no latency was recorded, and for
@@ -236,14 +237,15 @@ A rate-driven traffic policy (every policy except `closed-loop`) gives each
 request an intended send time. Two checks compare each rate-driven traffic
 group's [request accounting](./output-formats.md#request-accounting) with that
 schedule, a third checks that a group with kernel or hardware
-[timestamps](configuration/transport.md#timestamps) measured with them, and a
-fourth that every group kept its connections:
+[timestamps](configuration/transport.md#timestamps) measured with them, and two
+that every group kept its connections and used them:
 
 | Check | Observed | Default limit |
 |---|---|---|
 | `unsent` | `unsent / (sent + unsent)`: intended sends that never went out | `max_unsent_ratio = 0.001` |
 | `late_sends` | `late_sends / sent`: sends more than 100 µs behind their intended time | `max_late_send_ratio = 0.01` |
 | `kernel_split` | `kernel_split_count / service_us.sample_count` of the [latency breakdown](./output-formats.md#latency-breakdown): completed requests with a kernel split | must be above 0 (fixed) |
+| `stalled_connections` | connections that stood still when the run ended | 0 (fixed) |
 | `lost_connections` | connections the peer ended after setup | 0 (fixed) |
 
 A closed-loop group is exempt from `unsent` and `late_sends`: it sends
@@ -263,8 +265,34 @@ and xylem logs a warning with the counts (also when the check is skipped).
 enabled = true                # false: only "lost_connections" runs
 max_unsent_ratio = 0.001
 max_late_send_ratio = 0.01
-skip = ["late_sends"]         # leave out single checks: "unsent", "late_sends", "kernel_split"
+skip = ["late_sends"]         # leave out single checks: "unsent", "late_sends", "kernel_split",
+                              # "stalled_connections"
 ```
+
+### Stalled connections
+
+A server can stop serving a connection without ending it. If that happens
+during the warmup, the connection carries none of the measured load, and a
+closed loop simply runs on the others: no request is late, unsent or timed
+out. The `stalled_connections` check fails for such a connection, and for one
+on which a closed loop's request was never written in full. It applies to
+every traffic group, and appears in the results only when it fails.
+
+A run normally ends with requests under way, so a connection only counts as
+stalled if a request was under way when the drain ended, `requests.timed_out`
+does not count it, and no byte had moved in either direction since the start of
+the window (for a request from the warmup) or since its end (for one not
+written in full), and for at least 1 s. That is the default
+`experiment.drain_timeout`: a measured request that gets no response for that
+long counts as timed out and fails the run by default too. With a shorter
+drain timeout, a request not written in full only counts as unsent. A response
+that takes longer than the window and the drain together stalls its connection
+too, since the connection then measured nothing. For such a server, use a longer
+window or drain timeout, or skip the check.
+
+`connection_addrs` in the results marks the connections with
+[`stalled`](./output-formats.md#latency-fields), and a WARN line for each says
+what is under way on it.
 
 ### Lost connections
 

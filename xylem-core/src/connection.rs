@@ -136,6 +136,15 @@ struct Opened {
 /// Entries older than this are cleaned up to prevent memory leaks from lost packets
 const TX_QUEUE_STALE_TIMEOUT_NS: u64 = 60_000_000_000;
 
+/// How long a connection with a request under way must have moved no byte in
+/// either direction to count as stalled (see [`ConnectionReport::stalled`])
+///
+/// It is the default drain timeout: a measurement request that is left without
+/// a response for that long counts as timed out, which fails a run by default,
+/// so a connection that stands still for no less is judged no harder. With a
+/// shorter drain timeout the time stays, as requests under way are normal then.
+pub const STALL_TIME: Duration = Duration::from_secs(1);
+
 /// Default for [`ConnectionPool::set_tx_timestamp_timeout`]
 pub const DEFAULT_TX_TIMESTAMP_TIMEOUT: Duration = Duration::from_millis(10);
 
@@ -404,6 +413,14 @@ pub struct ConnectionReport {
     /// before the drain (see [`crate::threading::Worker::run_at`]); `None`
     /// unless the run reached both
     pub window_bytes: Option<ConnectionBytes>,
+    /// Whether the connection stood still when the drain ended: a request was
+    /// under way that is not in the timed-out ones, but for [`STALL_TIME`] or
+    /// longer no byte had moved in either direction
+    /// - since the window's start, for a request from before it (of the
+    ///   warmup), so that the connection carried none of the measured load;
+    /// - since the window's end, for a closed loop's measurement request that
+    ///   the transport had not taken in full.
+    pub stalled: bool,
 }
 
 /// The measurement requests a connection had left when the run stopped
@@ -420,6 +437,11 @@ pub(crate) struct Unfinished {
     pub unsent: u64,
     /// Of `unsent`, those that hit transport write backpressure
     pub write_blocked: u64,
+    /// The other requests under way, which are in no count: those from before
+    /// the window, and an open loop's that were given up at its end
+    pub unmeasured: u64,
+    /// See [`ConnectionReport::stalled`]
+    pub stalled: bool,
 }
 
 /// Metadata for a request being queued onto a connection
@@ -652,6 +674,8 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     /// `bytes` as the measurement window started and ended
     window_start: Option<ConnectionBytes>,
     window_end: Option<ConnectionBytes>,
+    /// See [`ConnectionReport::stalled`]
+    stalled: bool,
     /// Number of queued requests with `expects_response == false`
     unsent_one_way: usize,
     /// On the pool's list of connections to write at its next flush
@@ -727,6 +751,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             bytes: ConnectionBytes::default(),
             window_start: None,
             window_end: None,
+            stalled: false,
             unsent_one_way: 0,
             staged: false,
             write_blocked: false,
@@ -3615,8 +3640,19 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// Stop measuring the requests still under way on the open connections,
     /// once the run waits for them no more, and return what each connection
     /// had left, by connection ID; those with nothing left are not listed
+    ///
+    /// `window_ns` is when the measurement window started and ended, if it
+    /// did. Its byte counts tell which connections are stalled.
     #[cold]
-    pub(crate) fn give_up_unfinished(&mut self) -> Vec<Unfinished> {
+    pub(crate) fn give_up_unfinished(
+        &mut self,
+        now_ns: u64,
+        window_ns: Option<(u64, u64)>,
+    ) -> Vec<Unfinished> {
+        let long_since =
+            |edge_ns: u64| u128::from(now_ns.saturating_sub(edge_ns)) >= STALL_TIME.as_nanos();
+        let (start_long_ago, end_long_ago) =
+            window_ns.map_or((false, false), |(start, end)| (long_since(start), long_since(end)));
         let mut unfinished = Vec::new();
         for &connection_id in &self.connection_ids {
             let Some(state) = self.connection_states.get_mut(&connection_id) else {
@@ -3624,7 +3660,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             };
             let unanswered = state.measured_pending_count() as u64;
             let (unsent, write_blocked) = state.abandon_unsent_with_write_blocked(true);
-            if unanswered > 0 || unsent > 0 {
+            let unmeasured = state.pending_count() as u64 - unanswered - unsent;
+            let silent_since = |edge: Option<ConnectionBytes>| edge == Some(state.bytes);
+            state.stalled = (unmeasured > 0 && start_long_ago && silent_since(state.window_start))
+                || (unsent > 0 && end_long_ago && silent_since(state.window_end));
+            if unanswered > 0 || unsent > 0 || state.stalled {
                 unfinished.push(Unfinished {
                     connection_id,
                     group_id: state.group_id,
@@ -3632,6 +3672,8 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                     unanswered,
                     unsent,
                     write_blocked,
+                    unmeasured,
+                    stalled: state.stalled,
                 });
             }
         }
@@ -3745,6 +3787,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                     .window_start
                     .zip(state.window_end)
                     .map(|(start, end)| end.since(start)),
+                stalled: state.stalled,
             })
             .collect();
         reports.sort_unstable_by_key(|report| report.connection_id);

@@ -569,7 +569,8 @@ skip = []
   the run invalid.
 - `validity.max_unsent_ratio` (number from 0 to 1, default 0.001)
 - `validity.max_late_send_ratio` (number from 0 to 1, default 0.01)
-- `validity.skip` (list of `"unsent"`, `"late_sends"`, default empty)
+- `validity.skip` (list of `"requests_sent"`, `"unsent"`, `"late_sends"`,
+  `"kernel_split"`, `"verification"`, `"stalled_connections"`, default empty)
 
 Other `[validity]` keys are rejected.
 

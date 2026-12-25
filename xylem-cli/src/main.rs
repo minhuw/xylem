@@ -1227,9 +1227,15 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             lost_connections.entry(group_id).or_default().merge(lost);
         }
     }
-    // A group whose connections all ended in the warm-up recorded nothing
+    // A group whose connections all ended or stalled in the warm-up recorded
+    // nothing
+    let stalled = local_addrs
+        .iter()
+        .flat_map(|(_, connections)| connections)
+        .filter(|connection| connection.stalled)
+        .map(|connection| connection.group_id);
     detailed_results.include_groups(
-        lost_connections.keys().copied(),
+        lost_connections.keys().copied().chain(stalled),
         &stats,
         &config.traffic_groups,
     );
