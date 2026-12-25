@@ -331,6 +331,31 @@ fn without_a_due_request_the_stream_and_its_byte_count_are_those_of_whole_messag
 }
 
 #[test]
+fn nothing_is_polled_or_read_between_two_pieces_of_one_message() {
+    let mut bench = Bench::new(None);
+    bench.pull(|_| Vec::new());
+    let polls = |bench: &Bench| bench.io().timeouts.len();
+    for piece in 0..PIECES {
+        let open = (0..2).any(|conn| parse(conn, &bench.stream(conn, usize::MAX)).1);
+        let before = polls(&bench);
+        bench.round();
+        assert_eq!(bench.writes(), 2 + piece + 1);
+        // A request may wait for an open message's end, so nothing puts it
+        // off; before each message, one poll takes what arrived
+        assert_eq!(polls(&bench) - before, usize::from(!open), "piece {piece}");
+    }
+    // An open message that the transport takes no more of is no reason not
+    // to poll: only a poll reports that it takes more
+    let mut bench = Bench::new(None);
+    bench.pull(|_| Vec::new());
+    bench.io().capacity = Some(DRIVEN_PIECE_BYTES / 2);
+    bench.round();
+    let before = polls(&bench);
+    bench.round();
+    assert_eq!(polls(&bench) - before, 1);
+}
+
+#[test]
 fn a_blocked_connection_gets_no_more_pieces_until_it_is_writable() {
     let mut bench = Bench::new(Some(0));
     // The transport takes one and a half pieces, all on connection 0
