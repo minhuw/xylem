@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::net::SocketAddr;
 use std::time::Duration;
-use xylem_common::{ConnectionRole, ErrorReply, FastHashMap, Parsed, Protocol};
+use xylem_common::{ConnectionRole, ErrorReply, FastHashMap, Parsed, Protocol, Rest};
 use xylem_transport::{
     Closer, ConnectionGroup, KernelTimestamp, RecvOutcome, SendProgress, Timestamp,
     TransportFactory, TxRange, TxTimestampInfo,
@@ -606,6 +606,14 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     /// Bytes queued to send; the transport took those before `out_head`
     out: Vec<u8>,
     out_head: usize,
+    /// What the protocol holds back of its driven bytes, as it last said
+    rest: Rest,
+    /// How many bytes at the end of `out` came after the last piece of a
+    /// message the protocol gives in pieces ([`Rest::OpenMessage`]): they
+    /// wait for its end. 0 without such a message.
+    held: usize,
+    /// On the pool's list of connections to ask for the next piece
+    owing: bool,
     /// Bytes ever queued, and ever taken by the transport: stream offsets
     queued_bytes: u64,
     sent_bytes: u64,
@@ -682,6 +690,9 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             control: false,
             out: Vec::new(),
             out_head: 0,
+            rest: Rest::Nothing,
+            held: 0,
+            owing: false,
             queued_bytes: 0,
             sent_bytes: 0,
             bytes: ConnectionBytes::default(),
@@ -777,6 +788,13 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         self.write_blocked = false;
         self.out.clear();
         self.out_head = 0;
+        // The rest of a message has no place on another socket
+        assert!(
+            self.rest == Rest::Nothing,
+            "connection {} is replaced while its protocol holds back {:?}",
+            self.connection_id,
+            self.rest
+        );
         self.queued_bytes = 0;
         self.sent_bytes = 0;
         self.requests.clear_queued();
@@ -823,7 +841,12 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
 
     /// Whether any bytes remain queued in the outbound buffer
     pub fn has_queued_writes(&self) -> bool {
-        !self.unsent_bytes().is_empty()
+        self.out_head < self.out.len()
+    }
+
+    /// What the protocol holds back of its driven bytes, as it last said
+    pub fn rest(&self) -> Rest {
+        self.rest
     }
 
     /// The picker reserved this connection's sole credit. Its preceding
@@ -902,9 +925,37 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
 
     /// Queue `data` after the bytes queued before it; `request` is the
     /// request it carries, if any
+    ///
+    /// While a message goes out in pieces, `data` waits for its end.
     fn queue(&mut self, data: &[u8], request: Option<QueueMeta<ReqId>>) {
         self.out.extend_from_slice(data);
+        if self.rest == Rest::OpenMessage {
+            self.held += data.len();
+        }
         self.queue_metadata(data.len(), request);
+    }
+
+    /// Put a piece of driven bytes before the bytes that wait for its
+    /// message's end; the transport took the first `accepted` of it already.
+    /// `rest` is what the protocol holds back after it.
+    fn queue_piece(&mut self, piece: &[u8], accepted: usize, rest: Rest) {
+        debug_assert!(accepted == 0 || self.ready_bytes().is_empty());
+        let before_held = self.queued_bytes - self.held as u64;
+        for request in self.requests.queued_mut().rev() {
+            if request.end <= before_held {
+                break;
+            }
+            request.end += piece.len() as u64;
+        }
+        self.queued_bytes += piece.len() as u64;
+        self.sent_bytes += accepted as u64;
+        self.bytes.sent += accepted as u64;
+        let at = self.out.len() - self.held;
+        self.out.splice(at..at, piece[accepted..].iter().copied());
+        self.rest = rest;
+        if rest != Rest::OpenMessage {
+            self.held = 0;
+        }
     }
 
     fn queue_metadata(&mut self, len: usize, request: Option<QueueMeta<ReqId>>) {
@@ -987,12 +1038,15 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         self.unsent_one_way = 0;
         self.out.clear();
         self.out_head = 0;
+        self.rest = Rest::Nothing;
+        self.held = 0;
         self.reconnect_state = ReconnectState::Connected;
     }
 
-    /// Queued bytes the transport has not taken
-    fn unsent_bytes(&self) -> &[u8] {
-        &self.out[self.out_head..]
+    /// Queued bytes the transport has not taken and may take now: not those
+    /// that wait for the end of a message that goes out in pieces
+    fn ready_bytes(&self) -> &[u8] {
+        &self.out[self.out_head..self.out.len() - self.held]
     }
 
     /// The transport took the next `progress.accepted` queued bytes: record
@@ -1691,6 +1745,9 @@ pub struct ConnectionPool<G: ConnectionGroup, ReqId: Eq + Hash + Clone> {
     next_deadline_ns: Option<u64>,
     /// Connections with bytes queued since the last flush, which writes them
     staged: Vec<StagedWrite>,
+    /// Connections whose protocol holds driven bytes back and that take
+    /// more, in the order to ask for them (see [`Self::next_owing`])
+    owing: VecDeque<usize>,
     /// Connections a flush could not write to, with the connection error,
     /// for the worker to close (see [`Self::take_write_failures`])
     write_failures: Vec<(usize, crate::Error)>,
@@ -1900,6 +1957,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             tx_timestamps: Vec::new(),
             next_deadline_ns: None,
             staged: Vec::new(),
+            owing: VecDeque::new(),
             write_failures: Vec::new(),
             sent: Vec::new(),
             preloading: false,
@@ -2485,7 +2543,10 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             .ok_or_else(|| crate::Error::Connection("Connection not found".to_string()))?;
         Self::write_state(&mut self.group, state, &mut self.next_deadline_ns, |sent| {
             self.sent.push(sent)
-        })
+        })?;
+        // It takes more again, so its next piece may come
+        Self::list_owing(&mut self.owing, state);
+        Ok(())
     }
 
     fn write_state(
@@ -2497,7 +2558,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         if state.closed {
             return Ok(());
         }
-        let data = state.unsent_bytes();
+        let data = state.ready_bytes();
         if !data.is_empty() {
             let progress = group.try_send(state.connection_id, data)?;
             let deadlines = state.deadlines.len();
@@ -2509,7 +2570,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                     Some(next_deadline_ns.map_or(deadline_ns, |next| next.min(deadline_ns)));
             }
         }
-        let blocked = !state.unsent_bytes().is_empty();
+        let blocked = !state.ready_bytes().is_empty();
         if blocked {
             state.mark_unsent_write_blocked();
         }
@@ -2560,7 +2621,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         }
         // The peer starts on a long round's first requests while the rest
         // are built
-        if !state.write_blocked && state.unsent_bytes().len() >= WRITE_BATCH_BYTES {
+        if !state.write_blocked && state.ready_bytes().len() >= WRITE_BATCH_BYTES {
             return self.write_queued(connection_id);
         }
         if !state.staged {
@@ -2729,6 +2790,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// later. With nothing queued, the transport takes what it can of it at
     /// once, without a copy; the rest is queued for the connection to become
     /// writable (see [`Self::write_queued`]).
+    ///
+    /// # Panics
+    ///
+    /// While a message goes out on the connection in pieces
+    /// ([`Self::send_piece`]): the data would land inside it.
     pub fn send_driven(&mut self, connection_id: usize, data: &[u8]) -> Result<()> {
         let state = self
             .connection_states
@@ -2737,7 +2803,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         if state.closed {
             return Err(crate::Error::Connection("Connection closed".to_string()));
         }
-        if !state.unsent_bytes().is_empty() {
+        assert!(
+            state.rest != Rest::OpenMessage,
+            "driven bytes for connection {connection_id} would land inside a message"
+        );
+        if !state.ready_bytes().is_empty() {
             return self.queue(connection_id, data, None);
         }
         // The transport counts these bytes in its TX ranges too, so later
@@ -2753,6 +2823,102 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             self.group.set_write_interest(connection_id, true)?;
         }
         Ok(())
+    }
+
+    /// Send a piece of the driven bytes a protocol gave when it had room for
+    /// them (see [`xylem_common::Outbox::room`]); it holds back `rest`
+    ///
+    /// Like [`Self::send_driven`], but the piece may go on with a message or
+    /// leave one open. Requests queued while one is open wait for its end,
+    /// and go out with its last piece.
+    ///
+    /// # Panics
+    ///
+    /// If the protocol gave nothing though it said it holds something back:
+    /// asking again would never end, or leave its message open.
+    pub fn send_piece(&mut self, connection_id: usize, piece: &[u8], rest: Rest) -> Result<()> {
+        let state = self
+            .connection_states
+            .get_mut(&connection_id)
+            .ok_or_else(|| crate::Error::Connection("Connection not found".to_string()))?;
+        if state.closed {
+            return Err(crate::Error::Connection("Connection closed".to_string()));
+        }
+        assert!(
+            !piece.is_empty() || (state.rest != Rest::OpenMessage && rest == Rest::Nothing),
+            "the protocol gave nothing for connection {connection_id} with room for a piece: it \
+             held back {:?}, and now {rest:?}",
+            state.rest
+        );
+        let accepted = if piece.is_empty() || !state.ready_bytes().is_empty() {
+            0
+        } else {
+            self.group.try_send(connection_id, piece)?.accepted
+        };
+        state.queue_piece(piece, accepted, rest);
+        if !state.write_blocked && !state.ready_bytes().is_empty() {
+            // What the transport did not take, or the requests that waited
+            return self.write_queued(connection_id);
+        }
+        Self::list_owing(&mut self.owing, state);
+        Ok(())
+    }
+
+    /// The protocol holds back `rest` for `connection_id` after a read: ask
+    /// for it once it is the connection's turn (see [`Self::next_owing`])
+    ///
+    /// # Panics
+    ///
+    /// If a message was open and is not now: no piece ended it.
+    pub(crate) fn hold_back(&mut self, connection_id: usize, rest: Rest) {
+        let Some(state) = self.connection_states.get_mut(&connection_id) else {
+            return;
+        };
+        assert!(
+            (state.rest == Rest::OpenMessage) == (rest == Rest::OpenMessage),
+            "the protocol held back {:?} for connection {connection_id}, and without a piece in \
+             between {rest:?}",
+            state.rest
+        );
+        state.rest = rest;
+        Self::list_owing(&mut self.owing, state);
+    }
+
+    /// Put a connection that takes more bytes and whose protocol holds some
+    /// back on the list to ask for them: first with a message open, which a
+    /// request may wait for, else last
+    fn list_owing(owing: &mut VecDeque<usize>, state: &mut ConnectionState<ReqId>) {
+        if state.rest == Rest::Nothing || state.write_blocked || state.owing || state.closed {
+            return;
+        }
+        state.owing = true;
+        match state.rest {
+            Rest::OpenMessage => owing.push_front(state.connection_id),
+            _ => owing.push_back(state.connection_id),
+        }
+    }
+
+    /// Whether a protocol may have driven bytes to send without a read
+    #[inline]
+    pub(crate) fn has_owing(&self) -> bool {
+        !self.owing.is_empty()
+    }
+
+    /// Take the next connection whose protocol to ask for a piece, with its
+    /// group and whether a message is open on it; [`Self::send_piece`] lists
+    /// it again if there is more
+    pub(crate) fn next_owing(&mut self) -> Option<(usize, usize, bool)> {
+        while let Some(id) = self.owing.pop_front() {
+            let Some(state) = self.connection_states.get_mut(&id) else {
+                continue;
+            };
+            state.owing = false;
+            // A blocked one is listed again once it takes more
+            if !state.closed && !state.write_blocked && state.rest != Rest::Nothing {
+                return Some((id, state.group_id, state.rest == Rest::OpenMessage));
+            }
+        }
+        None
     }
 
     /// Queue a connection setup request (a handshake, AUTH, ...)

@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use xylem_common::{ConnectionRole, FastHashMap, Outbox, Parsed, Protocol};
+use xylem_common::{ConnectionRole, FastHashMap, Outbox, Parsed, Protocol, Rest};
 use xylem_transport::{
     Closer, ConnectionGroup, NicCount, NicRxDrops, NtcpCounters, RdmaCounters, TransportFactory,
 };
@@ -111,6 +111,11 @@ pub const ABORT_POLL: Duration = Duration::from_millis(100);
 
 /// Requests a parse failure's log names among those sent longest ago
 const LOGGED_OLDEST: usize = 8;
+
+/// Most bytes of protocols' large driven messages (an NVMe/TCP H2CData PDU,
+/// ...) sent between two looks for due requests, headers aside: a request
+/// that falls due while a thread sends many of them waits for this much
+const DRIVEN_PIECE_BYTES: usize = 32 * 1024;
 
 /// Where a worker that preloads (see [`Protocol::preload_pending`]) waits
 /// until it may measure
@@ -1051,6 +1056,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 break Err(error);
             }
             if self.ready_ids.is_empty()
+                && !self.pool.has_owing()
                 && !self.pool.has_ready(now_ns)
                 && self
                     .pool
@@ -1267,9 +1273,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             && !self.protocols.is_empty()
             && self.protocols.values().all(Protocol::is_done)
             && self.pool.connection_ids().iter().all(|&id| {
-                self.pool
-                    .get_state(id)
-                    .is_none_or(|s| s.pending_count() == 0 && !s.has_queued_writes())
+                self.pool.get_state(id).is_none_or(|s| {
+                    s.pending_count() == 0 && !s.has_queued_writes() && s.rest() == Rest::Nothing
+                })
             })
     }
 
@@ -1813,7 +1819,15 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     }
 
     /// Process responses from all connections
+    ///
+    /// Then sends the next piece of the driven bytes that protocols hold back
+    /// (see [`Self::send_pieces`]); while there are any, it does not wait.
     fn process_responses(&mut self, timeout: Duration) -> Result<()> {
+        let timeout = if self.pool.has_owing() {
+            Duration::ZERO
+        } else {
+            timeout
+        };
         let snapshot = self.pool.poll_snapshot(timeout, &mut self.ready_ids)?;
 
         // Poll for TX timestamps from error queue (non-blocking)
@@ -1945,7 +1959,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
 
             // What the parsed data made the protocol send or unblock
-            match self.drain_outbox(connection_id, group_id) {
+            match self.drain_outbox(connection_id, group_id, 0) {
                 Ok(sent) => driven_sends |= sent,
                 Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
                     self.close_failed(connection_id, group_id, e)?;
@@ -1993,6 +2007,10 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         }
         if !saw_live {
             self.ready_ids.clear();
+        }
+        if self.pool.has_owing() {
+            driven_sends |= self.send_pieces()?;
+            self.last_io_ns = now_ns;
         }
         // Driven sends answer the peer at once, like the first send of a round
         if driven_sends {
@@ -2221,23 +2239,37 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// transport does not take now waits in the connection's send queue for
     /// the connection to become writable, while reads go on. Returns whether
     /// it sent any; on a load connection they count as sent bytes.
-    fn drain_outbox(&mut self, connection_id: usize, group_id: usize) -> Result<bool> {
+    ///
+    /// After a read, `room` is 0: a protocol that gives large messages in
+    /// pieces only says what it holds back, for [`Self::send_pieces`].
+    fn drain_outbox(&mut self, connection_id: usize, group_id: usize, room: usize) -> Result<bool> {
+        self.outbox.room = room;
         let protocol = self.protocols.get_mut(&group_id).expect("Protocol not found for group_id");
         protocol.drain_outbox(connection_id, &mut self.outbox);
-        if self.outbox.is_empty() {
+        if room == 0 && self.outbox.is_empty() {
             return Ok(false);
         }
         let protocol = self.protocols.get(&group_id).expect("Protocol not found for group_id");
         for woken in self.outbox.wake.drain(..) {
             self.pool.try_schedule_connection(woken, protocol);
         }
-        if self.outbox.data.is_empty() {
-            return Ok(false);
-        }
-        let sent = self.pool.send_driven(connection_id, &self.outbox.data);
+        let rest = std::mem::take(&mut self.outbox.rest);
         let len = self.outbox.data.len();
+        let sent = if room > 0 {
+            self.pool.send_piece(connection_id, &self.outbox.data, rest)
+        } else if len > 0 {
+            self.pool.send_driven(connection_id, &self.outbox.data)
+        } else {
+            Ok(())
+        };
         self.outbox.data.clear();
         sent?;
+        if room == 0 && rest != Rest::Nothing {
+            self.pool.hold_back(connection_id, rest);
+        }
+        if len == 0 {
+            return Ok(false);
+        }
         // Before the measured run, nothing is recorded
         if !self.pool.is_preloading()
             && !self.in_warmup
@@ -2246,6 +2278,36 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             self.stats.record_tx_bytes(group_id, connection_id, len);
         }
         Ok(true)
+    }
+
+    /// Send up to [`DRIVEN_PIECE_BYTES`] of the driven bytes that protocols
+    /// hold back, and return whether it sent any
+    ///
+    /// The caller sends the requests that are due before it comes back, so
+    /// one that falls due waits for no more than that. A request on a
+    /// connection with a message open waits for the message's end, so a
+    /// connection's open message goes before other connections' bytes, and
+    /// nothing follows its last piece before the caller looked again.
+    fn send_pieces(&mut self) -> Result<bool> {
+        let mut room = DRIVEN_PIECE_BYTES;
+        let mut sent = false;
+        while room > 0 {
+            let Some((connection_id, group_id, was_open)) = self.pool.next_owing() else {
+                break;
+            };
+            match self.drain_outbox(connection_id, group_id, room) {
+                Ok(piece) => sent |= piece,
+                Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
+                    self.close_failed(connection_id, group_id, e)?;
+                }
+                Err(e) => return Err(e),
+            }
+            room = self.outbox.room;
+            if was_open {
+                break;
+            }
+        }
+        Ok(sent)
     }
 
     /// Time out the requests whose request timeout passed by `now_ns`, count
@@ -2553,12 +2615,14 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 .into_iter()
                 .flatten()
                 .fold(wait_ns, |wait_ns, next| wait_ns.min(next.saturating_sub(now_ns)));
+            // A piece sent may have been the last thing to wait for, too
+            let owing = self.pool.has_owing();
             self.process_responses(self.busy_poll_timeout(Duration::from_nanos(wait_ns), now_ns))?;
             let ready = !self.ready_ids.is_empty();
             if ready {
                 self.last_io_ns = now_ns;
             }
-            if self.expire_requests(timing::time_ns())? || ready {
+            if self.expire_requests(timing::time_ns())? || ready || owing {
                 pending = self.has_pending();
             }
         }
@@ -2617,11 +2681,14 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         Ok(())
     }
 
+    /// Whether a connection waits for a response, or its protocol holds
+    /// driven bytes back, even if the connection takes none now
     fn has_pending(&self) -> bool {
-        self.pool
-            .connection_ids()
-            .iter()
-            .any(|&id| self.pool.get_state(id).is_some_and(|state| state.pending_count() > 0))
+        self.pool.connection_ids().iter().any(|&id| {
+            self.pool
+                .get_state(id)
+                .is_some_and(|state| state.pending_count() > 0 || state.rest() != Rest::Nothing)
+        })
     }
 
     /// Get the stats collector
@@ -2814,6 +2881,9 @@ fn connection_roles<P: Protocol>(
 
 #[cfg(test)]
 mod split_fuzz;
+
+#[cfg(test)]
+mod piece_tests;
 
 #[cfg(test)]
 mod tests {

@@ -4,7 +4,7 @@
 //! for latency measurement.
 
 pub use xylem_common::{
-    ConnectionRole, ErrorReply, Outbox, Parsed, Protocol, Request, RequestMeta,
+    ConnectionRole, ErrorReply, Outbox, Parsed, Protocol, Request, RequestMeta, Rest,
 };
 
 pub mod clickhouse;
