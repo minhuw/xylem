@@ -196,6 +196,25 @@ resp = 3
 
 These commands are connection setup, not part of the operation mix. See [Redis connection setup](../protocols/redis.md#connection-setup-auth-select-and-hello).
 
+## Gradual Start
+
+A rate-driven group sends at its full rate from the start of the warm-up, on all its connections at once. A server that drops packets or builds up a queue in that moment may still be recovering when the measurement window starts. To load it gradually instead, a `poisson` group can start at a lower rate and reach its full rate during the warm-up, with arrivals that stay Poisson:
+
+```toml
+[experiment]
+name = "gradual-start"
+duration = "30s"
+warmup = "4s"
+seed = 42
+
+[traffic_groups.traffic_policy]
+type = "poisson"
+rate = 20000.0
+warmup_ramp = { start_rate = 1000.0, duration = "2s" }
+```
+
+The ramp must end within `experiment.warmup`. Let some seconds at the full rate follow it, as here, so that the window measures a settled load; whether a ramp makes a difference for a given server has to be measured. With a seed, the measurement window has the same intended send times as without the ramp. See [warm-up ramp](../../reference/schema.md#warm-up-ramp).
+
 ## Complete Example
 
 Here's a complete traffic group configuration for a session store workload:

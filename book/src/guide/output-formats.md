@@ -121,6 +121,9 @@ These readings do not imply synchronization between guest and host clocks.
 Both fields are omitted if no interval was recorded or any worker's samples
 are missing, reversed, or above `2^53 - 1`.
 
+`experiment.warmup_secs` is the profile's `experiment.warmup` in seconds, `0.0`
+without one.
+
 `experiment.busy_poll_us` is the profile's busy-poll budget in microseconds,
 or `null` when the worker threads did not busy-poll (see
 [busy polling](../reference/schema.md#busy-polling)).
@@ -171,6 +174,11 @@ connections share one schedule: an arrival that waits for an idle connection
 counts in `late_sends`, and `unsent` counts the thread's schedule, not each
 connection's. Each entry of `traffic_groups` reports its mode in `dispatch`:
 `"connection"` or `"group"`.
+
+A group with a [warm-up ramp](../reference/schema.md#warm-up-ramp) also has
+`warmup_ramp`, with the ramp's `start_rate` in requests per second and its
+`duration_secs`. The field is absent without one. `policy` names the full rate,
+which the whole measurement window runs at.
 
 After a run, `sent = completed + timed_out + failed`. On a valid run, a timeout
 threshold failure yields `thresholds_failed` and exit 2 after xylem writes the

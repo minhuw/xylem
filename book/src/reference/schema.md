@@ -44,6 +44,10 @@ seed = 42
   derived seed. Without a seed, both come from OS entropy. Earlier versions
   gave every thread this seed itself, so a given seed now generates different
   keys than it did there.
+- `warmup` (string, default `"0s"`): how long to send load before the
+  measurement window starts. Its requests are excluded from every statistic.
+  The load runs at its full rate from the start, unless a `poisson` group has
+  a [warm-up ramp](#warm-up-ramp).
 - `drain_timeout` (string, default `"1s"`): after the measurement window, how
   long to wait for responses that are still pending. Nothing is sent during the
   drain. Requests still pending when it ends count as `timed_out`; see
@@ -311,6 +315,8 @@ Setup requests are not measured, counted or dumped, and an error reply to one fa
 - `dispatch` (string, rate-driven policies only): how the arrivals reach the
   connections, `"connection"` (default) or `"group"`; see
   [group dispatch](#group-dispatch)
+- `warmup_ramp` (table, `poisson` only): start below `rate` and reach it during
+  the warm-up; see [warm-up ramp](#warm-up-ramp)
 
 Every policy except `closed-loop` is rate-driven, including `adaptive` and the
 time-varying `sinusoidal`, `ramp`, `spike` and `sawtooth` patterns. Each
@@ -394,6 +400,45 @@ type = "poisson"
 rate = 20000.0
 dispatch = "group"  # one arrival process per thread, sent on idle connections
 ```
+
+#### Warm-up ramp
+
+With `warmup_ramp`, a `poisson` group starts at `start_rate` and rises
+linearly to `rate` during the warm-up:
+
+```toml
+[experiment]
+name = "gradual-start"
+duration = "30s"
+warmup = "4s"
+
+[traffic_groups.traffic_policy]
+type = "poisson"
+rate = 20000.0
+warmup_ramp = { start_rate = 1000.0, duration = "2s" }
+```
+
+- `start_rate` (float, required): requests per second of the whole group at the
+  start of the warm-up, from 0 to `rate`
+- `duration` (string, required): time from the start of the warm-up until the
+  full rate, more than zero and at most `experiment.warmup`, so a ramp never
+  reaches into the measurement window. Leave some seconds of warm-up after it;
+  see [what the ramp is for](../guide/configuration/workload.md#gradual-start).
+
+The arrivals stay Poisson during the ramp. Each schedule is sampled at its full
+rate, and an arrival a time `t` into the ramp is dropped with probability
+`(1 - start_rate/rate)·(1 - t/duration)`, which leaves a Poisson process at the
+ramp's rate. After the ramp nothing is dropped. What is dropped is drawn from a
+seed of its own, derived from `experiment.seed`, so with a seed the intended
+send times after the ramp are those of the same profile without `warmup_ramp`,
+arrival for arrival; without one, they have the same distribution. A connection
+that sets up again after a reconnect (`max_requests_per_connection`) restarts
+its schedule and is the exception. Keys, sizes and operations are drawn per
+request sent, so an arrival may carry another request than without the ramp.
+
+Under group dispatch, each thread's schedule has the ramp instead of each
+connection's. The results keep the full rate in the group's `policy` and record
+the ramp in its [`warmup_ramp`](../guide/output-formats.md#request-accounting).
 
 ### Sampling Policy
 
