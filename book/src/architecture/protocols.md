@@ -98,10 +98,16 @@ pub trait Protocol: Send {
   acknowledgement); the worker sends them before the connection's next
   request, counts them as sent bytes, and gives them no latency. Bytes the
   socket does not take at once wait in the connection's send queue until it
-  is writable, ahead of later requests, while the worker keeps reading. In
-  `Outbox::wake` it names connections that data on this one unblocked, such
-  as I/O queues waiting for their admin queue; the worker reschedules just
-  those.
+  is writable, ahead of later requests, while the worker keeps reading. A
+  protocol whose driven messages are large gives them in pieces of at most
+  `Outbox::room` and says in `Outbox::rest` what it holds back. The worker
+  sends the requests that are due between two pieces, and takes none while
+  the socket is full. If a message is open (`Rest::OpenMessage`), nothing
+  else goes out on its connection before it is complete, neither a request
+  nor other driven bytes; a request that fell due meanwhile follows it
+  directly. In `Outbox::wake` it names connections that data on this one
+  unblocked, such as I/O queues waiting for their admin queue; the worker
+  reschedules just those.
 - `name` returns the protocol name, and `reset` clears per-connection state.
 
 The core engine decides when to send; the protocol decides what to send. The

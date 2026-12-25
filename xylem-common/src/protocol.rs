@@ -110,23 +110,58 @@ pub enum ConnectionRole {
 
 /// What a protocol asks the worker to do after it parsed received data; see
 /// [`Protocol::drain_outbox`]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Outbox {
     /// Bytes to send on the connection the data arrived on, in order, before
     /// its next request: an NVMe/TCP H2CData PDU answering an R2T, an HTTP/2
     /// SETTINGS acknowledgement or WINDOW_UPDATE, ... They are no requests:
     /// nothing waits for a reply to them and they carry no latency.
     pub data: Vec<u8>,
+    /// How many bytes the worker takes now: `usize::MAX`, the default, for
+    /// all there are, and 0 for none. A protocol whose messages are large
+    /// gives at most this many bytes of their payload (their headers may
+    /// come on top), subtracts them, and sets `rest`. One whose driven bytes
+    /// are few may ignore both and give them all.
+    pub room: usize,
+    /// What the protocol holds back for this connection after `data`
+    pub rest: Rest,
     /// Connections of the same traffic group whose [`Protocol::can_send`] may
     /// have turned true because of the parsed data, such as I/O queues whose
     /// admin queue just connected. The worker reschedules them.
     pub wake: Vec<usize>,
 }
 
+impl Default for Outbox {
+    fn default() -> Self {
+        Self {
+            data: Vec::new(),
+            room: usize::MAX,
+            rest: Rest::Nothing,
+            wake: Vec::new(),
+        }
+    }
+}
+
+/// What a protocol holds back of a connection's driven bytes; see
+/// [`Outbox::rest`]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Rest {
+    /// Nothing: it has given all it can give now
+    #[default]
+    Nothing,
+    /// Whole messages. What it has given ends where a message ends, so a
+    /// request may go out before the next one.
+    WholeMessages,
+    /// The rest of a message it has given a part of. Nothing else may go out
+    /// on the connection before that message is complete: no request, and no
+    /// other driven bytes.
+    OpenMessage,
+}
+
 impl Outbox {
     /// Whether the protocol asked for nothing
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty() && self.wake.is_empty()
+        self.data.is_empty() && self.wake.is_empty() && self.rest == Rest::Nothing
     }
 }
 
@@ -338,6 +373,26 @@ pub trait Protocol: Send {
     /// [`Outbox::data`] on `conn_id` through the transport before any further
     /// request, and reschedules the connections in [`Outbox::wake`]. The
     /// bytes count as sent bytes on a load connection, never as a request.
+    ///
+    /// # Large messages
+    ///
+    /// Handing over a large message takes time in which requests on other
+    /// connections fall due. A protocol may therefore give its driven bytes
+    /// in pieces of at most [`Outbox::room`], and say in [`Outbox::rest`]
+    /// what it holds back. The worker sends the requests that are due, then
+    /// calls again for the next piece, without another read. While the
+    /// connection takes no more bytes, it leaves no room; it goes on once
+    /// the connection is writable.
+    ///
+    /// - With room, a protocol that holds something back gives at least one
+    ///   byte.
+    /// - After [`Rest::OpenMessage`], the next bytes it gives are the rest of
+    ///   that message, whatever it parsed since.
+    /// - The worker sends nothing on the connection between two pieces of one
+    ///   message. A request that falls due there goes out right after the
+    ///   message, before the next one.
+    /// - A connection must not be replaced (`max_requests_per_connection`)
+    ///   while the protocol holds something back for it: that panics.
     ///
     /// Default implementation leaves `outbox` empty.
     fn drain_outbox(&mut self, _conn_id: usize, _outbox: &mut Outbox) {}

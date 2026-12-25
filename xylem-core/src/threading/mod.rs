@@ -19,7 +19,7 @@ pub use affinity::{
 };
 pub use failure::{FailureSource, LostConnections, WorkerFailure};
 pub use worker::{Worker, WorkerConfig, DEFAULT_DRAIN_TIMEOUT, DEFAULT_SETUP_TIMEOUT};
-pub use xylem_common::{ConnectionRole, ErrorReply, Outbox, Parsed, Protocol, RequestMeta};
+pub use xylem_common::{ConnectionRole, ErrorReply, Outbox, Parsed, Protocol, RequestMeta, Rest};
 
 /// How long after the last thread reaches the start gate the run starts, so
 /// every thread is awake and spinning by then; the same for the measured run
