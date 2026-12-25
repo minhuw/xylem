@@ -803,6 +803,8 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         memory_bytes: usize,
     ) -> Result<Self> {
         config.tcp.connection.timebase.units_per_second = UNITS_PER_SECOND;
+        // Diagnosis only: ntcp's own minimum is 200 ms, as Linux's
+        config.tcp.connection.rto_min_us = 20_000;
         set_memory_cap(&mut config, &io, memory_bytes)?;
         let now = now_ticks();
         let secret = random_secret()?;
@@ -3269,6 +3271,8 @@ mod tests {
         let acked = group.transport_info(id).unwrap();
         assert_eq!(acked.state, Some("Established"));
         assert_eq!(acked.unacked, 0, "{acked:?}");
+        // Diagnosis only: the timer is below ntcp's own minimum of 200 ms
+        assert!((20_000..200_000).contains(&acked.rto_us), "{acked:?}");
         assert_eq!(acked.send_used, 0, "{acked:?}");
 
         group.close(id).unwrap();
