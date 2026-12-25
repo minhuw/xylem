@@ -459,6 +459,10 @@
           "format": "uint16",
           "maximum": 65535,
           "minimum": 1
+        },
+        "tcp_segmentation": {
+          "description": "TCP segmentation offload (TSO): ntcp hands the device TCP segments of\nup to 64 KiB, which the device splits into frames of the MTU, so the\nframes of one large write leave back to back. Off by default: ntcp\nthen hands over every frame by itself. xylem refuses to start on a\ndevice that does not offer it",
+          "type": "boolean"
         }
       },
       "additionalProperties": false,
@@ -547,6 +551,10 @@
           "format": "uint16",
           "maximum": 65535,
           "minimum": 2
+        },
+        "tcp_segmentation": {
+          "description": "TCP segmentation offload (TSO), as for backend \"dpdk\": off by default,\nand xylem refuses to start on a NIC that does not offer it",
+          "type": "boolean"
         }
       },
       "additionalProperties": false,

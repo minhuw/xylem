@@ -35,7 +35,10 @@
 //! unsupported), so no member reports any and the measurement window's
 //! receive-drop check has nothing to read: `start` logs that once.
 
-use super::{NicTxReader, NtcpBackend, NtcpConnectionGroup, UNITS_PER_SECOND};
+use super::{
+    check_port_segmentation, check_queue_segmentation, NicTxReader, NtcpBackend,
+    NtcpConnectionGroup, UNITS_PER_SECOND,
+};
 use crate::{Error, NicRxDrops, Result, TransportFactory};
 use ntcp_io::{DeviceCounters, PacketIo};
 use ntcp_io_mlx5::{Flow, HostedQueue, Port, PortConfig, QueueHandle};
@@ -46,6 +49,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+/// The profile's key for [`NtcpMlx5Config::tcp_segmentation`], for errors
+const TCP_SEGMENTATION: &str = "ntcp.mlx5.tcp_segmentation";
 
 /// Dynamic ARP entries of the port's shared table
 const NEIGHBOR_ENTRIES: usize = 64;
@@ -209,6 +215,9 @@ pub struct NtcpMlx5Config {
     /// Bytes of each RX buffer, at least the MTU plus 18 and a multiple of
     /// 64, or [`rx_buf_size`]'s for the MTU
     pub rx_buf_size: Option<u16>,
+    /// Hand the NIC TCP segments longer than a frame, for it to split (TSO);
+    /// [`NtcpMlx5Port::start`] fails if the NIC does not offer it
+    pub tcp_segmentation: bool,
     /// Queue `i` belongs to member `i`
     pub members: Vec<NtcpMlx5Member>,
 }
@@ -331,9 +340,9 @@ fn port_config(config: &NtcpMlx5Config) -> Result<PortConfig> {
     // Only the members' IPv4 traffic and ARP; the kernel keeps the rest
     port.isolate = true;
     // As the DPDK backend's port: one queue per member with its address
-    // steered to it, checksum offload, and neither TSO nor LRO
+    // steered to it, checksum offload, TSO only if asked for, and no LRO
     port.rss = false;
-    port.tcp_segmentation = false;
+    port.tcp_segmentation = config.tcp_segmentation;
     port.tcp_lro = false;
     port.checksum_offload = true;
     port.rx_timestamps = false;
@@ -372,6 +381,14 @@ impl NtcpMlx5Port {
         );
         let port = Port::start(port_config)
             .map_err(|e| io_error(&format!("start mlx5 port ntcp.mlx5.device {device:?}"), e))?;
+        if config.tcp_segmentation {
+            check_port_segmentation(
+                port.tcp_segmentation(),
+                TCP_SEGMENTATION,
+                &format!("mlx5 port {device}"),
+                "the NIC must support large sends (max_lso_cap) and checksum offload",
+            )?;
+        }
         let resolved = port.resolved_device();
         let netdev = &resolved.netdev_name;
         check_mtu(device, netdev, config.mtu, port.mtu(), resolved.mtu)?;
@@ -545,6 +562,9 @@ impl TransportFactory for NtcpMlx5Factory {
                 gateway: port.gateway,
             },
         };
+        if port.tcp_segmentation {
+            check_queue_segmentation(&config, &queue, TCP_SEGMENTATION)?;
+        }
         let queue_id = queue.queue();
         let mut group =
             NtcpConnectionGroup::with_shared_neighbors(config, queue, &self.port.neighbors)?;
@@ -610,6 +630,7 @@ mod tests {
             rx_buffers_per_queue: None,
             rx_desc: None,
             rx_buf_size: None,
+            tcp_segmentation: false,
             members: vec![NtcpMlx5Member {
                 local_ip: [10, 0, 0, 2].into(),
                 max_connections: 4,
@@ -629,6 +650,13 @@ mod tests {
             (config.rx_desc, config.rx_buffers_per_queue) = (Some(rx_desc), Some(buffers));
             assert!(port_config(&config).unwrap().validate().is_err(), "{rx_desc} {buffers}");
         }
+        // TSO only when asked for
+        (config.rx_desc, config.rx_buffers_per_queue) = (None, None);
+        assert!(!port_config(&config).unwrap().tcp_segmentation);
+        config.tcp_segmentation = true;
+        let port = port_config(&config).unwrap();
+        assert!(port.tcp_segmentation && !port.tcp_lro);
+        port.validate().unwrap();
     }
 
     #[test]
@@ -774,6 +802,7 @@ mod tests {
             rx_buffers_per_queue: Some(4096),
             rx_desc: None,
             rx_buf_size: None,
+            tcp_segmentation: false,
             members: members.clone(),
         })
         .unwrap();

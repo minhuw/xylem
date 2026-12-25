@@ -62,6 +62,7 @@ The DPDK backend drives one Ethernet port. Each worker thread that runs ntcp tra
 - **Privileges.** Run xylem as root (or with the capabilities DPDK needs for the device).
 - **Addresses.** ntcp's addresses must be unused on the network, and must not be the kernel's address on that device.
 - **The port takes the device's traffic.** The port is not isolated (on mlx5, an isolated port cannot read the NIC's clock, which NIC timestamps need), so while xylem runs, the kernel no longer receives the device's traffic. Keep management traffic on another interface.
+- **TCP segmentation offload (TSO).** Off by default: ntcp hands the device every frame by itself. With `dpdk.tcp_segmentation = true` ntcp hands it TCP segments of up to 64 KiB, which the device splits into frames of the MTU, so the frames of one large write leave back to back instead of between other connections' frames. See [TCP segmentation offload](#tcp-segmentation-offload).
 - **CPUs.** xylem pins worker thread N to CPU N, and attaches the thread's queue after pinning it. Unless `eal_args` name lcores, EAL's main lcore is the first CPU xylem may run on, and EAL starts no threads of its own. Busy-polling keeps each ntcp thread's CPU at 100%.
 
 ### Hugepage memory
@@ -80,6 +81,17 @@ With ntcp's default of 16383 mbufs on 2 MiB pages:
 | 9000 | 9216 | 9536 | 158.1 MB | 163.3 MB | 2.61 GB (2,613,284,848 bytes) |
 
 Reserve that much on the device's NUMA node beyond EAL's own use, e.g. 1,247 pages of 2 MiB (or three 1 GiB pages) for 16 threads at MTU 9000. Once EAL has probed the port, before it configures it or allocates a pool, xylem compares the need with what DPDK can still take there: the hugepages free on that node (`/sys/devices/system/node/nodeN/hugepages/*/free_hugepages` times the page size, every node for a device without one) and the free space in DPDK's heap. It refuses to start, naming both numbers, if the need does not fit. It also refuses an MTU whose frame is longer than the device receives (`max_rx_pktlen`; memif takes 1518 bytes at most, so no MTU above 1500) or than the longest mbuf (65407 bytes). With `--no-huge`, which maps no hugepages, an mbuf may not cross a 4 KiB page, so it takes 4096 bytes at MTU 1500 and 12288 at MTU 9000 (68.3 MB and 202.5 MB a pool) of the memory `-m` gives EAL. `dpdk.mbufs_per_queue` changes the pool size; xylem never lowers it.
+
+### TCP segmentation offload
+
+`dpdk.tcp_segmentation = true` (or `mlx5.tcp_segmentation = true` with the mlx5 backend) turns TSO on, for comparing runs with and without it. Without the key nothing changes. With it:
+
+- **The device must offer it.** xylem fails at start, naming the key, if the port does not: ntcp needs the transmit offloads TCP_TSO, TCP_CKSUM and IPV4_CKSUM and a driver that tells how its transmit queues are set up; on mlx5, large sends and checksum offload. It fails too if the device cannot take two full segments at once, which rules out an `mtu` above about 32 KB, because ntcp would then send single frames without a word.
+- **What ntcp sends.** A segment holds up to 64 frames and 64 KiB, and only one connection's data. The peer's window and the congestion window limit its length, and data of one frame or less still goes out as a single frame, so a run of small requests sees few long segments or none.
+- **Small writes wait for more.** While a connection's previous write is still in the device, ntcp holds back a later one until it fills a segment or xylem polls again ([autocorking](#current-limitations), as Linux does). Without TSO that segment is one frame; with TSO it is up to 64 KiB or half the largest window the peer has offered. With several requests in flight on a connection, TSO thus also changes how requests are joined, not only who splits them.
+- **Timestamps.** Unchanged for `timestamps = "user"`. With `"nic"`, the TX timestamp is still the time ntcp handed over the request's last byte, now with the whole segment that carries it: the NIC puts that byte on the wire only after the segment's other frames.
+- **Memory.** Each queue takes the same memory as without TSO, and xylem checks it the same way.
+- **In the results.** Each worker's `ntcp_counters` has a `tcp_segmentation` object, which is absent without TSO: `aggregates`, the segments longer than a frame that the device took during the measured window, and `refused`, those it refused, whose data ntcp sent in single frames. xylem also warns at the end of a run if any was refused. `out_segments`, `retransmitted_segments` and `tx_fast_wire_packets` count frames with and without TSO.
 
 ## AF_XDP setup
 
@@ -163,6 +175,7 @@ local_ips = ["10.80.0.12", "10.80.0.13"]   # thread 2, thread 3
 prefix_len = 24
 # gateway = "10.80.0.254"      # for targets outside 10.80.0.0/24
 # rx_desc = 1024               # ntcp's default when left out
+# tcp_segmentation = true      # TSO; off when left out
 ```
 
 With the AF_XDP backend, the `[ntcp]` section is:
@@ -193,6 +206,7 @@ prefix_len = 24
 # rx_buffers_per_queue = 16384 # ntcp's default when left out
 # rx_desc = 1024               # ntcp's default when left out
 # rx_buf_size = 9024           # sized for the MTU when left out
+# tcp_segmentation = true      # TSO; off when left out
 ```
 
 | Field | Description |
@@ -210,6 +224,7 @@ prefix_len = 24
 | `dpdk.gateway` | Router for targets outside that network (optional): another address on it. |
 | `dpdk.mbufs_per_queue` | Mbufs in each queue's pool (optional; ntcp's default, 16383, when left out). It must be more than the queue's RX and TX descriptors together (1024 each by default): xylem refuses 0, and the port refuses to start with fewer. A power of two less one (4095, 16383) fills the pool's ring exactly. Each mbuf takes 2368 bytes of hugepage memory at MTU 1500 and 9536 at MTU 9000 (4096 and 12288 with `--no-huge`), see [hugepage memory](#hugepage-memory), and the pool sets how many received mbufs ntcp may hold, see [DPDK setup](#dpdk-setup). |
 | `dpdk.rx_desc` | RX descriptors of each queue (optional; ntcp's default, 1024, when left out): how many frames the NIC can hand over while the thread does something else, before it drops them. xylem refuses 0, and a number that with the queue's 1024 TX descriptors is not below `dpdk.mbufs_per_queue`. A larger ring lowers the number of held mbufs past which ntcp copies received frames, see [DPDK setup](#dpdk-setup). The device may grant another number than requested, within its limits. The port's log line shows the requested one, and xylem warns if the frame budget shows that other rings were granted. Use a power of two: DPDK's mlx5 driver rounds other numbers up, which the frame budget does not show. |
+| `dpdk.tcp_segmentation` | TCP segmentation offload (optional boolean; `false` when left out): ntcp hands the device TCP segments of up to 64 KiB, which it splits into frames. xylem refuses to start on a device that does not offer it, see [TCP segmentation offload](#tcp-segmentation-offload). |
 | `af_xdp.ifname` | AF_XDP: the network interface. |
 | `af_xdp.mode` | `"native"` (default) or `"generic"` XDP. |
 | `af_xdp.local_ips`, `af_xdp.prefix_len`, `af_xdp.gateway` | As for DPDK: one address per ntcp thread, the on-link prefix and an optional router. |
@@ -218,6 +233,7 @@ prefix_len = 24
 | `mlx5.rx_buffers_per_queue` | RX buffers of each queue (optional; ntcp's default, 16384, when left out), more than the queue's RX descriptors (`mlx5.rx_desc`). They set how many received frames ntcp may hold, and the queue's memory, see [mlx5 setup](#mlx5-setup). |
 | `mlx5.rx_desc` | RX descriptors of each queue (optional; ntcp's default, 1024, when left out), as for DPDK: a power of two, at least 2 and below `mlx5.rx_buffers_per_queue`. The driver takes the number as it is, and the port's log line shows it. A larger ring lowers the number of held buffers past which ntcp copies received frames, see [mlx5 setup](#mlx5-setup). |
 | `mlx5.rx_buf_size` | Bytes of each RX buffer (optional): a multiple of 64 that holds a frame of `mtu` plus 18 bytes. Left out, the frame rounded up to 64 bytes, at least 2048: 9024 at MTU 9000. |
+| `mlx5.tcp_segmentation` | TCP segmentation offload, as for DPDK (optional boolean; `false` when left out). |
 
 Validation requires the `[ntcp]` section whenever a group uses ntcp, and checks the selected backend's settings: exactly one endpoint (TUN) or address (DPDK) per ntcp thread, each address used once, and for TUN a different device per endpoint. The other backend's settings are ignored, so a profile can keep both and switch with `--set ntcp.backend=dpdk`. Groups sharing a thread share its endpoint or address. Groups on a thread must all use the same transport, as with every transport.
 
@@ -258,6 +274,7 @@ Each `ntcp_counters` line also samples TCP fast-path state and cumulative events
 | `native_fallbacks` | The native counters `rx_native_non_fast`, `rx_slot_fallback`, `tx_payload_too_large`, `tx_egress_not_ready`, `tx_slow_queue_busy`, `tx_ring_would_block`, and `tx_retx_ring_full`. The log uses each name directly. `rx_native_non_fast` includes unclassified traffic sent to the slow path, such as ARP, failed packet validation and demux misses for cold connections or handshakes. The native `tx_retx_ring_full` and core `tx_fallbacks.retx_ring_full` count the same ring fallback event. Adding them counts it twice. Other writes can go directly to the ordinary path without recording a reason. |
 | `drops` | Packets the worker's network discarded during the window, keyed by ntcp drop reason (`FAST_PATH_SYNC_PENDING`, `TCP_OLD_DATA`, ...). Only reasons that counted any are listed, so the field is absent when nothing was discarded. These are the stack's own counts, which the window edges read without querying the device. The `discarded N packets` warning at teardown names the same reasons, counted over the worker's whole run. |
 | `tcp` | The window's increase in each [TCP recovery counter](#tcp-recovery-counters) except `received` and `transmitted`, keyed by its log name: `out_segments`, `retransmitted_segments`, `timeout_retransmitted_segments`, `timeouts`, `loss_probes`, `loss_probe_recoveries`, `sack_recoveries`, `reno_recoveries` and `dsack_received`, including zeroes. The window edges read them with `drops`, from the stack's own counts. Reports from earlier releases omit the object. |
+| `tcp_segmentation` | JSON only, and only with [TSO](#tcp-segmentation-offload): the window's `aggregates`, the TCP segments longer than one frame that the device took to split, and `refused`, those it refused, whose data went out in single frames, including zeroes. |
 | `polls`, `empty_polls`, `empty_poll_ns` | JSON only. Polls of the stack during the window, those that found nothing to do, and the time spent in those. They show whether a spinning worker was saturated; see [worker threads](../output-formats.md#worker-threads) for what each covers. The `polls=` and `empty_polls=` logged at teardown count the worker's whole run. |
 | `dpdk_port_id`, `dpdk_port_tx_packets` | On a supported mlx5 device, with the DPDK backend or the mlx5 backend (whose port is `dpdk_port_id` 0), the queue 0 worker publishes the sum of the hardware vport's TX unicast, multicast and broadcast packet counters. This includes all queues and any other traffic on that vport, counted before physical wire egress. A reading queries the NIC's firmware and takes milliseconds, so logs omit it and the worker reads it only twice, outside the measured window. JSON reports its increase from **queue 0's** first reading to its second. The interval starts when queue 0 finishes its own connecting, preload or warmup, so it can include packets that other workers send to finish theirs. With a warmup after which the workers do not meet again, as in open-loop runs, it starts before the warmup instead (at the start gate, or after preload) and includes the warmup. It ends once queue 0 has drained the window's responses and polled their TX timestamps, so it also counts that drain and the other workers' traffic until then. Neither reading delays a measured request: the window's shared start is set at least 10 ms after the first. Virtual memif ports and nonpublishing workers have no reading. The packet field is also omitted if a sample failed or the counter decreased. |
 

@@ -45,8 +45,8 @@
 //! serializes them with the other queues' reads.
 
 use super::{
-    NtcpBackend, NtcpConnectionGroup, NIC_RX_TIMESTAMP_RANGES, NIC_TX_TIMESTAMP_SPARE,
-    UNITS_PER_SECOND,
+    check_port_segmentation, check_queue_segmentation, NtcpBackend, NtcpConnectionGroup,
+    NIC_RX_TIMESTAMP_RANGES, NIC_TX_TIMESTAMP_SPARE, UNITS_PER_SECOND,
 };
 use crate::{Error, NicRxDrops, Result, TransportFactory};
 use ntcp_io::{ClockDescriptor, DeviceCounters, PacketIo};
@@ -72,6 +72,9 @@ const MAX_MBUF_DATA_SIZE: u32 = u16::MAX as u32 - 128;
 /// Mbuf data rooms are whole multiples of this, as DPDK's default (2048)
 /// and the 9216 bytes jumbo-frame setups use for MTU 9000
 const MBUF_DATA_ALIGN: u32 = 1024;
+
+/// The profile's key for [`NtcpDpdkConfig::tcp_segmentation`], for errors
+const TCP_SEGMENTATION: &str = "ntcp.dpdk.tcp_segmentation";
 
 /// What sizes a port's mbufs and its pools' memory (`port_memory.c`)
 #[repr(C)]
@@ -461,6 +464,9 @@ pub struct NtcpDpdkConfig {
     /// RX descriptors asked for each queue, or ntcp's default
     /// ([`PortConfig::rx_desc`], 1024); the device may grant another number
     pub rx_desc: Option<u16>,
+    /// Hand the device TCP segments longer than a frame, for it to split
+    /// (TSO); [`NtcpDpdkPort::start`] fails if the device does not offer it
+    pub tcp_segmentation: bool,
     /// Queue `i` belongs to member `i`
     pub members: Vec<NtcpDpdkMember>,
 }
@@ -576,6 +582,7 @@ fn port_config(config: &NtcpDpdkConfig) -> PortConfig {
     if let Some(rx_desc) = config.rx_desc {
         port.rx_desc = rx_desc;
     }
+    port.tcp_segmentation = config.tcp_segmentation;
     port
 }
 
@@ -670,6 +677,15 @@ impl NtcpDpdkPort {
         let port = Port::start(eal, port_config)
             .map_err(|e| io_error(&format!("start DPDK port {}", config.device), e))?;
         check_rx_scatter(&port, &config.device)?;
+        if config.tcp_segmentation {
+            check_port_segmentation(
+                port.tcp_segmentation(),
+                TCP_SEGMENTATION,
+                &format!("DPDK port {}", config.device),
+                "it needs the transmit offloads TCP_TSO, TCP_CKSUM and IPV4_CKSUM, and a driver \
+                 that tells how its transmit queues are set up (rte_eth_tx_queue_info_get)",
+            )?;
+        }
         let mac = port.mac_address().map_err(|e| io_error("read the port's MAC address", e))?;
         tracing::info!(
             "ntcp DPDK: port {} ({}) mac={} queues={} rx_desc={} (requested) mbufs_per_queue={} \
@@ -818,6 +834,9 @@ impl TransportFactory for NtcpDpdkFactory {
                 gateway: port.gateway,
             },
         };
+        if port.tcp_segmentation {
+            check_queue_segmentation(&config, &queue, TCP_SEGMENTATION)?;
+        }
         if member.nic_timestamps {
             config.rx_timestamp_ranges = NIC_RX_TIMESTAMP_RANGES;
             config.tx_timestamp_phases = member.max_pending.max(1) + NIC_TX_TIMESTAMP_SPARE;
@@ -844,6 +863,7 @@ mod tests {
             gateway: None,
             mbufs_per_queue: None,
             rx_desc: None,
+            tcp_segmentation: false,
             members: Vec::new(),
         }
     }
@@ -858,6 +878,16 @@ mod tests {
         (config.rx_desc, config.mbufs_per_queue) = (Some(4096), Some(32767));
         let port = port_config(&config);
         assert_eq!((port.rx_desc, port.tx_desc, port.mbufs_per_queue), (4096, 1024, 32767));
+    }
+
+    #[test]
+    fn segmentation_is_asked_of_the_port_only_when_configured() {
+        let mut config = config("net_ring0", &[]);
+        let off = port_config(&config);
+        assert!(!off.tcp_segmentation);
+        config.tcp_segmentation = true;
+        // Nothing else of the port changes
+        assert_eq!(port_config(&config), PortConfig { tcp_segmentation: true, ..off });
     }
 
     #[test]

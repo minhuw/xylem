@@ -1353,6 +1353,13 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
                 ("dsack_received", stack.dsack_received),
             ]
             .into(),
+            tcp_segmentation: match self.network.backend().tcp_segmentation_capabilities() {
+                Some(_) => {
+                    [("aggregates", stack.segmented), ("refused", stack.segmentation_refused)]
+                        .into()
+                }
+                None => Default::default(),
+            },
             polls: self.polls,
             empty_polls: self.empty_polls,
             empty_poll_ns: self.empty_poll_ns,
@@ -1530,6 +1537,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             ),
         }
         self.report_frames(&counters);
+        self.report_segmentation(&counters);
         self.report_icmp(&self.network.icmp_counters());
         tracing::debug!(
             "ntcp ({}): {} segments sent, {} pushes held by autocorking",
@@ -1686,6 +1694,23 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             counters.rx_frames_copied,
             counters.rx_frames_collapsed,
             counters.rx_frames_held,
+        );
+    }
+
+    /// Warn if the device refused segments it was to split (TSO): ntcp sent
+    /// their data in single frames instead
+    ///
+    /// The counters are this group's network's own, and stay 0 without TSO.
+    fn report_segmentation(&self, counters: &Counters) {
+        if counters.segmentation_refused == 0 {
+            return;
+        }
+        tracing::warn!(
+            "ntcp ({}): the device refused {} segments it was to split (TSO), whose data went \
+             out in single frames, and took {}",
+            self.network.config().local_address,
+            counters.segmentation_refused,
+            counters.segmented,
         );
     }
 
@@ -1901,6 +1926,64 @@ pub fn set_memory_cap(
     config.tcp.max_buffer_bytes = max;
     config.tcp.buffer_pressure_bytes = Some(pressure);
     config.tcp.buffer_low_bytes = Some(low);
+    Ok(())
+}
+
+/// Refuse a started port that does not split TCP segments (TSO), which the
+/// profile's `setting` asks it to; `needs` says what ntcp needs of a port
+#[cfg(any(test, feature = "ntcp-dpdk", feature = "ntcp-mlx5"))]
+fn check_port_segmentation(offered: bool, setting: &str, port: &str, needs: &str) -> Result<()> {
+    if offered {
+        return Ok(());
+    }
+    Err(Error::Config(format!(
+        "{setting} is true, but {port} offers ntcp no TCP segmentation offload (TSO): {needs}; \
+         use another device, or leave {setting} out to send single frames"
+    )))
+}
+
+/// Refuse a queue on which a network with `config` would never build a
+/// segment for the device to split, though its port offers TSO
+///
+/// ntcp says nothing then and sends single frames: it builds them only if
+/// the device takes two full segments at once (`NetworkConfig::gso` in
+/// ntcp-native, which this repeats). An MTU above half of the 64 KiB that a
+/// device takes, or a DPDK device without multi-segment transmits, rules
+/// that out.
+#[cfg(any(test, feature = "ntcp-dpdk", feature = "ntcp-mlx5"))]
+fn check_queue_segmentation(
+    config: &NetworkConfig,
+    io: &impl PacketIo,
+    setting: &str,
+) -> Result<()> {
+    let link = match config.link {
+        ntcp_native::Link::Ip => 0,
+        ntcp_native::Link::Ethernet { .. } => 14,
+    };
+    let headers = if config.local_address.is_ipv4() {
+        40
+    } else {
+        60
+    };
+    let segment = (config.mtu as usize).saturating_sub(headers);
+    let (longest, segments) = io
+        .tcp_segmentation_capabilities()
+        .map_or((0, 0), |cap| (cap.max_aggregate_len, cap.max_segments));
+    let bytes = longest.saturating_sub(link + headers);
+    if segments < 2 || bytes < 2 * segment {
+        return Err(Error::Config(format!(
+            "{setting} is true, but the device takes at most {bytes} bytes of TCP data in \
+             {segments} segments at once, not two segments of the {segment} bytes that ntcp.mtu \
+             {} allows, so ntcp would send single frames; lower ntcp.mtu, use another device, or \
+             leave {setting} out",
+            config.mtu
+        )));
+    }
+    tracing::info!(
+        "ntcp ({}): the device splits TCP segments (TSO, {setting}): up to {bytes} bytes and \
+         {segments} segments at once",
+        config.local_address
+    );
     Ok(())
 }
 
@@ -2610,6 +2693,152 @@ mod tests {
         }
     }
 
+    /// The Internet checksum (RFC 1071) of `bytes`
+    fn checksum(bytes: &[u8]) -> [u8; 2] {
+        let word = |w: &[u8]| u32::from(w[0]) << 8 | w.get(1).map_or(0, |&low| u32::from(low));
+        let mut sum: u32 = bytes.chunks(2).map(word).sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        (!(sum as u16)).to_be_bytes()
+    }
+
+    /// A [`NicWire`] that splits TCP segments (TSO) with `caps`, or refuses
+    /// each one with `refuse`, and records the length of every packet and
+    /// segment it was handed
+    struct TsoWire {
+        nic: NicWire,
+        caps: Option<ntcp_io::TcpSegmentationCapabilities>,
+        refuse: bool,
+        /// Packets of a split segment that the link had no room for yet
+        backlog: std::collections::VecDeque<Vec<u8>>,
+        packets: Arc<std::sync::Mutex<Vec<usize>>>,
+        segments: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    /// What a NIC with TSO takes: 64 KiB in up to 64 packets
+    const TSO: ntcp_io::TcpSegmentationCapabilities = ntcp_io::TcpSegmentationCapabilities {
+        max_aggregate_len: 65_535,
+        max_segments: 64,
+        max_wire_bytes: 65_535 + 63 * 100,
+        local_ip_mtu: 1500,
+        allow_psh: true,
+        allow_cwr: false,
+    };
+
+    impl TsoWire {
+        fn new(wire: Wire, caps: Option<ntcp_io::TcpSegmentationCapabilities>) -> Self {
+            Self {
+                nic: NicWire(wire, Arc::default()),
+                caps,
+                refuse: false,
+                backlog: Default::default(),
+                packets: Arc::default(),
+                segments: Arc::default(),
+            }
+        }
+
+        /// The packets of an IPv4 TCP segment with `mss` bytes of data each,
+        /// their lengths, sequence numbers and checksums filled in, and PSH
+        /// and FIN only on the last, as a NIC does it
+        fn split(segment: &[u8], mss: usize) -> Vec<Vec<u8>> {
+            let headers = 20 + usize::from(segment[32] >> 4) * 4;
+            let seq = u32::from_be_bytes(segment[24..28].try_into().unwrap());
+            let count = segment[headers..].len().div_ceil(mss);
+            let packet = |(i, data): (usize, &[u8])| {
+                let mut packet = [&segment[..headers], data].concat();
+                let len = packet.len() as u16;
+                packet[2..4].copy_from_slice(&len.to_be_bytes());
+                packet[24..28].copy_from_slice(&(seq.wrapping_add((i * mss) as u32)).to_be_bytes());
+                if i + 1 < count {
+                    packet[33] &= !0x09;
+                }
+                packet[10..12].fill(0);
+                let ip = checksum(&packet[..20]);
+                packet[10..12].copy_from_slice(&ip);
+                packet[36..38].fill(0);
+                let pseudo = [&packet[12..20], &[0, 6], &(len - 20).to_be_bytes()].concat();
+                let tcp = checksum(&[&pseudo, &packet[20..]].concat());
+                packet[36..38].copy_from_slice(&tcp);
+                packet
+            };
+            segment[headers..].chunks(mss).enumerate().map(packet).collect()
+        }
+
+        /// Send the backlog; whether all of it went out
+        fn flush(&mut self) -> io::Result<bool> {
+            while let Some(packet) = self.backlog.front() {
+                if self.nic.transmit(packet)? != TxOutcome::Submitted {
+                    return Ok(false);
+                }
+                self.backlog.pop_front();
+            }
+            Ok(true)
+        }
+    }
+
+    impl PacketIo for TsoWire {
+        fn layer(&self) -> PacketLayer {
+            PacketLayer::Ip
+        }
+        fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
+            self.flush()?;
+            self.nic.receive(out)
+        }
+        fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+            if !self.flush()? {
+                return Ok(TxOutcome::WouldBlock);
+            }
+            let outcome = self.nic.transmit(packet)?;
+            if outcome == TxOutcome::Submitted {
+                self.packets.lock().unwrap().push(packet.len());
+            }
+            Ok(outcome)
+        }
+        fn tcp_segmentation_capabilities(&self) -> Option<ntcp_io::TcpSegmentationCapabilities> {
+            self.caps
+        }
+        fn transmit_segmented(
+            &mut self,
+            segment: &[u8],
+            request: ntcp_io::TcpSegmentationRequest,
+        ) -> std::result::Result<TxOutcome, ntcp_io::TcpSegmentationError> {
+            use ntcp_io::TcpSegmentationError::{Other, Unsupported};
+            if self.refuse {
+                return Err(Unsupported);
+            }
+            if !self.flush().map_err(Other)? {
+                return Ok(TxOutcome::WouldBlock);
+            }
+            self.segments.lock().unwrap().push(segment.len());
+            self.backlog.extend(Self::split(segment, request.segment_payload_len));
+            self.flush().map_err(Other)?;
+            Ok(TxOutcome::Submitted)
+        }
+        fn timestamp_capabilities(&self) -> ntcp_io::TimestampCapabilities {
+            self.nic.timestamp_capabilities()
+        }
+        fn receive_with_metadata(
+            &mut self,
+            out: &mut [u8],
+        ) -> io::Result<Option<ntcp_io::ReceivedPacket>> {
+            self.flush()?;
+            self.nic.receive_with_metadata(out)
+        }
+    }
+
+    impl NtcpBackend for TsoWire {
+        fn wait_fd(&self) -> Option<RawFd> {
+            None
+        }
+        fn device_clock(&self) -> Option<ClockDescriptor> {
+            self.nic.device_clock()
+        }
+        fn read_device_clock(&self) -> io::Result<u64> {
+            self.nic.read_device_clock()
+        }
+    }
+
     /// A link end whose transmits the test can hold back, as a full DPDK TX
     /// ring does: each transmit takes one of `allowance`, and with none left
     /// the backend pushes back
@@ -3230,6 +3459,103 @@ mod tests {
                 histogram(&payloads)
             );
         }
+    }
+
+    /// Send 200,000 bytes over `wire` to an echo server that checks every
+    /// packet's checksums, and take them back; returns the group's TSO and
+    /// TCP counts
+    fn echo_over(
+        wire: TsoWire,
+        server: Wire,
+    ) -> [std::collections::BTreeMap<&'static str, u64>; 2] {
+        let _server = EchoServer::start(server, true, ServerClose::OnEof);
+        let mut group = NtcpConnectionGroup::new(network_config(CLIENT), wire).unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        let data: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        group.send(id, &data).unwrap();
+        assert!(recv_exact(&mut group, id, data.len()) == data, "the echo differs");
+        let counters = group.ntcp_counters().unwrap();
+        group.close_all().unwrap();
+        [counters.tcp_segmentation, counters.tcp]
+    }
+
+    #[test]
+    fn tso_hands_the_device_long_segments_and_delivers_the_same_bytes() {
+        for (caps, refuse) in [(None, false), (Some(TSO), false), (Some(TSO), true)] {
+            let (a, b) = link();
+            let mut wire = TsoWire::new(a, caps);
+            wire.refuse = refuse;
+            let (packets, segments) = (wire.packets.clone(), wire.segments.clone());
+            let [tso, tcp] = echo_over(wire, b);
+
+            let (packets, segments) = (packets.lock().unwrap(), segments.lock().unwrap());
+            assert!(packets.iter().all(|&len| len <= 1500), "{packets:?}");
+            // Counted in frames, however they left
+            assert!(tcp["out_segments"] >= 200_000 / 1448, "{tcp:?}");
+            if caps.is_none() {
+                assert!(tso.is_empty() && segments.is_empty(), "{tso:?} {segments:?}");
+            } else if refuse {
+                assert!(tso["refused"] > 0 && tso["aggregates"] == 0, "{tso:?}");
+            } else {
+                assert_eq!(tso, [("aggregates", segments.len() as u64), ("refused", 0)].into());
+                assert!(segments.iter().any(|&len| len > 4 * 1500), "{segments:?}");
+            }
+        }
+    }
+
+    /// The check repeats a rule private to ntcp, so hold it against what ntcp
+    /// does with the shortest segments that the rule allows and forbids
+    #[test]
+    fn the_segmentation_check_refuses_what_ntcp_would_not_segment() {
+        // Two full segments of 1460 bytes and the headers
+        let enough = 2 * 1460 + 40;
+        for (max_aggregate_len, max_segments, segments) in [
+            (enough, 64, true),
+            (enough - 1, 64, false),
+            (65_535, 2, true),
+            (65_535, 1, false),
+        ] {
+            let caps =
+                ntcp_io::TcpSegmentationCapabilities { max_aggregate_len, max_segments, ..TSO };
+            let (a, b) = link();
+            let wire = TsoWire::new(a, Some(caps));
+            let checked = check_queue_segmentation(&network_config(CLIENT), &wire, "the.key");
+            let [tso, _] = echo_over(wire, b);
+            assert_eq!(checked.is_ok(), segments, "{caps:?}: {checked:?}");
+            assert_eq!(tso["aggregates"] > 0, segments, "{caps:?}: {tso:?}");
+        }
+
+        // An MTU of which 64 KiB hold no two segments, and no TSO at all
+        let (a, _b) = link();
+        let mut wire = TsoWire::new(a, Some(TSO));
+        let mut config = network_config(CLIENT);
+        config.mtu = 40_000;
+        let error = check_queue_segmentation(&config, &wire, "the.key").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "Configuration error: the.key is true, but the device takes at most 65495 bytes of \
+             TCP data in 64 segments at once, not two segments of the 39960 bytes that ntcp.mtu \
+             40000 allows, so ntcp would send single frames; lower ntcp.mtu, use another device, \
+             or leave the.key out"
+        );
+        wire.caps = None;
+        assert!(check_queue_segmentation(&network_config(CLIENT), &wire, "the.key").is_err());
+    }
+
+    #[test]
+    fn a_port_without_tso_is_refused_naming_the_key() {
+        check_port_segmentation(true, "ntcp.mlx5.tcp_segmentation", "mlx5 port data1", "").unwrap();
+        let needs = "the NIC must support large sends";
+        let error =
+            check_port_segmentation(false, "ntcp.mlx5.tcp_segmentation", "mlx5 port data1", needs)
+                .unwrap_err()
+                .to_string();
+        assert_eq!(
+            error,
+            "Configuration error: ntcp.mlx5.tcp_segmentation is true, but mlx5 port data1 offers \
+             ntcp no TCP segmentation offload (TSO): the NIC must support large sends; use \
+             another device, or leave ntcp.mlx5.tcp_segmentation out to send single frames"
+        );
     }
 
     #[test]
@@ -3914,14 +4240,6 @@ mod tests {
         let mut group = client(a);
         assert_eq!(icmp_counts(&group.network().icmp_counters()), "");
         // An Echo Request to the client, which ntcp answers
-        let checksum = |bytes: &[u8]| -> [u8; 2] {
-            let mut sum: u32 =
-                bytes.chunks(2).map(|w| u32::from(w[0]) << 8 | u32::from(w[1])).sum();
-            while sum > 0xffff {
-                sum = (sum & 0xffff) + (sum >> 16);
-            }
-            (!(sum as u16)).to_be_bytes()
-        };
         let mut packet = [0u8; 28];
         packet[..12].copy_from_slice(&[0x45, 0, 0, 28, 0, 1, 0, 0, 64, 1, 0, 0]);
         packet[12..16].copy_from_slice(&SERVER.parse::<std::net::Ipv4Addr>().unwrap().octets());
@@ -4345,6 +4663,35 @@ mod tests {
         assert!((rate - 12.5).abs() < 0.01, "{report:?}");
         // Loose: preemption between a pair's reads moves it (busy hosts)
         assert!(report.max_residual_ns.unwrap() < 1_000.0, "{report:?}");
+        group.close_all().unwrap();
+    }
+
+    /// A segment for the device to split is scheduled as a whole: the write's
+    /// last byte has its stamp, between the send and its echo. (The echo may
+    /// lack one, with or without TSO: it takes more than
+    /// [`NIC_RX_TIMESTAMP_RANGES`] packets.)
+    #[test]
+    fn nic_timestamps_stamp_writes_that_the_device_splits() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::OnEof);
+        let wire = TsoWire::new(a, Some(TSO));
+        let segments = wire.segments.clone();
+        let mut group = NtcpConnectionGroup::new(nic_config(), wire).unwrap();
+        group.enable_nic_timestamps().unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        let data: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        let mut stamps = Vec::new();
+        for round in 1..=20u32 {
+            let before = now_ticks();
+            let tx = group.send(id, &data).unwrap().tx.expect("a TX range with NIC timestamps");
+            assert_eq!(tx.end, round * 10_000);
+            assert!(recv_exact(&mut group, id, data.len()) == data, "round {round}: another echo");
+            let after = now_ticks();
+            group.poll_tx_timestamps(&mut stamps).unwrap();
+            let sent = stamps.iter().find(|s| s.tx_end == tx.end).expect("the Scheduled stamp");
+            assert!((before..=after).contains(&sent.timestamp.nanos), "{before} {sent:?} {after}");
+        }
+        assert!(segments.lock().unwrap().len() >= 20, "{:?}", segments.lock().unwrap());
         group.close_all().unwrap();
     }
 

@@ -161,6 +161,13 @@ pub struct NtcpDpdk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub rx_desc: Option<u16>,
+    /// TCP segmentation offload (TSO): ntcp hands the device TCP segments of
+    /// up to 64 KiB, which the device splits into frames of the MTU, so the
+    /// frames of one large write leave back to back. Off by default: ntcp
+    /// then hands over every frame by itself. xylem refuses to start on a
+    /// device that does not offer it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tcp_segmentation: bool,
 }
 
 /// The network interface of backend "af_xdp"
@@ -235,6 +242,10 @@ pub struct NtcpMlx5 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 64))]
     pub rx_buf_size: Option<u16>,
+    /// TCP segmentation offload (TSO), as for backend "dpdk": off by default,
+    /// and xylem refuses to start on a NIC that does not offer it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tcp_segmentation: bool,
 }
 
 /// How the AF_XDP backend attaches its XDP program
@@ -664,6 +675,43 @@ prefix_len = 24
         config.validate().unwrap();
         let dpdk = config.ntcp.unwrap().dpdk.unwrap();
         assert_eq!((dpdk.mbufs_per_queue, dpdk.rx_desc), (Some(8191), Some(4096)));
+    }
+
+    #[test]
+    fn tcp_segmentation_is_off_unless_a_dpdk_or_mlx5_section_sets_it() {
+        type Read = fn(super::NtcpConfig) -> bool;
+        let backends: [(&str, Read); 2] = [
+            (DPDK, |ntcp| ntcp.dpdk.unwrap().tcp_segmentation),
+            (MLX5, |ntcp| ntcp.mlx5.unwrap().tcp_segmentation),
+        ];
+        for (section, read) in backends {
+            let with = |line: &str| {
+                let section = section.replace("prefix_len = 24", &format!("prefix_len = 24{line}"));
+                let mut config = profile(&[("tcp", "[0]")], &section);
+                config.validate().unwrap();
+                config.ntcp.unwrap()
+            };
+            assert!(!read(with("")));
+            assert!(!read(with("\ntcp_segmentation = false")));
+            assert!(read(with("\ntcp_segmentation = true")));
+            // Written back only when on: a profile without it stays the same
+            let text = |line: &str| toml::to_string(&with(line)).unwrap();
+            assert!(!text("").contains("tcp_segmentation"));
+            assert!(text("\ntcp_segmentation = true").contains("tcp_segmentation = true"));
+        }
+        // A boolean, and unknown where ntcp has no TSO
+        let dpdk = "backend = \"dpdk\"\n[dpdk]\ndevice = \"d\"\nlocal_ips = []\nprefix_len = 24\n";
+        let af_xdp =
+            "backend = \"af_xdp\"\n[af_xdp]\nifname = \"e\"\nlocal_ips = []\nprefix_len = 24\n";
+        for (section, value, expected) in [
+            (dpdk, "1", "expected a boolean"),
+            (dpdk, "\"on\"", "expected a boolean"),
+            (af_xdp, "true", "unknown field `tcp_segmentation`"),
+        ] {
+            let section = format!("{section}tcp_segmentation = {value}\n");
+            let error = toml::from_str::<super::NtcpConfig>(&section).unwrap_err().to_string();
+            assert!(error.contains(expected), "{section}: {error}");
+        }
     }
 
     /// The numbers the check of `ntcp.dpdk.rx_desc` counts on

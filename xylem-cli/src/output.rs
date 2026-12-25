@@ -423,6 +423,12 @@ pub struct NtcpWindow {
     /// Reports predating them have none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tcp: BTreeMap<String, u64>,
+    /// With `tcp_segmentation` set in the profile (TSO): the TCP segments
+    /// longer than one frame that the device took to split during the window
+    /// (`aggregates`), and those it refused, whose data went out in single
+    /// frames (`refused`), including zero. Omitted without TSO.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tcp_segmentation: BTreeMap<String, u64>,
     /// Polls of the stack during the window, those that found nothing to do,
     /// and the time spent in the latter; see
     /// [`xylem_transport::NtcpCounters::empty_polls`]. Reports predating them
@@ -477,6 +483,7 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
             native_fallbacks: deltas(start.native_fallbacks, end.native_fallbacks),
             drops: deltas(start.drops, end.drops).into_iter().filter(|&(_, n)| n > 0).collect(),
             tcp: deltas(start.tcp, end.tcp),
+            tcp_segmentation: deltas(start.tcp_segmentation, end.tcp_segmentation),
             polls: Some(end.polls - start.polls),
             empty_polls: Some(end.empty_polls - start.empty_polls),
             empty_poll_ns: Some(end.empty_poll_ns - start.empty_poll_ns),
@@ -1778,6 +1785,7 @@ mod ntcp_window_tests {
                 "exits",
                 "graduate_rejects",
                 "tcp",
+                "tcp_segmentation",
                 "polls",
                 "empty_polls",
                 "empty_poll_ns",
@@ -1818,6 +1826,7 @@ mod ntcp_window_tests {
                 ("dsack_received", 7),
             ]
             .into(),
+            tcp_segmentation: BTreeMap::new(),
             polls: 1_000,
             empty_polls: 700,
             empty_poll_ns: 90_000,
@@ -1850,6 +1859,7 @@ mod ntcp_window_tests {
                 ("dsack_received", 7),
             ]
             .into(),
+            tcp_segmentation: BTreeMap::new(),
             polls: 1_500,
             empty_polls: 720,
             empty_poll_ns: 93_000,
@@ -1915,6 +1925,28 @@ mod ntcp_window_tests {
             };
             assert_eq!(NtcpWindow::from((start(), end)).dpdk_port_tx_packets, None);
         }
+        // No TSO, no field
+        assert!(json.get("tcp_segmentation").is_none(), "{json}");
+        assert!(idle.get("tcp_segmentation").is_none(), "{idle}");
+    }
+
+    #[test]
+    fn tso_is_reported_only_when_on_with_the_window_s_counts() {
+        let counters = |aggregates, refused| NtcpCounters {
+            tcp_segmentation: [("aggregates", aggregates), ("refused", refused)].into(),
+            ..Default::default()
+        };
+        let window = NtcpWindow::from((counters(100, 1), counters(350, 1)));
+        let json = serde_json::to_value(&window).unwrap();
+        assert_eq!(
+            json["tcp_segmentation"],
+            serde_json::json!({ "aggregates": 250, "refused": 0 })
+        );
+        assert_eq!(serde_json::from_value::<NtcpWindow>(json).unwrap(), window);
+        // On, but no write was longer than a frame: still there, with zeros
+        let unused = NtcpWindow::from((counters(0, 0), counters(0, 0)));
+        let json = serde_json::to_value(unused).unwrap();
+        assert_eq!(json["tcp_segmentation"], serde_json::json!({ "aggregates": 0, "refused": 0 }));
     }
 }
 

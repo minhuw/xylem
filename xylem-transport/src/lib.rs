@@ -301,6 +301,11 @@ pub struct NtcpCounters {
     /// (`out_segments`, `retransmitted_segments`, `timeouts`, ...), read
     /// with `drops`
     pub tcp: std::collections::BTreeMap<&'static str, u64>,
+    /// Empty unless the network hands its device TCP segments to split (TSO).
+    /// Then the cumulative `aggregates`, the segments longer than one frame
+    /// that the device took, and `refused`, those it refused, whose data
+    /// went out in single frames.
+    pub tcp_segmentation: std::collections::BTreeMap<&'static str, u64>,
     /// Cumulative service passes (one drive of the stack and one drain of its
     /// events) made by [`ConnectionGroup::poll`]; one call makes at least
     /// one, and passes made by `add_connection`, a send or `close_all` do not

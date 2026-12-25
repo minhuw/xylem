@@ -314,6 +314,7 @@ fn memif_client_helper() {
         gateway: None,
         mbufs_per_queue: None,
         rx_desc: None,
+        tcp_segmentation: false,
         members: vec![NtcpDpdkMember {
             local_ip: CLIENT_IP,
             max_connections: 4,
@@ -402,6 +403,7 @@ fn memif_multi_queue_helper() {
         gateway: None,
         mbufs_per_queue: None,
         rx_desc: None,
+        tcp_segmentation: false,
         members: vec![
             NtcpDpdkMember {
                 local_ip: Ipv4Addr::new(10, 77, 0, 2),
@@ -422,6 +424,48 @@ fn memif_multi_queue_helper() {
 
     let msg = err.to_string();
     assert!(msg.contains("steer 10.77.0.2 to queue 0"), "unexpected error: {msg}");
+}
+
+#[test]
+fn memif_segmentation_helper() {
+    if env::var(HELPER_ENV).ok().as_deref() != Some("segmentation") {
+        return;
+    }
+    StderrSubscriber::install();
+
+    let sock = env::var(SOCKET_ENV).expect("socket env");
+    let prefix = env::var(PREFIX_ENV).expect("prefix env");
+    let device = format!("net_memif,role=server,socket={sock}");
+
+    let err = NtcpDpdkPort::start(NtcpDpdkConfig {
+        device: device.clone(),
+        eal_args: vec![
+            "--no-huge".to_string(),
+            "-m".to_string(),
+            "512".to_string(),
+            lcores_arg(),
+            "--file-prefix".to_string(),
+            prefix,
+        ],
+        mtu: 1500,
+        prefix_len: 24,
+        gateway: None,
+        mbufs_per_queue: None,
+        rx_desc: None,
+        tcp_segmentation: true,
+        members: vec![NtcpDpdkMember {
+            local_ip: CLIENT_IP,
+            max_connections: 4,
+            max_pending: 4,
+            nic_timestamps: false,
+        }],
+    })
+    .err()
+    .expect("net_memif splits no TCP segments, so the port must be refused");
+
+    let msg = err.to_string();
+    let expected = format!("ntcp.dpdk.tcp_segmentation is true, but DPDK port {device} offers");
+    assert!(msg.contains(&expected), "unexpected error: {msg}");
 }
 
 fn recv_exact<G: ConnectionGroup>(
@@ -547,4 +591,34 @@ fn memif_multi_queue_requires_rte_flow() {
     );
     let status = helper.wait(&[]);
     assert!(status.success(), "multi_queue helper failed: {status}");
+}
+
+#[test]
+fn memif_segmentation_is_refused_when_the_port_starts() {
+    if env::var(HELPER_ENV).is_ok() {
+        return;
+    }
+
+    let _guard = serial();
+    let cpu = idle_cpus(1)[0];
+    let pid = std::process::id();
+    let sock_path = PathBuf::from(format!("/tmp/xylem-memif-tso-{pid}.sock"));
+    let _sock_guard = SocketCleanup(sock_path.clone());
+    let _ = std::fs::remove_file(&sock_path);
+
+    let runtime_dir = dpdk_runtime_dir();
+    let exe = env::current_exe().expect("current_exe");
+
+    let mut helper = TestChild::spawn(
+        "the segmentation helper",
+        Command::new(&exe)
+            .args(["--exact", "memif_segmentation_helper", "--nocapture"])
+            .env(HELPER_ENV, "segmentation")
+            .env(SOCKET_ENV, &sock_path)
+            .env(PREFIX_ENV, format!("xm-tso-{pid}"))
+            .env(CPU_ENV, cpu.to_string())
+            .env("XDG_RUNTIME_DIR", runtime_dir.path()),
+    );
+    let status = helper.wait(&[]);
+    assert!(status.success(), "segmentation helper failed: {status}");
 }
