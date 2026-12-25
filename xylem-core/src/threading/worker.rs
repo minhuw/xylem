@@ -933,8 +933,6 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     elapsed,
                     self.config.duration,
                 );
-                self.read_nic_tx_start();
-                self.read_nic_rx_drops_start();
                 let Some(ns) = self.wait_for_window(ticket)? else {
                     // Another thread failed; its error is the run's
                     return self.stop_for_abort();
@@ -1111,9 +1109,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.nic_rx_failure.take().map_or(Ok(()), Err)
     }
 
-    /// Arrive at the rendezvous after warmup, then keep the transport going
-    /// until the window's start, which the threads share: receive what comes,
-    /// but send no request
+    /// Finish the stats' preparation (see
+    /// [`StatsRecorder::prepare_after_warmup_step`]) and arrive at the
+    /// rendezvous after warmup, and keep the transport going from now until
+    /// the window's start, which the threads share: receive what comes, but
+    /// send no request
     ///
     /// The replies still pending are to warmup requests, so none counts. As
     /// no request follows them, the window starts on idle connections, and
@@ -1124,13 +1124,21 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     fn wait_for_window(&mut self, mut ticket: PreloadTicket) -> Result<Option<u64>> {
         // Data that answers no request is not the window's either
         self.in_warmup = true;
-        ticket.arrive();
+        let mut preparing = true;
         let mut start_ns = None;
         let start_ns = loop {
             if self.aborted() {
                 break None;
             }
-            if start_ns.is_none() {
+            if preparing {
+                preparing = self.stats.prepare_after_warmup_step();
+                if !preparing {
+                    self.read_nic_tx_start();
+                    self.read_nic_rx_drops_start();
+                    ticket.arrive();
+                }
+            }
+            if !preparing && start_ns.is_none() {
                 start_ns = match ticket.poll() {
                     PreloadWait::Start(start_ns) => Some(start_ns),
                     PreloadWait::Waiting => None,
@@ -1139,6 +1147,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
             let now_ns = timing::time_ns();
             let wait_ns = match start_ns {
+                _ if preparing => 0,
                 Some(start_ns) if now_ns >= start_ns => break Some(start_ns),
                 // Wake a millisecond early and spin, to start on time
                 Some(start_ns) => (start_ns - now_ns).saturating_sub(1_000_000),
@@ -3689,6 +3698,220 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), "Error: the other thread failed");
         let io = io.lock().unwrap();
         assert_eq!((io.sent.len(), io.closed), (1, true));
+    }
+
+    /// The real collector, noting how many polls the transport had seen at
+    /// each step of the preparation after warmup, and calling `at_step` with
+    /// the step's number, from 1, once it is done
+    struct SteppedStats {
+        inner: TupleStatsCollector,
+        io: SharedIo,
+        polls_at_step: Vec<usize>,
+        /// What the preparation was told of the warmup
+        warmup: Option<(u64, Duration, Duration)>,
+        at_step: Box<dyn FnMut(usize) + Send>,
+    }
+
+    impl StatsRecorder for SteppedStats {
+        fn record_latency(&mut self, group: usize, connection: usize, latency: Duration) {
+            self.inner.record_latency(group, connection, latency);
+        }
+
+        // Its parts recorded one by one would end the ordered log
+        fn record_response(
+            &mut self,
+            group: usize,
+            connection: usize,
+            operation: Option<u8>,
+            bytes: usize,
+            latency: Duration,
+            breakdown: &crate::stats::LatencyBreakdown,
+        ) {
+            StatsRecorder::record_response(
+                &mut self.inner,
+                group,
+                connection,
+                operation,
+                bytes,
+                latency,
+                breakdown,
+            );
+        }
+
+        fn record_response_at(
+            &mut self,
+            group: usize,
+            connection: usize,
+            operation: Option<u8>,
+            bytes: usize,
+            latency: Duration,
+            breakdown: &crate::stats::LatencyBreakdown,
+            received: ReceivedAt,
+        ) {
+            StatsRecorder::record_response_at(
+                &mut self.inner,
+                group,
+                connection,
+                operation,
+                bytes,
+                latency,
+                breakdown,
+                received,
+            );
+        }
+
+        fn record_tx_bytes(&mut self, group: usize, connection: usize, bytes: usize) {
+            self.inner.record_tx_bytes(group, connection, bytes);
+        }
+
+        fn record_rx_bytes(&mut self, group: usize, connection: usize, bytes: usize) {
+            self.inner.record_rx_bytes(group, connection, bytes);
+        }
+
+        fn record_sent(&mut self, group: usize, connection: usize, lag: Option<Duration>) {
+            StatsRecorder::record_sent(&mut self.inner, group, connection, lag);
+        }
+
+        fn prepare_after_warmup(&mut self, responses: u64, elapsed: Duration, duration: Duration) {
+            self.warmup = Some((responses, elapsed, duration));
+            self.inner.prepare_after_warmup(responses, elapsed, duration);
+        }
+
+        fn prepare_after_warmup_step(&mut self) -> bool {
+            self.polls_at_step.push(self.io.lock().unwrap().timeouts.len());
+            let more = self.inner.prepare_after_warmup_step();
+            (self.at_step)(self.polls_at_step.len());
+            more
+        }
+    }
+
+    fn ordered_stats() -> TupleStatsCollector {
+        let mut stats = TupleStatsCollector::new(SamplingPolicy::Unlimited, Duration::from_secs(1));
+        stats.set_keep_records(false);
+        stats.register_group_policy(0, SamplingPolicy::Unlimited);
+        assert!(stats.use_ordered_samples(0, usize::MAX));
+        stats
+    }
+
+    /// Run a worker alone, in a closed loop with a warmup that has one
+    /// request answered and leaves the next pending, and a window so long
+    /// that the reservation for its samples takes a few MiB; `at_step` gets
+    /// the transport and the run's stop signal after each of its steps. The
+    /// window ends once its two requests are answered.
+    fn run_with_steps(
+        tagged_replies: bool,
+        at_step: fn(usize, &mut FakeIo, &RunAbort),
+    ) -> (Result<()>, SteppedStats, SharedIo) {
+        let done = Arc::new(std::sync::Mutex::new(None));
+        let run = Arc::clone(&done);
+        crate::threading::ThreadingRuntime::new(1)
+            .run_workers_with_preparation(true, move |_, start, ticket| {
+                // Every poll without a reply lasts its timeout, so the
+                // reservation's size depends on no other work on the machine
+                let _clock = timing::test_clock::TestClock::start();
+                let factory = FakeFactory::default();
+                let first = if tagged_replies {
+                    tagged(0)
+                } else {
+                    0u64.to_le_bytes().to_vec()
+                };
+                factory.0.lock().unwrap().responses.push_back(Ok(first));
+                let (io, abort) = (Arc::clone(&factory.0), start.run_abort());
+                let stats = SteppedStats {
+                    inner: ordered_stats(),
+                    io: Arc::clone(&io),
+                    polls_at_step: Vec::new(),
+                    warmup: None,
+                    at_step: Box::new(move |step| at_step(step, &mut io.lock().unwrap(), &abort)),
+                };
+                let protocol = FakeProtocol {
+                    tagged: tagged_replies,
+                    unsolicited: true,
+                    quota: Some(4),
+                    ..Default::default()
+                };
+                let config = WorkerConfig {
+                    target: "127.0.0.1:1".parse().unwrap(),
+                    duration: Duration::from_secs(2000),
+                    conn_count: 1,
+                    max_pending_per_conn: 1,
+                    drain_timeout: FAKE_DRAIN_TIMEOUT,
+                };
+                let scheduler = Box::new(UniformPolicyScheduler::closed_loop());
+                let mut worker = Worker::new(&factory, protocol, stats, config, scheduler)?;
+                worker.set_warmup(Duration::from_millis(5));
+                worker.set_warmup_preparation(ticket);
+                let result = worker.run_with_start(start);
+                *run.lock().unwrap() = Some((result, worker.into_stats(), Arc::clone(&factory.0)));
+                Ok(())
+            })
+            .unwrap();
+        let done = done.lock().unwrap().take();
+        done.unwrap()
+    }
+
+    /// The worker polls its transport between any two parts of the
+    /// reservation, each of at most 256 KiB, and sends nothing. Replies that
+    /// arrive meanwhile are the warmup's: they neither count, nor take room
+    /// in the reservation, nor change its size.
+    #[test]
+    fn a_worker_polls_its_transport_during_the_reservation_after_warmup() {
+        let (result, stats, io) = run_with_steps(false, |step, io, _| {
+            assert_eq!(io.sent.len(), 2, "step {step}: the warmup's requests only");
+            if step == 2 {
+                let stray = 99u64;
+                for id in [1, stray] {
+                    io.responses.push_back(Ok(id.to_le_bytes().to_vec()));
+                }
+                // The window's requests are answered at once
+                io.echo = true;
+            }
+            if step == 5 {
+                assert!(io.responses.is_empty(), "not received between the steps");
+            }
+        });
+        result.unwrap();
+        let polls = &stats.polls_at_step;
+        assert!(polls.windows(2).all(|pair| pair[0] < pair[1]), "polls at each step: {polls:?}");
+        let (reserved, recorded, growths) = stats.inner.ordered_sample_usage().unwrap();
+        let bytes = reserved * size_of::<u64>();
+        assert!(bytes > 1 << 21, "{bytes} bytes are too few to tell");
+        assert!(bytes.div_ceil(polls.len()) <= 256 << 10, "{bytes} bytes, {} steps", polls.len());
+
+        assert_eq!((recorded, growths), (2, 0));
+        let counts = stats.inner.request_counts_global();
+        assert_eq!((counts.sent, counts.completed), (2, 2), "{counts:?}");
+        assert_eq!(stats.inner.aggregate_global(Duration::from_secs(1)).rx_bytes, 16);
+        assert_eq!(io.lock().unwrap().sent.len(), 4);
+        // What the same warmup reserves without replies between the steps
+        let (responses, elapsed, duration) = stats.warmup.unwrap();
+        assert_eq!(responses, 1);
+        let mut quiet = ordered_stats();
+        quiet.prepare_after_warmup(responses, elapsed, duration);
+        assert_eq!(quiet.ordered_sample_usage(), Some((reserved, 0, 0)));
+    }
+
+    /// A receive error and another thread's failure end the reservation
+    /// after warmup at its next step
+    #[test]
+    fn a_failure_ends_the_reservation_after_warmup() {
+        let (result, stats, _) = run_with_steps(true, |step, io, _| {
+            if step == 2 {
+                io.responses.push_back(Ok(vec![b'x'; 100]));
+            }
+        });
+        assert_eq!(result.unwrap_err().to_string(), "Error: bad tag 0x78");
+        assert_eq!(stats.polls_at_step.len(), 2);
+
+        let (result, stats, io) = run_with_steps(false, |step, _, abort| {
+            if step == 2 {
+                abort.set();
+            }
+        });
+        result.unwrap();
+        assert_eq!(stats.polls_at_step.len(), 2);
+        let io = io.lock().unwrap();
+        assert_eq!((io.sent.len(), io.closed), (2, true));
     }
 
     #[test]

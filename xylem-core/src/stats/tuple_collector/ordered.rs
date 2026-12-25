@@ -14,6 +14,12 @@ use xylem_common::MAX_OPERATIONS;
 
 pub(super) const RANKS: [f64; 6] = [0.5, 0.95, 0.99, 0.999, 0.9999, 0.99999];
 const GROWTH_SAMPLES: usize = 128 * 1024;
+const PAGE_SAMPLES: usize = 4096 / size_of::<u64>();
+/// Pages that one [`OrderedTotal::touch`] faults in. The worker polls its
+/// transport between two of them, and 256 KiB take 0.1 to 0.2 ms: less than
+/// 1,024 full-size frames, a small NIC ring, take to arrive at 25 Gbit/s
+/// (0.5 ms), yet long beside a poll that finds nothing.
+const TOUCH_PAGES: usize = 64;
 const NS_BITS: u32 = 56;
 const NS_MASK: u64 = (1 << NS_BITS) - 1;
 /// The largest latency a tagged log holds, in nanoseconds
@@ -48,6 +54,8 @@ pub(super) struct OrderedTotal {
     replay: Mutex<Option<Replay>>,
     pub reserve_limit: usize,
     pub reserved: usize,
+    /// Of `reserved`, those on pages that [`Self::touch`] faulted in
+    touched: usize,
     pub growths: usize,
 }
 
@@ -88,6 +96,8 @@ impl OrderedTotal {
         (self.reserved, self.len(), self.growths)
     }
 
+    /// Allocate room for `expected` samples, at most `limit`. Its pages are
+    /// for [`Self::touch`] to fault in.
     pub fn reserve(&mut self, expected: usize, limit: usize) {
         assert_eq!(self.len(), 0, "reserve the ordered log before measuring");
         let mut count = expected.min(limit);
@@ -98,18 +108,29 @@ impl OrderedTotal {
             tracing::warn!(expected, count, %err, "reducing ordered latency reservation");
             count /= 2;
         }
+        self.reserved = buffer.capacity();
+        self.touched = 0;
+        self.active = buffer;
+    }
+
+    /// Fault in the next [`TOUCH_PAGES`] pages of the reservation; returns
+    /// whether any are left
+    pub fn touch(&mut self) -> bool {
+        assert_eq!(self.len(), 0, "touch the reservation before measuring");
+        let spare = self.active.spare_capacity_mut();
+        let end = spare.len().min(self.touched + TOUCH_PAGES * PAGE_SAMPLES);
+        let part = &mut spare[self.touched..end];
         // Write a word on each page (including the last, for an unaligned
         // allocation). Spare slots are never read before a real append.
-        let spare = buffer.spare_capacity_mut();
-        for slot in spare.iter_mut().step_by(4096 / size_of::<u64>()) {
+        for slot in part.iter_mut().step_by(PAGE_SAMPLES) {
             slot.write(1);
         }
-        if let Some(slot) = spare.last_mut() {
+        if let Some(slot) = part.last_mut() {
             slot.write(1);
         }
-        std::hint::black_box(spare);
-        self.reserved = buffer.capacity();
-        self.active = buffer;
+        std::hint::black_box(part);
+        self.touched = end;
+        end < spare.len()
     }
 
     /// Whether the log's words carry their operations
@@ -398,6 +419,52 @@ impl OrderedTotal {
             sent: self.sent,
             completed: self.len() as u64,
             ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether every page of the log's memory is in RAM
+    #[cfg(target_os = "linux")]
+    fn resident(log: &OrderedTotal) -> bool {
+        // SAFETY: sysconf only reads the page size
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let memory = log.active.as_ptr_range();
+        let start = memory.start as usize / page * page;
+        let end = memory.start as usize + log.active.capacity() * size_of::<u64>();
+        let mut pages = vec![0u8; (end - start).div_ceil(page)];
+        // SAFETY: the range is the log's allocation, extended to whole pages,
+        // and `pages` has a byte for each of them
+        let code = unsafe { libc::mincore(start as *mut _, end - start, pages.as_mut_ptr()) };
+        assert_eq!(code, 0, "{}", std::io::Error::last_os_error());
+        pages.iter().all(|page| page & 1 == 1)
+    }
+
+    /// The steps leave the reservation as large as asked for, or as its
+    /// limit, with every page in RAM, so that logging into it faults none in
+    #[test]
+    fn the_steps_complete_the_reservation() {
+        let step = TOUCH_PAGES * PAGE_SAMPLES;
+        for (expected, limit, reserved, steps) in [
+            (0, usize::MAX, 0, 1),
+            (1, usize::MAX, 1, 1),
+            (step, usize::MAX, step, 1),
+            (step + 1, usize::MAX, step + 1, 2),
+            (129_096, usize::MAX, 129_096, 4),
+            (1_000_000, 700_001, 700_001, 22),
+        ] {
+            let mut log = OrderedTotal::new(0, limit);
+            log.reserve(expected, limit);
+            let mut taken = 1;
+            while log.touch() {
+                taken += 1;
+            }
+            assert_eq!((log.usage(), taken), ((reserved, 0, 0), steps), "{expected}, {limit}");
+            #[cfg(target_os = "linux")]
+            assert!(reserved == 0 || resident(&log), "{expected}, {limit}");
         }
     }
 }

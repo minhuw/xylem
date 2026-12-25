@@ -51,8 +51,8 @@ seed = 42
   unlimited sampling, `"user"` timestamps and no `max_requests_per_connection`,
   and `include_records` is off, the threads reserve memory for their samples
   after the warm-up, and the window starts 10 ms after the last one is done.
-  While they wait, they receive the replies still pending, which do not count,
-  and send no request.
+  Until then they receive the replies still pending, which do not count, and
+  send no request.
 - `drain_timeout` (string, default `"1s"`): after the measurement window, how
   long to wait for responses that are still pending. Nothing is sent during the
   drain. Requests still pending when it ends count as `timed_out`; see

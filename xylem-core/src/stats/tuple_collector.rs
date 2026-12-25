@@ -1105,6 +1105,8 @@ pub struct TupleStatsCollector {
 // a cold event switches the owner to ordinary collection.
 #[derive(Default)]
 struct OrderedWindow {
+    /// Where a reservation started whose pages are not all touched yet
+    reservation: Option<super::PhaseCost>,
     start: Option<super::PhaseCost>,
     end: Option<super::PhaseCost>,
     usage: Option<(usize, usize, usize)>,
@@ -1175,10 +1177,17 @@ impl TupleStatsCollector {
     /// Reserve and first-touch sample pages on the owning worker. The configured limit
     /// bounds speculative allocation only. Growth always retains the tail.
     pub fn reserve_ordered_samples(&mut self, expected: usize) {
+        self.start_reservation(expected);
+        while self.touch_reservation() {}
+    }
+
+    /// Reserve sample memory whose pages [`Self::touch_reservation`] touches
+    fn start_reservation(&mut self, expected: usize) {
         let log = self.ordered.as_mut().expect("ordered samples enabled");
-        let cost = super::PhaseCost::worker();
+        if let Some(window) = &mut self.ordered_window {
+            window.reservation = Some(super::PhaseCost::worker());
+        }
         log.reserve(expected, log.reserve_limit);
-        cost.report_until(super::PhaseCost::worker(), "owner prefault", Some(self.thread_id));
         tracing::info!(
             thread = self.thread_id,
             expected,
@@ -1187,6 +1196,22 @@ impl TupleStatsCollector {
         );
     }
 
+    /// Touch the next pages of the reservation (see [`OrderedTotal::touch`]);
+    /// returns whether any are left. The cost it reports after the last ones
+    /// covers all since the reservation's start, the worker's polls included.
+    pub(super) fn touch_reservation(&mut self) -> bool {
+        // None if an event since the start recreated ordinary state
+        if self.ordered.as_deref_mut().is_some_and(OrderedTotal::touch) {
+            return true;
+        }
+        if let Some(cost) = self.ordered_window.as_mut().and_then(|w| w.reservation.take()) {
+            cost.report_until(super::PhaseCost::worker(), "owner prefault", Some(self.thread_id));
+        }
+        false
+    }
+
+    /// Start the reservation for the samples that `duration` brings at the
+    /// warmup's rate; [`Self::touch_reservation`] completes it
     pub(super) fn reserve_from_warmup(
         &mut self,
         responses: u64,
@@ -1205,7 +1230,7 @@ impl TupleStatsCollector {
             expected,
             "warmup latency sample estimate"
         );
-        self.reserve_ordered_samples(expected);
+        self.start_reservation(expected);
     }
 
     /// (Pre-touched samples, recorded samples, additional chunks) for the

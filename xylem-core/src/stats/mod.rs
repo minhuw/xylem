@@ -141,7 +141,15 @@ pub trait StatsRecorder: Send {
 
     /// Size owner-local statistics from the timed warmup's successful data
     /// replies. Called only when a prepared measurement start was requested.
+    /// Work that takes long is left to [`Self::prepare_after_warmup_step`].
     fn prepare_after_warmup(&mut self, _responses: u64, _elapsed: Duration, _duration: Duration) {}
+
+    /// Do the next short part of the work that [`Self::prepare_after_warmup`]
+    /// left; returns whether there is more. The worker polls its transport
+    /// between two parts, and measures only once none is left.
+    fn prepare_after_warmup_step(&mut self) -> bool {
+        false
+    }
 
     /// Mark the start of the measurement loop (a `timing::time_ns` value),
     /// which every thread shares, before anything is recorded. Collectors
@@ -281,6 +289,10 @@ impl StatsRecorder for TupleStatsCollector {
 
     fn prepare_after_warmup(&mut self, responses: u64, elapsed: Duration, duration: Duration) {
         self.reserve_from_warmup(responses, elapsed, duration);
+    }
+
+    fn prepare_after_warmup_step(&mut self) -> bool {
+        self.touch_reservation()
     }
 
     fn start_measurement(&mut self, start_ns: u64) {
