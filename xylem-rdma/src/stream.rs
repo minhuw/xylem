@@ -596,6 +596,11 @@ impl Stream {
         !self.unread.is_empty() || self.end_received || self.failure.is_some()
     }
 
+    /// Whether the peer's END has arrived, whatever is unread before it
+    pub fn peer_ended(&self) -> bool {
+        self.end_received
+    }
+
     /// End this side's stream after the waiting bytes
     pub fn shutdown(&mut self, wire: &mut impl Wire) {
         self.shut = true;

@@ -171,6 +171,13 @@ pub struct Event {
     /// read. Holds until `close`, also after a call has returned `Broken`, or
     /// until [`watch_broken`](crate::Context::watch_broken) switches it off.
     pub broken: bool,
+    /// The peer has ended its stream: its END has arrived, perhaps with unread
+    /// bytes before it. Only reported once
+    /// [`watch_peer_end`](crate::Context::watch_peer_end) has asked for it;
+    /// holds until `close`, or until that switches it off. If the connection
+    /// breaks later, `broken` comes with it. If it breaks before the peer's
+    /// end, only `broken` is reported.
+    pub peer_ended: bool,
 }
 
 /// What a read returned

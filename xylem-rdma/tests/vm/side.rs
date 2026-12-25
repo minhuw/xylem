@@ -294,6 +294,7 @@ impl Side {
         } else if self.server {
             assert_eq!(event.tag, id.index() as u64 + 100);
         }
+        assert!(!event.peer_ended, "no side watches the peer's end");
         let peer = self.peers.get_mut(&id).expect("an event of a connection that is closed");
         if event.writable {
             assert!(peer.refused, "writable without a refused write");

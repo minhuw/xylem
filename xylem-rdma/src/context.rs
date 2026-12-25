@@ -207,6 +207,7 @@ struct Conn {
     watch_readable: bool,
     watch_writable: bool,
     watch_broken: bool,
+    watch_peer_end: bool,
 
     /// Is in `Context::ready`, `dirty`, `draining`
     queued: bool,
@@ -245,6 +246,7 @@ impl Conn {
             watch_readable: true,
             watch_writable: false,
             watch_broken: true,
+            watch_peer_end: false,
             queued: false,
             dirty: false,
             draining: false,
@@ -253,6 +255,40 @@ impl Conn {
 
     fn failure(&self) -> Option<&Failure> {
         self.not_connected.as_ref().or_else(|| self.stream.as_ref()?.failure())
+    }
+
+    /// What there is to report of it now
+    fn event(&mut self, pool: &mut SendPool) -> Option<Event> {
+        if self.closed || !self.visible {
+            return None;
+        }
+        // The end and the failure stay: an event loop whose read filled its
+        // buffer may find them only later, and would wait for ever otherwise
+        let failed = self.failure().is_some();
+        let (readable, writable, peer_ended) = match &self.stream {
+            None => (failed, false, false),
+            Some(stream) => {
+                let writable = self.watch_writable
+                    && stream.room(pool.available(&self.share)).unwrap_or_else(|| {
+                        // Only a buffer is missing: `serve_pool` comes back
+                        pool.wait(&mut self.share, self.me);
+                        false
+                    });
+                (stream.readable(), writable, self.watch_peer_end && stream.peer_ended())
+            }
+        };
+        let event = Event {
+            conn: self.me,
+            tag: self.tag,
+            opened: self.announce && !self.from_listener,
+            accepted: self.announce && self.from_listener,
+            readable: readable && self.watch_readable,
+            writable,
+            broken: failed && self.watch_broken,
+            peer_ended,
+        };
+        let any = self.announce || event.readable || event.writable || event.broken || peer_ended;
+        any.then_some(event)
     }
 }
 
@@ -943,7 +979,7 @@ impl Context {
     ///
     /// Without it a caller can leave bytes unread: the peer runs out of slots
     /// and has to wait, the other connections go on. `broken` is reported
-    /// all the same.
+    /// all the same, and so is `peer_ended` if it is watched.
     ///
     /// `readable` holds after a read has returned the end or the failure, too,
     /// so a caller that keeps such a connection open switches it off here.
@@ -957,12 +993,27 @@ impl Context {
     /// Whether `wait` reports `broken`; it does until told otherwise
     ///
     /// For a connection that the application hasn't taken yet, or doesn't look
-    /// at for a while: with this and `watch_readable` switched off, a broken
-    /// one doesn't make every `wait` return at once. Nothing is lost: switched
+    /// at for a while: with this, `watch_readable` and `watch_peer_end`
+    /// switched off, a broken one doesn't make every `wait` return at once. Nothing is lost: switched
     /// on again, the failure is reported.
     pub fn watch_broken(&mut self, conn: ConnId, watch: bool) -> Result<(), Unknown> {
         let index = self.find(conn)?;
         self.conns[index as usize].watch_broken = watch;
+        self.touch(index);
+        Ok(())
+    }
+
+    /// Whether `wait` reports `peer_ended`; it doesn't until told to
+    ///
+    /// For a caller that has `readable` switched off and still wants to know
+    /// that the peer has ended its stream, as with epoll's EPOLLRDHUP and
+    /// EPOLLHUP. Switched on after the end has arrived, the next `wait` reports
+    /// it. It stays, like `readable` at the end: until the connection is
+    /// closed or this is switched off, every `wait` returns at once, and
+    /// [`arm`](Self::arm) says not to sleep.
+    pub fn watch_peer_end(&mut self, conn: ConnId, watch: bool) -> Result<(), Unknown> {
+        let index = self.find(conn)?;
+        self.conns[index as usize].watch_peer_end = watch;
         self.touch(index);
         Ok(())
     }
@@ -1102,39 +1153,7 @@ impl Context {
 
     /// What there is to report of a connection now
     fn event(&mut self, index: u32) -> Option<Event> {
-        let conn = &mut self.conns[index as usize];
-        let id = conn.me;
-        if conn.closed || !conn.visible {
-            return None;
-        }
-        // The end and the failure stay: an event loop whose read filled its
-        // buffer may find them only later, and would wait for ever otherwise
-        let failed = conn.failure().is_some();
-        let (readable, writable) = match &conn.stream {
-            None => (failed, false),
-            Some(stream) => {
-                let readable = stream.readable();
-                let pool = &mut self.shared.pool;
-                let writable = conn.watch_writable
-                    && stream.room(pool.available(&conn.share)).unwrap_or_else(|| {
-                        // Only a buffer is missing: `serve_pool` comes back
-                        pool.wait(&mut conn.share, id);
-                        false
-                    });
-                (readable, writable)
-            }
-        };
-        let event = Event {
-            conn: id,
-            tag: conn.tag,
-            opened: conn.announce && !conn.from_listener,
-            accepted: conn.announce && conn.from_listener,
-            readable: readable && conn.watch_readable,
-            writable,
-            broken: failed && conn.watch_broken,
-        };
-        let any = conn.announce || event.readable || event.writable || event.broken;
-        any.then_some(event)
+        self.conns[index as usize].event(&mut self.shared.pool)
     }
 
     /// Whether there is anything to report; it stays where it is
@@ -2055,6 +2074,8 @@ impl AsRawFd for Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::{Header, Kind};
+    use crate::stream::Arrived;
 
     #[test]
     fn a_context_can_move_to_another_thread() {
@@ -2074,6 +2095,120 @@ mod tests {
     fn an_id_survives_the_connection_manager() {
         let id = ConnId { index: 7, generation: u32::MAX };
         assert_eq!(ConnId::from_key(id.key()), id);
+    }
+
+    /// For streams that send nothing
+    struct NoWire;
+
+    impl Wire for NoWire {
+        fn take(&mut self) -> Option<SendBuf> {
+            None
+        }
+        fn give_back(&mut self, _: SendBuf) {
+            unreachable!("none was taken");
+        }
+        fn fill(&mut self, _: &SendBuf, _: usize, _: &[u8]) {
+            unreachable!("none was taken");
+        }
+        fn copy_out(&self, _: &RecvBuf, _: usize, _: &mut [u8]) {}
+        fn send(&mut self, _: Header, _: Option<SendBuf>) {
+            unreachable!("nothing is written");
+        }
+    }
+
+    /// An open connection without a device, whose caller doesn't watch
+    /// `readable`
+    struct Quiet(Conn, SendPool);
+
+    impl Quiet {
+        fn new() -> Self {
+            let hello = Hello { slots: 4, max_message: 64 };
+            let limits = Limits {
+                hello,
+                send_message: 64,
+                send_queue: 4,
+                wait_limit: 0,
+                wait_buffers: 0,
+            };
+            let mut conn = Conn::free(ConnId { index: 0, generation: 0 });
+            conn.stage = Stage::Open;
+            conn.visible = true;
+            conn.watch_readable = false;
+            conn.stream = Some(Stream::new(limits, hello));
+            Self(conn, SendPool::new(1, 1))
+        }
+
+        fn arrive(&mut self, kind: Kind, length: u32) {
+            let header = Header { kind, credits: 0, length }.encode();
+            let bytes = HEADER_BYTES + length;
+            let arrived = Arrived { header, bytes, immediate: false };
+            let stream = self.0.stream.as_mut().unwrap();
+            stream.receive(RecvBuf(0), arrived, &mut Returns::default()).unwrap();
+        }
+
+        fn break_off(&mut self) {
+            let stream = self.0.stream.as_mut().unwrap();
+            stream.gone(Drain::give_up(), local("broken".to_string()), &mut NoWire);
+        }
+
+        /// `readable`, `broken` and `peer_ended` of its event, if there is one
+        fn event(&mut self) -> Option<[bool; 3]> {
+            let event = self.0.event(&mut self.1)?;
+            Some([event.readable, event.broken, event.peer_ended])
+        }
+    }
+
+    #[test]
+    fn the_peers_end_is_reported_for_as_long_as_it_is_watched() {
+        let mut quiet = Quiet::new();
+        quiet.0.watch_peer_end = true;
+        quiet.arrive(Kind::Data, 5);
+        assert_eq!(quiet.event(), None);
+        // With the 5 bytes before it unread
+        quiet.arrive(Kind::End, 0);
+        for _ in 0..3 {
+            assert_eq!(quiet.event(), Some([false, false, true]));
+        }
+        quiet.0.watch_readable = true;
+        assert_eq!(quiet.event(), Some([true, false, true]));
+        quiet.0.watch_readable = false;
+        quiet.0.watch_peer_end = false;
+        assert_eq!(quiet.event(), None);
+        quiet.0.watch_peer_end = true;
+        assert_eq!(quiet.event(), Some([false, false, true]));
+        // A break doesn't take the end back
+        quiet.break_off();
+        assert_eq!(quiet.event(), Some([false, true, true]));
+        quiet.0.closed = true;
+        assert_eq!(quiet.event(), None);
+    }
+
+    #[test]
+    fn nobody_hears_of_the_peers_end_without_asking() {
+        let mut quiet = Quiet::new();
+        quiet.arrive(Kind::End, 0);
+        assert_eq!(quiet.event(), None);
+        quiet.0.watch_readable = true;
+        assert_eq!(quiet.event(), Some([true, false, false]));
+        // The same for one that is reported as accepted only now
+        (quiet.0.from_listener, quiet.0.announce) = (true, true);
+        assert_eq!(quiet.event(), Some([true, false, false]));
+        quiet.0.watch_peer_end = true;
+        assert_eq!(quiet.event(), Some([true, false, true]));
+    }
+
+    #[test]
+    fn a_break_without_the_peers_end_is_only_a_break() {
+        let mut quiet = Quiet::new();
+        quiet.0.watch_peer_end = true;
+        quiet.arrive(Kind::Data, 5);
+        quiet.break_off();
+        assert_eq!(quiet.event(), Some([false, true, false]));
+        // One that never got a stream
+        let mut quiet = Quiet::new();
+        quiet.0.watch_peer_end = true;
+        (quiet.0.stream, quiet.0.not_connected) = (None, Some(local("refused".to_string())));
+        assert_eq!(quiet.event(), Some([false, true, false]));
     }
 
     #[test]

@@ -32,6 +32,7 @@ const CASES: &[Case] = &[
     // The server side's points
     ("end-stays-reported", end_stays_reported),
     ("broken-can-be-muted", broken_can_be_muted),
+    ("peer-ended", peer_ended),
     ("wait-without-events", wait_without_events),
     ("quick-client-is-accepted", quick_client_is_accepted),
     ("early-messages", early_messages),
@@ -426,6 +427,126 @@ fn broken_can_be_muted() {
         assert!(matches!(&read, Err(ReadError::Broken(f)) if f.cause == Cause::Disconnected));
         assert!(wait(&mut pair.server)[0].broken);
     }
+}
+
+/// The peer's end alone, for a caller that has `readable` switched off
+fn peer_ended() {
+    let config = config(8, 4096, 0, 4);
+    let connect = || {
+        let mut pair = Pair::new(&config, &config);
+        let [here, there] = pair.connect();
+        pair.server.watch_readable(there, false).unwrap();
+        (pair, here, there)
+    };
+    // `peer_ended` and `broken` of the only event; none of `readable`
+    let look = |pair: &mut Pair| match wait(&mut pair.server)[..] {
+        [] => None,
+        [event] if !event.readable && !event.writable => Some((event.peer_ended, event.broken)),
+        ref other => panic!("{other:?}"),
+    };
+    let quiet = |pair: &mut Pair| {
+        pair.until("quiet", |pair| pair.server.arm().unwrap().then_some(()));
+    };
+    let mut buffer = [0; 9];
+
+    // Without asking nothing is reported, and nothing keeps the caller awake
+    let (mut pair, here, there) = connect();
+    assert_eq!(pair.client.write(here, b"bytes"), Ok(5));
+    pair.client.shutdown(here).unwrap();
+    pair.work(A_WHILE);
+    let info = pair.server.info(there).unwrap();
+    assert_eq!((info.end_received, info.unread_bytes), (true, 5));
+    assert_eq!(look(&mut pair), None);
+    quiet(&mut pair);
+    assert!(!woken(&pair.server, A_WHILE), "woken for nothing");
+    // Asked for late, with the bytes before it unread, then read, and after
+    // the end was read
+    pair.server.watch_peer_end(there, true).unwrap();
+    assert!(!pair.server.arm().unwrap(), "asleep in spite of the end");
+    for read in [Received::Bytes(5), Received::End, Received::End] {
+        for _ in 0..3 {
+            assert_eq!(look(&mut pair), Some((true, false)));
+        }
+        assert_eq!(pair.server.read(there, &mut buffer), Ok(read));
+    }
+    // Switched off and on again
+    pair.server.watch_peer_end(there, false).unwrap();
+    assert_eq!(look(&mut pair), None);
+    quiet(&mut pair);
+    pair.server.watch_peer_end(there, true).unwrap();
+    assert_eq!(look(&mut pair), Some((true, false)));
+    // The peer breaks off before this side has ended: both hold
+    pair.client.abort(here).unwrap();
+    pair.until("broken", |pair| {
+        wait(&mut pair.client);
+        look(pair).filter(|(_, broken)| *broken)
+    });
+    for _ in 0..3 {
+        assert_eq!(look(&mut pair), Some((true, true)));
+    }
+    pair.server.close(there).unwrap();
+    assert_eq!(look(&mut pair), None);
+    assert!(pair.server.watch_peer_end(there, true).is_err());
+
+    // The end wakes a caller that sleeps
+    let (mut pair, here, there) = connect();
+    pair.server.watch_peer_end(there, true).unwrap();
+    pair.work(A_WHILE);
+    quiet(&mut pair);
+    pair.client.shutdown(here).unwrap();
+    pair.until("told of the end", |pair| {
+        assert!(woken(&pair.server, Duration::from_secs(5)), "slept through the end");
+        let seen = look(pair);
+        if seen.is_none() {
+            // Woken by something else
+            quiet(pair);
+        }
+        seen.map(|seen| assert_eq!(seen, (true, false)))
+    });
+    // Both have ended, and the connection goes in order: it stays the end
+    pair.server.shutdown(there).unwrap();
+    pair.work(A_WHILE);
+    assert_eq!(look(&mut pair), Some((true, false)));
+    // The client hasn't asked, and has the end as `readable`
+    let events = wait(&mut pair.client);
+    assert!(
+        matches!(events[..], [event] if event.readable && !event.peer_ended),
+        "{events:?}"
+    );
+
+    // A break without an end is no end
+    let (mut pair, here, there) = connect();
+    pair.server.watch_peer_end(there, true).unwrap();
+    assert_eq!(pair.client.write(here, b"bytes"), Ok(5));
+    pair.work(A_WHILE);
+    assert_eq!(look(&mut pair), None);
+    pair.client.abort(here).unwrap();
+    let seen = pair.until("broken", |pair| {
+        wait(&mut pair.client);
+        look(pair)
+    });
+    assert_eq!(seen, (false, true));
+    pair.work(A_WHILE);
+    assert_eq!(look(&mut pair), Some((false, true)));
+
+    // Accepted, but not reported before the peer had ended
+    let mut pair = Pair::new(&config, &config);
+    let here = pair.client.connect(pair.address, 1).unwrap();
+    pair.until("open", |pair| {
+        pair.server.wait(&mut pair.events, 0, Some(Duration::ZERO)).unwrap();
+        wait(&mut pair.client).into_iter().find(|event| event.opened)
+    });
+    pair.client.shutdown(here).unwrap();
+    pair.work(A_WHILE);
+    let events = wait(&mut pair.server);
+    let there = match events[..] {
+        [event] if event.accepted && event.readable && !event.peer_ended => event.conn,
+        _ => panic!("{events:?}"),
+    };
+    pair.server.watch_readable(there, false).unwrap();
+    assert_eq!(look(&mut pair), None);
+    pair.server.watch_peer_end(there, true).unwrap();
+    assert_eq!(look(&mut pair), Some((true, false)));
 }
 
 /// Point 3: a refused write repeated with nothing but `wait(0, 0)` between the
@@ -1378,13 +1499,18 @@ fn asleep(side: &mut Side, done: impl Fn(&Side) -> bool) -> Slept {
 
 /// Sleep until the context's descriptor wakes, or for 10 s
 fn sleep(context: &Context) {
+    woken(context, Duration::from_secs(10));
+}
+
+/// Sleep, and say whether the context's descriptor woke within `limit`
+fn woken(context: &Context, limit: Duration) -> bool {
     let mut entry = libc::pollfd {
         fd: context.fd().as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
     // SAFETY: one valid entry
-    unsafe { libc::poll(&raw mut entry, 1, 10_000) };
+    unsafe { libc::poll(&raw mut entry, 1, limit.as_millis() as libc::c_int) > 0 }
 }
 
 /// A caller that sleeps while a close waits for a silent peer: its time limit
