@@ -3,7 +3,7 @@
 //!
 //! An HTTP body is `BODY_BYTES` of the pattern xylem's `verify = true` checks
 //! (book/src/guide/protocols/http.md), more than 128 KiB. A Redis answer is a
-//! 64-byte bulk string.
+//! 64-byte bulk string, or OK to AUTH.
 
 const BODY_BYTES: usize = 200_000;
 const VERIFY_SEED: u64 = 42;
@@ -41,6 +41,7 @@ impl Protocol {
 
     pub fn answer(self, request: &[u8]) -> Vec<u8> {
         match self {
+            Self::Redis if request.starts_with(b"*2\r\n$4\r\nAUTH\r\n") => b"+OK\r\n".to_vec(),
             Self::Redis => format!("$64\r\n{}\r\n", "0123456789abcdef".repeat(4)).into_bytes(),
             Self::Http => {
                 let path = request.strip_prefix(b"GET ").expect("not a GET");

@@ -442,6 +442,27 @@ pub trait ConnectionGroup {
     /// used for all later operations on the connection.
     fn add_connection(&mut self, target: &SocketAddr) -> Result<usize>;
 
+    /// Create and connect a new connection to each of `targets`, in order
+    ///
+    /// Blocks until all are established, and returns their connection IDs.
+    /// Calls `starting` with the index of a target right before its connect
+    /// starts. The first failure ends it, and comes with its target's index;
+    /// the other connections are then in the group or on their way into it.
+    ///
+    /// The default connects one after another. A group may have several
+    /// connects under way at once.
+    fn add_connections(
+        &mut self,
+        targets: &[SocketAddr],
+        starting: &mut dyn FnMut(usize),
+    ) -> std::result::Result<Vec<usize>, (usize, Error)> {
+        let connect = |(index, target)| {
+            starting(index);
+            self.add_connection(target).map_err(|error| (index, error))
+        };
+        targets.iter().enumerate().map(connect).collect()
+    }
+
     /// Send all of `data` on `conn_id`
     ///
     /// Either every byte is handed to the transport or an error is returned;

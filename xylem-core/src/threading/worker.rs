@@ -4506,6 +4506,27 @@ mod tests {
         worker.check_setup_deadlines(opened_ns + 5_000_000).unwrap_err();
     }
 
+    /// The first connection's deadline doesn't pay for each of the others'
+    /// connects, if the transport has them under way at once
+    #[test]
+    fn connects_under_way_at_once_do_not_add_up_in_a_setup_deadline() {
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().connect_time = Duration::from_secs(4);
+        let mut worker = two_connection_worker(&factory);
+        let protocol = worker.protocols.get_mut(&0).unwrap();
+        protocol.setup = 1;
+        protocol.report_setup = true;
+        worker.set_setup_timeout(Duration::from_secs(6));
+        worker.arm_setup_deadlines();
+        assert_eq!(worker.setup_deadlines.len(), 2);
+        let now_ns = timing::time_ns();
+        worker.check_setup_deadlines(now_ns).unwrap();
+        // The connects themselves count
+        let error = worker.check_setup_deadlines(now_ns + 2_000_000_000).unwrap_err();
+        assert!(error.to_string().contains("connection 0 (Fake): connection setup"), "{error}");
+    }
+
     #[test]
     fn a_finished_setup_outlives_its_setup_deadline() {
         let factory = FakeFactory::default();

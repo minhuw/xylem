@@ -1,6 +1,6 @@
 # RDMA
 
-`transport = "rdma"` carries each connection's byte stream over a reliable RDMA connection instead of TCP. Any protocol that runs over `tcp` runs over it. It never falls back to TCP: without an RDMA device that reaches the target, the run fails while it connects.
+`transport = "rdma"` carries each connection's byte stream over a reliable RDMA connection instead of TCP. Any protocol that runs over `tcp` runs over it. It never falls back to TCP: without an RDMA device that reaches the target, the run fails at its start.
 
 ## Building
 
@@ -28,7 +28,7 @@ A server in Rust can use xylem's own implementation, the crate `xylem-rdma` of t
 
 A server with an implementation of its own follows the wire format, version 1, which [`xylem-rdma/FORMAT.md`](https://github.com/minhuw/xylem/blob/main/xylem-rdma/FORMAT.md) describes.
 
-Give the server a long backlog for its listener. Requests to connect beyond the backlog are dropped without an answer, and the client's kernel repeats them only after more than 4 s. So a server with a small backlog makes a run start slowly, which looks like a fault of xylem.
+Give the server a long backlog for its listener. Requests to connect beyond the backlog are dropped without an answer, and the client's kernel repeats them only after more than 4 s. So a server with a small backlog makes a run start slowly, which looks like a fault of xylem. Each worker thread has at most 8 connects under way at once, so a backlog of 8 times the threads is enough.
 
 ## Configuration
 
@@ -62,7 +62,7 @@ wait_limit = 65536
 
 The default `wait_limit` is meant for lost packets. RDMA repeats a lost packet after about a second, and until then the server hands no slots back. 64 KiB hold 1,000 requests of 64 bytes, on top of the 64 messages on their way. Raise it if a connection sends more than that in a second, or accept that xylem holds back what doesn't fit.
 
-Nothing is reduced silently: if the device or the system can't provide what the settings need, the run fails while it connects, and the error names the limit, the value needed and the value available. All buffers are locked memory, for each connection about (2 x `slots` + 3) x `max_message` + `wait_limit` bytes. If the error names `RLIMIT_MEMLOCK`, raise the limit on locked memory (`ulimit -l`).
+Nothing is reduced silently: if the device or the system can't provide what the settings need, the run fails at its start, and the error names the limit, the value needed and the value available. All buffers are locked memory, for each connection about (2 x `slots` + 3) x `max_message` + `wait_limit` bytes. If the error names `RLIMIT_MEMLOCK`, raise the limit on locked memory (`ulimit -l`).
 
 Validation rejects what the transport can't do:
 
@@ -95,7 +95,11 @@ Each worker thread also reports [`rdma`](../output-formats.md#worker-threads): t
 
 ## Slow connects
 
-A connect may take up to 15 s, because the kernel repeats a lost handshake packet only after more than 4 s. [`experiment.setup_timeout`](../../reference/schema.md) (10 s by default) starts with each connect too, and runs on while the other connections open. It applies to protocols that set up a connection first, such as Redis with AUTH or HTTP/2, so there a slow connect can fail the run sooner. Raise it if the network loses packets.
+Each worker thread first opens the RDMA device and locks all its buffers, which can take seconds on a slow host. No connection's time runs yet. Then the thread opens its connections, up to 8 at once, so a slow connect doesn't hold up the others.
+
+As with every transport, [`experiment.setup_timeout`](../../reference/schema.md) (10 s by default) starts with each connect. If the protocol sets up a connection first, such as Redis with AUTH or HTTP/2, that setup must finish within it too. It starts only when all connections of all threads are open.
+
+The connect alone has the same limit here, with any protocol: a server that doesn't answer fails the run after `setup_timeout`, with an error that names the traffic group and the target. The kernel repeats a lost handshake packet only after more than 4 s, so with less than about 5 s a single lost packet fails the run. Raise `setup_timeout` if the network loses packets or the host is slow.
 
 ## Testing
 

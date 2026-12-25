@@ -1,12 +1,12 @@
 # The RDMA test's cases, run as root in the VM by tests/rdma/init.
 #
-# usage: guest.sh [CASE...]   (a b c d e f g; default: all)
+# usage: guest.sh [CASE...]   (a to k; default: all)
 #
 # Two software RDMA devices on the ends of a veth pair, in one network
 # namespace. Routing rules hide each address from the other side, so that
 # packets cross the veth instead of staying in the kernel.
 #
-# xylem runs with 2 threads of 16 connections. An emulated CPU is late for
+# xylem runs with 2 threads of 16 connections, or $connections. An emulated CPU is late for
 # nearly every send, so cases a and b accept late sends, and sends left over at
 # the window's end: as many as came due within the longest lateness of the run,
 # and only if nothing but the CPU held a send back. How late that is depends on
@@ -19,10 +19,13 @@
 # free, 64 KiB of them by default. The cases that need writes refused set a
 # small limit, SMALL_WAIT.
 
-CASES="${*:-a b c d e f g h}"
+CASES="${*:-a b c d e f g h i j k}"
 CLIENT=10.0.0.1
 SERVER=10.0.0.2
 failures=0
+# Of each thread, and experiment.setup_timeout: xylem's default
+connections=16
+setup_timeout=10s
 
 die() { echo "FAIL setup: $*"; exit 1; }
 pass() { echo "PASS $name: $*"; }
@@ -94,6 +97,7 @@ verify_body_size = 200000'
 name = "$name"
 duration = "$duration"
 drain_timeout = "$drain"
+setup_timeout = "$setup_timeout"
 seed = 1
 
 [[traffic_groups]]
@@ -102,7 +106,7 @@ transport = "rdma"
 protocol = "$protocol"
 target = "$SERVER:$port"
 threads = [0, 1]
-connections_per_thread = 16
+connections_per_thread = $connections
 max_pending_per_connection = $cap
 traffic_policy = $policy
 
@@ -239,9 +243,9 @@ load_cases() {
 
 # netem_lines add|change LOSS: for tc -batch, both sides
 netem_lines() {
-    printf 'qdisc %s dev %s root netem loss %s\n' $1 veth0 $2 $1 veth1 $2
+    printf 'qdisc %s dev %s root netem loss %s\n' $1 veth0 "$2" $1 veth1 "$2"
 }
-netem() { netem_lines add $1 | tc -batch - || die "netem $1"; }
+netem() { netem_lines add "$1" | tc -batch - || die "netem $1"; }
 netem_off() {
     for i in veth0 veth1; do tc qdisc del dev $i root || die "netem off"; done
 }
@@ -423,9 +427,56 @@ case_h() {
     expect_log "(nvme-tcp): connection closed during setup"
 }
 
+# A connect's request and its answer take 200 ms, so 64 of them one after
+# another take 12.8 s, however fast the host is: more than the setup timeout,
+# which runs from the first one's start and ends only with the AUTH of all. All
+# at once would be too many for the server, whose backlog has room for the 8
+# that each thread may have under way: the kernel drops the others, and xylem's
+# repeats them only after more than 4 s
+case_i() {
+    name=i-slow-connects
+    connections=64
+    start_server redis connections=128 backlog=16
+    netem "0% delay 100ms"
+    start_xylem redis "$CLOSED" 1 5s 20s '[traffic_groups.protocol_config.auth]' 'password = "secret"'
+    wait_xylem
+    netem_off
+    connections=16
+    expect_status 0
+    expect "every request answered, on 128 connections" '(.global.requests | .sent >= 128
+        and .sent == .completed and .errors == 0) and (.traffic_groups[0].connection_addrs | length == 128)'
+}
+
+case_j() {
+    # Room for 20 of the 32: the others are refused, whatever became of these
+    name=j-refused-among-many
+    start_server redis connections=20
+    start_xylem redis "$CLOSED" 1 2s 1s
+    wait_xylem
+    expect_status 1
+    expect_log "Traffic group 0: cannot open a connection to $SERVER:$port: .*no buffers for another"
+    expect_within 10000
+}
+
+# The server stops when 20 of the 32 are open, so nothing answers the others:
+# neither it nor its kernel, which knows only that it hasn't looked yet
+case_k() {
+    name=k-silent-among-many
+    setup_timeout=5s
+    start_server redis stop_after=20
+    start_xylem redis "$CLOSED" 1 2s 1s
+    wait_xylem
+    setup_timeout=10s
+    expect_status 1
+    expect_log "Traffic group 0: cannot open a connection to $SERVER:$port: .*longer than 5s"
+    # The 5 s, and time to start and to end on a busy host; less than the 15 s
+    # that the engine allows by default
+    expect_within 14000
+}
+
 for case in $CASES; do
     case $case in
-    [a-h]) ;;
+    [a-k]) ;;
     *) die "no case '$case'" ;;
     esac
     case_$case

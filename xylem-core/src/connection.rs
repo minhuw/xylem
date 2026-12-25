@@ -119,6 +119,19 @@ pub type UnixTrafficGroupConfig =
 type GroupConfig<Target> =
     (usize, Target, usize, usize, Box<dyn crate::scheduler::PolicyScheduler>);
 
+/// Connection IDs and addresses of new connections, one for each target, or the
+/// index of the target whose connection failed, and why
+type AddedConnections = std::result::Result<Vec<(usize, SocketAddr)>, (usize, crate::Error)>;
+
+/// A new connection of a traffic group
+struct Opened {
+    role: ConnectionRole,
+    /// See [`ConnectionState::opened_ns`]
+    opened_ns: u64,
+    connection_id: usize,
+    address: SocketAddr,
+}
+
 /// Timeout for stale TX queue entries (1 minute in nanoseconds)
 /// Entries older than this are cleaned up to prevent memory leaks from lost packets
 const TX_QUEUE_STALE_TIMEOUT_NS: u64 = 60_000_000_000;
@@ -1838,73 +1851,97 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         groups: Vec<TrafficGroupConfig>,
         roles: &HashMap<usize, Vec<ConnectionRole>>,
     ) -> Result<Self> {
-        Self::build(factory.create_group()?, groups, roles, |group, target| {
-            let connection_id = group.add_connection(target)?;
-            Ok((connection_id, *target))
+        Self::build(factory.create_group()?, groups, roles, |group, targets, starting| {
+            let targets: Vec<SocketAddr> = targets.iter().map(|target| **target).collect();
+            let ids = group.add_connections(&targets, starting);
+            let ids = ids.map_err(|(index, error)| (index, error.into()))?;
+            Ok(ids.into_iter().zip(targets).collect())
         })
     }
 
-    /// Build a pool by adding every group's connections to `group`
-    ///
-    /// `add_connection` opens one connection to a group's target and returns its
-    /// connection ID and the address recorded in its state. Each group's
-    /// scheduler assigns policies by the load connection's index within that
-    /// group; a control connection gets a closed-loop policy and sends only
-    /// while its protocol is setting it up.
-    fn build<T>(
-        mut group: G,
-        groups: Vec<GroupConfig<T>>,
+    /// Open the connections of all `groups` in `group`, with their roles;
+    /// returns those of each traffic group. See [`Self::build`].
+    fn open_connections<T>(
+        group: &mut G,
+        groups: &[GroupConfig<T>],
         roles: &HashMap<usize, Vec<ConnectionRole>>,
-        mut add_connection: impl FnMut(&mut G, &T) -> Result<(usize, SocketAddr)>,
-    ) -> Result<Self>
+        add_connections: impl FnOnce(&mut G, &[&T], &mut dyn FnMut(usize)) -> AddedConnections,
+    ) -> Result<Vec<Vec<Opened>>>
     where
         T: std::fmt::Display,
     {
-        let total_connections: usize = groups
-            .iter()
-            .map(|(group_id, _, count, _, _)| roles.get(group_id).map_or(*count, Vec::len))
-            .sum();
-        let mut connection_states = crate::slots::Slots::with_capacity(total_connections);
-        let mut connection_ids = Vec::with_capacity(total_connections);
-        let mut ready_heap = ReadyHeap::new();
-        let mut dispatchers: Vec<GroupDispatcher> = Vec::new();
-
-        for (
-            group_id,
-            target,
-            connection_count,
-            max_pending_per_connection,
-            mut policy_scheduler,
-        ) in groups
-        {
-            let group_dispatcher = policy_scheduler.dispatch_policy().map(|policy| {
-                dispatchers.push(GroupDispatcher::new(group_id, policy));
-                dispatchers.len() - 1
-            });
-            let load_roles;
-            let group_roles = match roles.get(&group_id) {
-                Some(group_roles) => group_roles.as_slice(),
-                None => {
-                    load_roles = vec![ConnectionRole::Load; connection_count];
-                    &load_roles
-                }
+        let mut group_roles = Vec::with_capacity(groups.len());
+        // The group ID and target of each connection, in the order they open
+        let mut wanted = Vec::new();
+        for (group_id, target, connection_count, _, _) in groups {
+            let roles = match roles.get(group_id) {
+                Some(roles) => roles.clone(),
+                None => vec![ConnectionRole::Load; *connection_count],
             };
-            let load = group_roles.iter().filter(|&&role| role == ConnectionRole::Load).count();
-            if load != connection_count {
+            let load = roles.iter().filter(|&&role| role == ConnectionRole::Load).count();
+            if load != *connection_count {
                 return Err(crate::Error::Config(format!(
                     "Traffic group {group_id}: the protocol asked for {load} load connections, \
                      not the {connection_count} configured"
                 )));
             }
+            wanted.extend(roles.iter().map(|_| (group_id, target)));
+            group_roles.push(roles);
+        }
+
+        let targets: Vec<&T> = wanted.iter().map(|&(_, target)| target).collect();
+        let mut opened_ns = Vec::with_capacity(targets.len());
+        let mut starting = |_| opened_ns.push(crate::timing::time_ns());
+        let added = add_connections(group, &targets, &mut starting).map_err(|(index, e)| {
+            let (group_id, target) = wanted[index];
+            e.context(format_args!(
+                "Traffic group {group_id}: cannot open a connection to {target}"
+            ))
+        })?;
+        let mut added = added.into_iter().zip(opened_ns);
+        let mut opened = |role| {
+            let ((connection_id, address), opened_ns) = added.next().expect("one for each target");
+            Opened { role, opened_ns, connection_id, address }
+        };
+        Ok(group_roles
+            .into_iter()
+            .map(|roles| roles.into_iter().map(&mut opened).collect())
+            .collect())
+    }
+
+    /// Build a pool by adding every group's connections to `group`
+    ///
+    /// `add_connections` opens a connection to each target it gets, as
+    /// [`ConnectionGroup::add_connections`] does, and returns their connection
+    /// IDs and the addresses recorded in their states. Each group's scheduler
+    /// assigns policies by the load connection's index within that group; a
+    /// control connection gets a closed-loop policy and sends only while its
+    /// protocol is setting it up.
+    fn build<T>(
+        mut group: G,
+        groups: Vec<GroupConfig<T>>,
+        roles: &HashMap<usize, Vec<ConnectionRole>>,
+        add_connections: impl FnOnce(&mut G, &[&T], &mut dyn FnMut(usize)) -> AddedConnections,
+    ) -> Result<Self>
+    where
+        T: std::fmt::Display,
+    {
+        let opened = Self::open_connections(&mut group, &groups, roles, add_connections)?;
+        let total_connections = opened.iter().map(Vec::len).sum();
+        let mut connection_states = crate::slots::Slots::with_capacity(total_connections);
+        let mut connection_ids = Vec::with_capacity(total_connections);
+        let mut ready_heap = ReadyHeap::new();
+        let mut dispatchers: Vec<GroupDispatcher> = Vec::new();
+
+        for ((group_id, _, _, max_pending_per_connection, mut policy_scheduler), opened) in
+            groups.into_iter().zip(opened)
+        {
+            let group_dispatcher = policy_scheduler.dispatch_policy().map(|policy| {
+                dispatchers.push(GroupDispatcher::new(group_id, policy));
+                dispatchers.len() - 1
+            });
             let mut load_index = 0;
-            for &role in group_roles {
-                let opened_ns = crate::timing::time_ns();
-                let (connection_id, address) =
-                    add_connection(&mut group, &target).map_err(|e| {
-                        e.context(format_args!(
-                            "Traffic group {group_id}: cannot open a connection to {target}"
-                        ))
-                    })?;
+            for Opened { role, opened_ns, connection_id, address } in opened {
                 // A control connection takes no arrivals of the group's
                 // dispatcher: it sends its setup requests off the heap
                 let (mut policy, dispatcher) = match role {
@@ -1919,7 +1956,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                 };
 
                 // The first call starts the connection's intended schedule once
-                // it is connected, or for a group-dispatched connection, the
+                // all are connected, or for a group-dispatched connection, the
                 // group's; anchoring the schedules restarts it. Then add it to
                 // the heap or its dispatcher's idle list.
                 let now_ns = crate::timing::time_ns();
@@ -3742,10 +3779,14 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug>
         // Placeholder address for Unix sockets (not used for actual connections)
         let placeholder_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
 
-        Self::build(factory.create_group()?, groups, roles, |group, path| {
-            let connection_id = group.add_connection_path(path)?;
-            // Unix sockets don't have a SocketAddr
-            Ok((connection_id, placeholder_addr))
+        Self::build(factory.create_group()?, groups, roles, |group, paths, starting| {
+            let connect = |(index, path): (usize, &&String)| {
+                starting(index);
+                let id = group.add_connection_path(path).map_err(|e| (index, e.into()))?;
+                // Unix sockets don't have a SocketAddr
+                Ok((id, placeholder_addr))
+            };
+            paths.iter().enumerate().map(connect).collect()
         })
     }
 }
@@ -4635,6 +4676,32 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_refused_among_many_fails_the_pool_naming_its_own_group() {
+        let factory = test_support::FakeFactory::default();
+        {
+            let mut io = factory.0.lock().unwrap();
+            io.connect_error =
+                Some(|| xylem_transport::Error::Connection("Connection refused".into()));
+            io.connect_error_after = 3;
+        }
+        let group = |id, target: &str, count| -> TrafficGroupConfig {
+            let scheduler = crate::scheduler::UniformPolicyScheduler::closed_loop();
+            (id, target.parse().unwrap(), count, 1, Box::new(scheduler))
+        };
+        let groups = vec![
+            group(4, "127.0.0.1:1", 2),
+            group(9, "127.0.0.1:2", 3),
+            group(5, "127.0.0.1:3", 1),
+        ];
+        let pool = ConnectionPool::<_, u64>::new_multi_group_with_targets(&factory, groups);
+        assert_eq!(
+            pool.err().expect("built a pool whose connection failed").to_string(),
+            "Connection error: Traffic group 9: cannot open a connection to 127.0.0.1:2: \
+             Connection refused"
+        );
+    }
+
+    #[test]
     fn scheduled_send_measures_lag_from_the_intended_time() {
         let factory = test_support::FakeFactory::default();
         factory.0.lock().unwrap().live_timestamps = true;
@@ -5431,6 +5498,11 @@ pub(crate) mod test_support {
         /// `add_connection` fails with this, as a transport fails to set a
         /// socket up
         pub connect_error: Option<fn() -> xylem_transport::Error>,
+        /// Connections that connect before `connect_error` applies
+        pub connect_error_after: usize,
+        /// How long a connect takes, on the test's clock. Those of one call of
+        /// `add_connections` are under way at once.
+        pub connect_time: Duration,
         /// `poll_tx_timestamps` fails with this, as reading an error queue can
         pub tx_error: Option<fn() -> xylem_transport::Error>,
         /// Reconnect behavior for tests
@@ -5524,6 +5596,8 @@ pub(crate) mod test_support {
                 write_interest: Vec::new(),
                 writable: false,
                 connect_error: None,
+                connect_error_after: 0,
+                connect_time: Duration::ZERO,
                 tx_error: None,
                 reconnect_mode: ReconnectMode::Immediate,
                 connecting: Vec::new(),
@@ -5585,12 +5659,32 @@ pub(crate) mod test_support {
         }
 
         fn add_connection(&mut self, _: &SocketAddr) -> xylem_transport::Result<usize> {
-            if let Some(error) = self.io.lock().unwrap().connect_error {
+            let io = self.io.lock().unwrap();
+            if let Some(error) =
+                io.connect_error.filter(|_| self.connections >= io.connect_error_after)
+            {
                 return Err(error());
             }
+            crate::timing::test_clock::advance(io.connect_time);
+            drop(io);
             let id = self.connections;
             self.connections += 1;
             Ok(id)
+        }
+
+        fn add_connections(
+            &mut self,
+            targets: &[SocketAddr],
+            starting: &mut dyn FnMut(usize),
+        ) -> std::result::Result<Vec<usize>, (usize, xylem_transport::Error)> {
+            let connect_time = std::mem::take(&mut self.io.lock().unwrap().connect_time);
+            let connect = |(index, target)| {
+                starting(index);
+                self.add_connection(target).map_err(|error| (index, error))
+            };
+            let ids = targets.iter().enumerate().map(connect).collect();
+            crate::timing::test_clock::advance(connect_time);
+            ids
         }
 
         fn send(

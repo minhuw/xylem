@@ -863,7 +863,10 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 // The thread's groups share its connection group
                 let connections = member_max_connections(&config_for_worker, groups_for_thread)?;
                 let connections = u32::try_from(connections).map_err(anyhow::Error::from)?;
-                let mut factory = xylem_transport::RdmaTransportFactory::new(connections);
+                // The first connection's target tells the device
+                let mut factory =
+                    xylem_transport::RdmaTransportFactory::new(default_target, connections)
+                        .connect_timeout(config_for_worker.experiment.setup_timeout);
                 if let Some(rdma) = &config_for_worker.rdma {
                     if let Some(slots) = rdma.slots {
                         factory = factory.slots(slots.get());

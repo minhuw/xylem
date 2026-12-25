@@ -2,6 +2,8 @@
 //!
 //! usage: server http|redis ADDR PORT [OPTION=N...]
 //!   slots         messages each connection can hold for its client
+//!   connections   most connections at once; it refuses any beyond them
+//!   backlog       requests to connect it can have waiting (128)
 //!   delay_us      wait before each answer, reading nothing meanwhile
 //!   close_after   after N answers, end the connection's stream, wait for the
 //!                 client to close, and close
@@ -151,11 +153,14 @@ fn main() {
     };
     let mut server_options = Options::default();
     let mut stop_after = None;
+    let mut backlog = 128;
     for option in options {
         let (name, value) = option.split_once('=').expect("OPTION=N");
         let value: u64 = value.parse().unwrap();
         match name {
             "slots" => config.slots = value.try_into().unwrap(),
+            "connections" => config.max_connections = value.try_into().unwrap(),
+            "backlog" => backlog = value.try_into().unwrap(),
             "delay_us" => server_options.delay = Duration::from_micros(value),
             "close_after" => server_options.close_after = Some(value),
             "drop_after" => server_options.drop_after = Some(value),
@@ -171,7 +176,7 @@ fn main() {
         buffer: vec![0; INPUT_BYTES],
     };
     let address = format!("{address}:{port}").parse().unwrap();
-    server.context.attach(Listener::bind(address, 128).unwrap(), 0).unwrap();
+    server.context.attach(Listener::bind(address, backlog).unwrap(), 0).unwrap();
     println!("listening");
     let (mut events, mut accepted) = (Vec::new(), 0);
     loop {
