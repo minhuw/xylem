@@ -415,6 +415,11 @@ impl Stream {
         self.sent();
     }
 
+    /// Whether some message was not confirmed, or is not yet
+    pub fn unconfirmed(&self) -> bool {
+        self.data_unconfirmed || self.control_unconfirmed || !self.in_flight.is_empty()
+    }
+
     /// Whether a DATA message can go out now
     fn can_send(&self) -> bool {
         self.free_slots > 0 && self.data_in_flight < self.limits.send_queue && !self.stopped

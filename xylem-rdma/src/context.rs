@@ -39,6 +39,17 @@ const RESOLVE_LIMIT: Duration = Duration::from_millis(250);
 /// forever.
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
+/// How long a finished queue pair is kept if the peer hasn't confirmed all of
+/// its messages
+///
+/// Software RDMA (`rdma_rxe`) sends its packets through the kernel's network
+/// stack, and `ibv_destroy_qp` waits until all of them are gone. Those for a
+/// neighbour that doesn't answer stay until the kernel stops asking for its
+/// address: 3 s with its defaults (`mcast_solicit` times `retrans_time_ms`).
+/// Cards build their packets themselves, and only keep the queue pair longer.
+/// Meanwhile the device can have more of them than `max_connections`.
+const LINGER: Duration = Duration::from_secs(4);
+
 // The descriptors of the epoll set; a listener's name is its ID
 const CONNECTIONS: u64 = 0;
 const DEVICE: u64 = 1;
@@ -375,7 +386,8 @@ type ByNumber = HashMap<u32, u32, BuildHasherDefault<NumberHasher>>;
 ///
 /// Dropping it breaks off every connection without waiting for any peer. For
 /// an orderly end, [`close`](Self::close) them and [`wait`](Self::wait) until
-/// [`totals`](Self::totals) has no `closing` left.
+/// [`totals`](Self::totals) has no `closing` left. With software RDMA the drop
+/// can take about 3 s if a peer has become unreachable just before.
 #[derive(Debug)]
 pub struct Context {
     config: Config,
@@ -401,6 +413,9 @@ pub struct Context {
     /// Time limits. One that isn't its connection's `deadline` any more is
     /// out of date.
     deadlines: BinaryHeap<Reverse<(Instant, ConnId)>>,
+    /// Queue pairs that no connection has any more, and when to destroy them
+    /// (see [`LINGER`]), in this order
+    lingering: VecDeque<(Instant, Qp)>,
 
     returns: Returns,
     completions: Vec<Completion>,
@@ -618,6 +633,7 @@ impl Context {
             dirty: Vec::new(),
             draining: Vec::new(),
             deadlines: BinaryHeap::new(),
+            lingering: VecDeque::new(),
             returns: Returns::default(),
             completions: Vec::with_capacity(BATCH),
             recv_posted: sizes.recv_buffers,
@@ -754,7 +770,9 @@ impl Context {
             }
             self.deadlines.pop();
         }
-        let next = self.deadlines.peek().map(|Reverse((when, _))| *when);
+        let limit = self.deadlines.peek().map(|Reverse((when, _))| *when);
+        let destroy = self.lingering.front().map(|(when, _)| *when);
+        let next = limit.into_iter().chain(destroy).min();
         let after = next.map(|when| when.saturating_duration_since(Instant::now()));
         if let Err(error) = self.sleeper.set_timer(after) {
             return Err(self.fail(format!("timerfd_settime: {error}")));
@@ -1202,6 +1220,12 @@ impl Context {
                 self.conns[id.index()].deadline = None;
                 self.expired(id.index)?;
             }
+        }
+        while self.lingering.front().is_some_and(|(when, _)| *when <= now) {
+            if !self.step(keep) {
+                return Ok(());
+            }
+            self.lingering.pop_front();
         }
         Ok(())
     }
@@ -1758,7 +1782,12 @@ impl Context {
     fn gone(&mut self, index: u32, drained: Drained) {
         let conn = &mut self.conns[index as usize];
         // From here on no work request refers to its buffers
-        conn.qp = None;
+        let qp = conn.qp.take();
+        if conn.stream.as_ref().is_some_and(Stream::unconfirmed) {
+            self.lingering.extend(qp.map(|qp| (Instant::now() + LINGER, qp)));
+        } else {
+            drop(qp);
+        }
         if let Some(number) = conn.qp_number.take() {
             self.by_qp.remove(&number);
         }

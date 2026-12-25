@@ -63,6 +63,7 @@ const CASES: &[Case] = &[
     ("stopped", stopped),
     ("vanished", vanished),
     ("one-way-loss", one_way_loss),
+    ("lost-neighbour", lost_neighbour),
     ("loss", loss),
     ("loss-short", loss_short),
     ("never-sleeps", never_sleeps),
@@ -1375,6 +1376,17 @@ fn asleep(side: &mut Side, done: impl Fn(&Side) -> bool) -> Slept {
     slept
 }
 
+/// Sleep until the context's descriptor wakes, or for 10 s
+fn sleep(context: &Context) {
+    let mut entry = libc::pollfd {
+        fd: context.fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid entry
+    unsafe { libc::poll(&raw mut entry, 1, 10_000) };
+}
+
 /// A caller that sleeps while a close waits for a silent peer: its time limit
 /// wakes it
 fn sleep_timer() {
@@ -1387,14 +1399,7 @@ fn sleep_timer() {
     while pair.server.totals().closing > 0 {
         // `arm` may finish the close itself, and then nothing is left to wake
         if pair.server.arm().unwrap() && pair.server.totals().closing > 0 {
-            let events = libc::POLLIN;
-            let mut entry = libc::pollfd {
-                fd: pair.server.fd().as_raw_fd(),
-                events,
-                revents: 0,
-            };
-            // SAFETY: one valid entry
-            unsafe { libc::poll(&raw mut entry, 1, 10_000) };
+            sleep(&pair.server);
         }
         wait(&mut pair.server);
     }
@@ -1684,6 +1689,13 @@ fn one_way_loss() {
         let config = config(4, 1024, 0, 2);
         let mut pair = Pair::new(&config, &config);
         let [here, there] = pair.connect();
+        // The server's end has to arrive. If the kernel asked for the client's
+        // address just now, the answer would be lost and the end never sent;
+        // `lost_neighbour` is about that.
+        let address = std::fs::read_to_string("/sys/class/net/veth0/address").unwrap();
+        let known = ["neigh", "replace", "10.0.0.1", "lladdr", address.trim(), "dev", "veth1"];
+        let known = Command::new("ip").args(known).args(["nud", "reachable"]).status().unwrap();
+        assert!(known.success());
         // Nothing of the client's arrives any more
         netem("veth0", Some("100%"));
         if with_data {
@@ -1716,6 +1728,47 @@ fn one_way_loss() {
         assert!(matches!(pair.server.read(there, &mut [0]), Err(ReadError::Broken(_))));
         netem("veth0", None);
     }
+}
+
+/// How many queue pairs the server's device has
+fn queue_pairs() -> u32 {
+    let out = Command::new("rdma").args(["resource", "show"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let line = text.lines().find(|line| line.contains(" rxe1:")).unwrap();
+    let mut words = line.split_whitespace().skip_while(|word| *word != "qp").skip(1);
+    words.next().unwrap().parse().unwrap()
+}
+
+/// The peer goes, and then the kernel's knowledge of its hardware address, as
+/// happens after a while. The last packets to it wait in the kernel until it
+/// stops asking, after 3 s, and software RDMA destroys no queue pair before
+/// they are gone. The thread must not wait with it.
+fn lost_neighbour() {
+    let config = config(4, 1024, 0, 2);
+    let mut pair = Pair::new(&config, &config);
+    let without = queue_pairs();
+    let [_, there] = pair.connect();
+    assert_eq!(queue_pairs(), without + 1);
+    netem("veth0", Some("100%"));
+    assert_eq!(pair.server.write(there, b"lost"), Ok(4));
+    // The device gives up after more than 4 s. Its last tries shall wait.
+    pair.work(Duration::from_millis(2500));
+    let forget = ["neigh", "del", "10.0.0.1", "dev", "veth1"];
+    assert!(Command::new("ip").args(forget).status().unwrap().success());
+    pair.until("broken", |pair| wait(&mut pair.server).into_iter().find(|event| event.broken));
+    let start = Instant::now();
+    pair.server.close(there).unwrap();
+    assert_eq!(queue_pairs(), without + 1);
+    // It goes later, which also wakes a caller that sleeps
+    while queue_pairs() > without {
+        if pair.server.arm().unwrap() && queue_pairs() > without {
+            sleep(&pair.server);
+        }
+        wait(&mut pair.server);
+    }
+    let took = start.elapsed();
+    println!("destroyed {took:?} after the break");
+    assert!(took < Duration::from_secs(8), "destroyed after {took:?}");
 }
 
 fn loss() {
