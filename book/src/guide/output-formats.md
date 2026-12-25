@@ -452,7 +452,10 @@ NIC clock was converted to xylem's clock:
 - `rejected_samples`: readings refused because a clock did not move forward.
 - `converted_rx_stamps`, `unconverted_rx_stamps`: receives whose RX hardware
   timestamp was converted, and receives without one (or before the first
-  fit), whose requests have no kernel split.
+  fit). They count receives, not requests: a request has no kernel split if
+  the receive that completed its response had none. Long responses that are
+  read late can lose theirs, see
+  [NIC timestamps](transports/ntcp.md#nic-timestamps-dpdk).
 
 ### Worker threads
 

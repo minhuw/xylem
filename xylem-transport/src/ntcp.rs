@@ -110,10 +110,17 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 /// Timebase of the ticks passed to ntcp: nanoseconds from [`crate::time_ns`]
 const UNITS_PER_SECOND: u64 = 1_000_000_000;
 
-/// RX timestamp ranges kept per connection with NIC timestamps: a read's
-/// timestamps describe its last byte, and a few ranges cover the segments
-/// that one read takes together
-pub const NIC_RX_TIMESTAMP_RANGES: usize = 4;
+/// RX timestamp ranges kept per connection with NIC timestamps
+///
+/// Each unread segment takes one: ntcp joins neighbours only if their
+/// timestamps are equal, and a NIC's are not. With all taken, ntcp drops the
+/// timestamp of the segment that arrives, so a response read late loses its
+/// last byte's, the only one a read reports. This many hold a response of
+/// 128 KiB at an MTU of 1500, however late it is read: 91 full segments, or
+/// 96 from a server that writes 4 KiB at a time. They take 10 KiB a
+/// connection (80 bytes each) from its start, and ntcp compares each
+/// arriving segment's timestamp with those held.
+pub const NIC_RX_TIMESTAMP_RANGES: usize = 128;
 
 /// TX timestamp records per connection with NIC timestamps beyond one per
 /// request in flight: a send split over several writes requests one per
@@ -4721,10 +4728,55 @@ mod tests {
         group.close_all().unwrap();
     }
 
+    /// A response of 128 KiB that is read only once all of it arrived: each
+    /// segment took a range of its own, and the last byte's is still there
+    #[test]
+    fn nic_timestamps_cover_a_long_response_that_is_read_late() {
+        const RESPONSE: usize = 128 * 1024;
+        let (a, b) = link();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server =
+            std::thread::spawn(move || run_echo_server_at(b, 1500, RESPONSE, &server_stop));
+        let mut config = nic_config();
+        // Room for the response from the start, which autotuning would make
+        config.tcp.connection.receive_capacity = 4 * RESPONSE;
+        let mut group = NtcpConnectionGroup::new(config, NicWire(a, Arc::default())).unwrap();
+        group.enable_nic_timestamps().unwrap();
+        let id = group.add_connection(&server_addr()).unwrap();
+        let conn = group.slots.handle(id).unwrap();
+        let data: Vec<u8> = (0..RESPONSE).map(|i| (i % 251) as u8).collect();
+        let mut buf = vec![0; RESPONSE];
+        let mut ready = Vec::new();
+        for round in 0..5 {
+            group.send(id, &data).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let unread = group.transport_info(id).unwrap().receive_used;
+                if unread == RESPONSE {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "round {round}: only {unread} bytes arrived");
+                group.poll(Duration::from_millis(1), &mut ready).unwrap();
+            }
+            // 1448 bytes a segment: 90.5 of them
+            let held = group.network().rx_timestamp_status(conn).unwrap();
+            assert!(held.retained_ranges >= 91 || held.lost_bytes > 0, "{held:?}");
+            let RecvOutcome::Data { len, timestamp } = group.recv(id, &mut buf).unwrap() else {
+                panic!("round {round}: nothing to read");
+            };
+            assert!(buf[..len] == data[..], "round {round}: another echo");
+            assert!(timestamp.kernel().is_some(), "round {round}: no stamp, {held:?}");
+        }
+        assert_eq!(group.clock_calibration().unwrap().unconverted, 0);
+        group.close_all().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
     /// A segment for the device to split is scheduled as a whole: the write's
-    /// last byte has its stamp, between the send and its echo. (The echo may
-    /// lack one, with or without TSO: it takes more than
-    /// [`NIC_RX_TIMESTAMP_RANGES`] packets.)
+    /// last byte has its stamp, between the send and its echo, whose last
+    /// byte has one too
     #[test]
     fn nic_timestamps_stamp_writes_that_the_device_splits() {
         let (a, b) = link();
@@ -4740,11 +4792,13 @@ mod tests {
             let before = now_ticks();
             let tx = group.send(id, &data).unwrap().tx.expect("a TX range with NIC timestamps");
             assert_eq!(tx.end, round * 10_000);
-            assert!(recv_exact(&mut group, id, data.len()) == data, "round {round}: another echo");
+            let (echo, rx) = recv_stamped(&mut group, id, data.len());
+            assert!(echo == data, "round {round}: another echo");
             let after = now_ticks();
             group.poll_tx_timestamps(&mut stamps).unwrap();
             let sent = stamps.iter().find(|s| s.tx_end == tx.end).expect("the Scheduled stamp");
             assert!((before..=after).contains(&sent.timestamp.nanos), "{before} {sent:?} {after}");
+            assert!(rx.unwrap().kernel().is_some(), "round {round}: the echo has no stamp");
         }
         assert!(segments.lock().unwrap().len() >= 20, "{:?}", segments.lock().unwrap());
         group.close_all().unwrap();
