@@ -93,8 +93,8 @@ pub const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// entries for 1000 connections takes up to 30 us in a release build
 const PREPARE_SLACK_NS: u64 = 200_000;
 
-/// How long a thread that finished preloading waits in a poll for the
-/// others to finish
+/// How long a thread that finished preloading, or its warmup, waits in a
+/// poll for the others to finish
 const PRELOAD_BARRIER_POLL: Duration = Duration::from_millis(1);
 
 /// How long a worker waiting at the start gate polls its transport before
@@ -239,21 +239,6 @@ fn nic_rx_drops_verdict(
              measurement window on {scope}, whose rx_missed is not measured: the instrument, \
              not the server, lost frames"
         )),
-    }
-}
-
-fn prepared_start(mut ticket: PreloadTicket) -> Option<u64> {
-    ticket.arrive();
-    loop {
-        match ticket.poll() {
-            PreloadWait::Start(ns) => {
-                wait_until(ns);
-                return Some(ns);
-            }
-            // Leave pending warmup replies with the transport for the receive loop.
-            PreloadWait::Waiting => std::thread::sleep(Duration::from_micros(50)),
-            PreloadWait::Abandoned => return None,
-        }
     }
 }
 
@@ -950,9 +935,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 );
                 self.read_nic_tx_start();
                 self.read_nic_rx_drops_start();
-                let Some(ns) = prepared_start(ticket) else {
-                    self.pool.close_all()?;
-                    return Ok(());
+                let Some(ns) = self.wait_for_window(ticket)? else {
+                    // Another thread failed; its error is the run's
+                    return self.stop_for_abort();
                 };
                 ns
             } else {
@@ -1124,6 +1109,52 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.pool.close_all()?;
 
         self.nic_rx_failure.take().map_or(Ok(()), Err)
+    }
+
+    /// Arrive at the rendezvous after warmup, then keep the transport going
+    /// until the window's start, which the threads share: receive what comes,
+    /// but send no request
+    ///
+    /// The replies still pending are to warmup requests, so none counts. As
+    /// no request follows them, the window starts on idle connections, and
+    /// the NIC counters read before the rendezvous cover no further load.
+    ///
+    /// Returns the window's start, once it is reached, or `None` if another
+    /// thread failed first.
+    fn wait_for_window(&mut self, mut ticket: PreloadTicket) -> Result<Option<u64>> {
+        // Data that answers no request is not the window's either
+        self.in_warmup = true;
+        ticket.arrive();
+        let mut start_ns = None;
+        let start_ns = loop {
+            if self.aborted() {
+                break None;
+            }
+            if start_ns.is_none() {
+                start_ns = match ticket.poll() {
+                    PreloadWait::Start(start_ns) => Some(start_ns),
+                    PreloadWait::Waiting => None,
+                    PreloadWait::Abandoned => break None,
+                };
+            }
+            let now_ns = timing::time_ns();
+            let wait_ns = match start_ns {
+                Some(start_ns) if now_ns >= start_ns => break Some(start_ns),
+                // Wake a millisecond early and spin, to start on time
+                Some(start_ns) => (start_ns - now_ns).saturating_sub(1_000_000),
+                None => PRELOAD_BARRIER_POLL.as_nanos() as u64,
+            };
+            let poll_timeout = self.busy_poll_timeout(Duration::from_nanos(wait_ns), now_ns);
+            self.process_responses(poll_timeout)?;
+            let now_ns = timing::time_ns();
+            if !self.ready_ids.is_empty() {
+                self.last_io_ns = now_ns;
+            }
+            self.expire_requests(now_ns)?;
+            self.check_setup_deadlines(now_ns)?;
+        };
+        self.in_warmup = false;
+        Ok(start_ns)
     }
 
     /// Whether another thread of the run failed; one relaxed load
@@ -2940,6 +2971,8 @@ mod tests {
         /// Done after this many requests: the window ends once they were
         /// answered or timed out, even if a busy machine takes long to run it
         quota: Option<u64>,
+        /// Take replies that answer no request
+        unsolicited: bool,
     }
 
     /// A masstree-like response the fake protocol parses when `tagged`: a
@@ -3018,6 +3051,10 @@ mod tests {
 
         fn is_done(&self) -> bool {
             self.quota.is_some_and(|quota| self.next_id >= quota)
+        }
+
+        fn accepts_unsolicited_responses(&self) -> bool {
+            self.unsolicited
         }
 
         fn name(&self) -> &'static str {
@@ -3472,6 +3509,186 @@ mod tests {
         for (_, _, counts) in results {
             assert_eq!(counts, Default::default());
         }
+    }
+
+    /// A worker keeps polling its transport between the rendezvous after
+    /// warmup and the window's start, 10 ms later: a user-space stack makes
+    /// no progress in between otherwise
+    #[test]
+    fn a_worker_polls_its_transport_until_the_window_starts() {
+        let runtime = crate::threading::ThreadingRuntime::new(1);
+        let results = runtime
+            .run_workers_with_preparation(true, |_, start, ticket| {
+                // Time off the CPU doesn't count, so no poll is missed for it
+                let _clock = timing::test_clock::TestClock::start();
+                let factory = FakeFactory::default();
+                factory.0.lock().unwrap().nic_tx_port = Some(3);
+                let mut worker =
+                    fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+                worker.config.duration = Duration::from_millis(1);
+                worker.set_warmup(Duration::from_millis(5));
+                worker.set_warmup_preparation(ticket);
+                worker.run_with_start(start)?;
+                let io = factory.0.lock().unwrap();
+                // The worker's last step before the rendezvous
+                let arrived_ns = io.nic_tx_reads[0].ended_ns;
+                let start_ns = worker.stats.experiment_start_ns();
+                let polls: Vec<_> = io
+                    .poll_times
+                    .iter()
+                    .filter(|&&at| arrived_ns < at && at < start_ns)
+                    .map(|at| start_ns - at)
+                    .collect();
+                Ok((start_ns - arrived_ns, polls))
+            })
+            .unwrap();
+        let (waited_ns, polls) = &results[0];
+        assert!(*waited_ns >= crate::threading::START_DELAY_NS, "waited {waited_ns} ns");
+        let first = polls.first().expect("no poll between the rendezvous and the window");
+        let last = polls.last().unwrap();
+        assert!(waited_ns - first < 1_000_000, "first poll {first} of {waited_ns} ns before");
+        assert!(*last < 100_000, "last poll {last} ns before the window");
+    }
+
+    /// Wait until `done` holds for `io`, or fail with what did not happen
+    fn wait_for(
+        io: &std::sync::Mutex<FakeIo>,
+        what: &str,
+        done: impl Fn(&FakeIo) -> bool,
+    ) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done(&io.lock().unwrap()) {
+            if std::time::Instant::now() >= deadline {
+                return Err(crate::Error::Other(format!("the worker did not {what}")));
+            }
+            thread::sleep(Duration::from_micros(100));
+        }
+        Ok(())
+    }
+
+    type SharedIo = Arc<std::sync::Mutex<FakeIo>>;
+
+    /// Run `worker` over `io` in a closed loop with a warmup that sends one
+    /// request and gets no reply, to the rendezvous after it, where the
+    /// run's other thread holds it up: that thread calls `other` once the
+    /// worker is there, and arrives if it succeeds
+    fn hold_up_at_rendezvous<T: Send + 'static>(
+        io: &SharedIo,
+        worker: fn(Worker<FakeGroup, FakeProtocol>, StartTicket, &SharedIo) -> Result<T>,
+        other: fn(&std::sync::Mutex<FakeIo>, &RunAbort) -> Result<()>,
+    ) -> Result<Vec<Option<T>>> {
+        let io = Arc::clone(io);
+        io.lock().unwrap().nic_tx_port = Some(3);
+        crate::threading::ThreadingRuntime::new(2).run_workers_with_preparation(
+            true,
+            move |id, start, ticket| {
+                if id == 0 {
+                    let mut fake = fake_worker(
+                        &FakeFactory(Arc::clone(&io)),
+                        1,
+                        Box::new(UniformPolicyScheduler::closed_loop()),
+                    );
+                    fake.set_warmup(Duration::from_millis(100));
+                    fake.set_warmup_preparation(ticket);
+                    return worker(fake, start, &io).map(Some);
+                }
+                let mut ticket = ticket.expect("a rendezvous after warmup");
+                let abort = start.run_abort();
+                start.wait();
+                // Its last step before the rendezvous
+                wait_for(&io, "finish its warmup", |io| !io.nic_tx_reads.is_empty())?;
+                other(&io, &abort)?;
+                ticket.arrive();
+                Ok(None)
+            },
+        )
+    }
+
+    /// While another thread holds up the rendezvous after warmup, a worker
+    /// receives the replies that arrive and sends nothing: neither a reply to
+    /// a warmup request nor data that answers no request counts, and the
+    /// window starts with every request answered
+    #[test]
+    fn replies_at_the_rendezvous_after_warmup_do_not_count() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let io = FakeFactory::default().0;
+        let results = hold_up_at_rendezvous(
+            &io,
+            |mut worker, start, io| {
+                let protocol = worker.protocols.get_mut(&0).unwrap();
+                protocol.unsolicited = true;
+                // The warmup's request and two in the window
+                protocol.quota = Some(3);
+                worker.config.duration = Duration::from_secs(10);
+                let sent_before = Arc::new(AtomicUsize::new(0));
+                let hook = MeasurementHook::new(
+                    1,
+                    {
+                        let (io, sent_before) = (Arc::clone(io), Arc::clone(&sent_before));
+                        move || {
+                            let mut io = io.lock().unwrap();
+                            sent_before.store(io.sent.len(), Ordering::SeqCst);
+                            io.echo = true;
+                            Ok(())
+                        }
+                    },
+                    || (),
+                );
+                worker.set_measurement_hook(Some(Arc::new(hook)));
+                worker.run_with_start(start)?;
+                let stats = global(&worker);
+                Ok((
+                    sent_before.load(Ordering::SeqCst),
+                    worker.stats.request_counts_global(),
+                    (stats.tx_bytes, stats.rx_bytes),
+                ))
+            },
+            |io, _| {
+                let stray = 99u64;
+                for id in [0, stray] {
+                    io.lock().unwrap().responses.push_back(Ok(id.to_le_bytes().to_vec()));
+                    wait_for(io, "receive at the rendezvous", |io| io.responses.is_empty())?;
+                }
+                // Another pass, in which it could send
+                let polls = io.lock().unwrap().poll_times.len();
+                wait_for(io, "poll again", |io| io.poll_times.len() > polls + 1)
+            },
+        )
+        .unwrap();
+        let (sent_before, counts, bytes) = results[0].as_ref().unwrap();
+        assert_eq!(*sent_before, 1, "the warmup's request only");
+        assert_eq!((counts.sent, counts.completed), (2, 2), "{counts:?}");
+        assert_eq!(*bytes, (16, 16));
+    }
+
+    /// An error that a worker receives at the rendezvous after warmup fails
+    /// the run and stops the thread it waits for; the failure of that thread
+    /// ends the worker's wait
+    #[test]
+    fn a_failure_at_the_rendezvous_after_warmup_ends_the_run() {
+        let io = FakeFactory::default().0;
+        let result = hold_up_at_rendezvous(
+            &io,
+            |mut worker, start, _| {
+                worker.protocols.get_mut(&0).unwrap().tagged = true;
+                worker.run_with_start(start)
+            },
+            |io, abort| {
+                io.lock().unwrap().responses.push_back(Ok(vec![b'x'; 100]));
+                wait_for(io, "stop the others", |_| abort.is_set())
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "Error: bad tag 0x78");
+
+        let io = FakeFactory::default().0;
+        let result = hold_up_at_rendezvous(
+            &io,
+            |mut worker, start, _| worker.run_with_start(start),
+            |_, _| Err(crate::Error::Other("the other thread failed".into())),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "Error: the other thread failed");
+        let io = io.lock().unwrap();
+        assert_eq!((io.sent.len(), io.closed), (1, true));
     }
 
     #[test]

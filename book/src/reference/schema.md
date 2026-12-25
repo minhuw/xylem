@@ -47,7 +47,12 @@ seed = 42
 - `warmup` (string, default `"0s"`): how long to send load before the
   measurement window starts. Its requests are excluded from every statistic.
   The load runs at its full rate from the start, unless a `poisson` group has
-  a [warm-up ramp](#warm-up-ramp).
+  a [warm-up ramp](#warm-up-ramp). If the only group is `closed-loop` with
+  unlimited sampling, `"user"` timestamps and no `max_requests_per_connection`,
+  and `include_records` is off, the threads reserve memory for their samples
+  after the warm-up, and the window starts 10 ms after the last one is done.
+  While they wait, they receive the replies still pending, which do not count,
+  and send no request.
 - `drain_timeout` (string, default `"1s"`): after the measurement window, how
   long to wait for responses that are still pending. Nothing is sent during the
   drain. Requests still pending when it ends count as `timed_out`; see
