@@ -22,7 +22,8 @@
 //! The command ID is the request ID. A write of up to the target's
 //! in-capsule data size carries its data in the command capsule; a larger
 //! one waits for R2Ts, which the protocol answers with H2CData PDUs of at
-//! most MAXH2CDATA bytes ([`Outbox::data`]). Read data arrives in C2HData
+//! most MAXH2CDATA bytes ([`Outbox::data`]), a large PDU in pieces
+//! ([`Outbox::rest`]). Read data arrives in C2HData
 //! PDUs, which the parser streams ([`Parsed::Absorbed`]) however long they
 //! are; one with the SUCCESS flag completes its read, else a CapsuleResp
 //! does. A failed command is an error reply named after its status.
@@ -44,8 +45,9 @@ use pdu::{
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+use std::collections::VecDeque;
 use xylem_common::{
-    ConnectionRole, ErrorReply, FastHashMap, Outbox, Parsed, Protocol, Request, RequestMeta,
+    ConnectionRole, ErrorReply, FastHashMap, Outbox, Parsed, Protocol, Request, RequestMeta, Rest,
 };
 use xylem_core::seed::{components, derive_seed};
 
@@ -150,6 +152,20 @@ enum Rx {
     },
 }
 
+/// What is left to send of the answer to an R2T: write data in H2CData PDUs
+#[derive(Debug)]
+struct Answer {
+    cccid: u16,
+    ttag: u16,
+    slba: u64,
+    /// The next byte of the transfer to send
+    offset: u32,
+    /// Where the data of the PDU it is in ends; `offset` between two PDUs
+    pdu_end: u32,
+    /// Where the range the R2T asked for ends
+    end: u32,
+}
+
 /// One connection: an admin queue (QID 0) or an I/O queue
 struct Queue {
     controller: usize,
@@ -161,8 +177,8 @@ struct Queue {
     next_cid: u16,
     commands: FastHashMap<u16, Command>,
     rx: Rx,
-    /// H2CData PDUs to send, taken by `drain_outbox`
-    tx: Vec<u8>,
+    /// The R2Ts to answer, in the order they came; sent by `drain_outbox`
+    answers: VecDeque<Answer>,
 }
 
 impl Queue {
@@ -176,7 +192,7 @@ impl Queue {
             next_cid: 0,
             commands: FastHashMap::default(),
             rx: Rx::Header,
-            tx: Vec::new(),
+            answers: VecDeque::new(),
         }
     }
 
@@ -400,9 +416,8 @@ impl NvmeTcpProtocol {
         Request::new(data, id, metadata.with_operation(op.index()))
     }
 
-    /// Answer an R2T with H2CData PDUs of the asked range
+    /// Take an R2T, to answer with H2CData PDUs of the asked range
     fn answer_r2t(&mut self, conn_id: usize, r2t: DataHeader) -> Result<()> {
-        let lba_size = self.layout.map_or(0, |layout| layout.lba_size);
         let queue = self.queues.get_mut(&conn_id).expect("bound connection");
         let Some(Command::Write { slba, len, sent, .. }) = queue.commands.get_mut(&r2t.cccid)
         else {
@@ -420,24 +435,74 @@ impl NvmeTcpProtocol {
             len
         );
         let end = r2t.offset + r2t.len;
-        let mut offset = r2t.offset;
-        while offset < end {
-            let chunk = queue.maxh2cdata.min(end - offset);
-            let last = offset + chunk == end;
-            pdu::h2c_data_header(r2t.cccid, r2t.ttag, offset, chunk, last, &mut queue.tx);
+        *sent = end;
+        queue.answers.push_back(Answer {
+            cccid: r2t.cccid,
+            ttag: r2t.ttag,
+            slba: *slba,
+            offset: r2t.offset,
+            pdu_end: r2t.offset,
+            end,
+        });
+        Ok(())
+    }
+
+    /// Give the next H2CData PDUs of the connection's answers: whole ones
+    /// while they fit the outbox's room, or a piece of one that does not,
+    /// alone
+    fn give_answers(&mut self, conn_id: usize, outbox: &mut Outbox) {
+        let Some(queue) = self.queues.get_mut(&conn_id) else {
+            return;
+        };
+        let lba_size = self.layout.map_or(0, |layout| layout.lba_size);
+        let mut given = false;
+        outbox.rest = loop {
+            let Some(answer) = queue.answers.front_mut() else {
+                break Rest::Nothing;
+            };
+            let goes_on = answer.offset < answer.pdu_end;
+            if !goes_on {
+                let len = queue.maxh2cdata.min(answer.end - answer.offset);
+                if outbox.room == 0 || (given && len as usize > outbox.room) {
+                    break Rest::WholeMessages;
+                }
+                answer.pdu_end = answer.offset + len;
+                let last = answer.pdu_end == answer.end;
+                let Answer { cccid, ttag, offset, .. } = *answer;
+                pdu::h2c_data_header(cccid, ttag, offset, len, last, &mut outbox.data);
+            } else if outbox.room == 0 {
+                break Rest::OpenMessage;
+            }
+            let left = answer.pdu_end - answer.offset;
+            let len = left.min(outbox.room.min(u32::MAX as usize) as u32);
             write_payload(
                 self.config.verify,
                 &self.write_data,
                 lba_size,
-                *slba,
-                offset,
-                chunk,
-                &mut queue.tx,
+                answer.slba,
+                answer.offset,
+                len,
+                &mut outbox.data,
             );
-            offset += chunk;
-        }
-        *sent = end;
-        Ok(())
+            given = true;
+            outbox.room -= len as usize;
+            answer.offset += len;
+            if answer.offset < answer.pdu_end {
+                break Rest::OpenMessage;
+            }
+            if answer.offset == answer.end {
+                queue.answers.pop_front();
+            }
+            // The end of a PDU given in pieces is a piece of its own too: a
+            // request that waited for it goes before the next PDU
+            if goes_on {
+                break if queue.answers.is_empty() {
+                    Rest::Nothing
+                } else {
+                    Rest::WholeMessages
+                };
+            }
+        };
     }
 
     /// Start a C2HData PDU whose header and padding are the first `pdo`
@@ -576,6 +641,11 @@ impl NvmeTcpProtocol {
                 ensure!(
                     failed || sent == len,
                     "NVMe/TCP write {} completed before R2Ts asked for all its data",
+                    cqe.cid
+                );
+                ensure!(
+                    failed || queue.answers.iter().all(|answer| answer.cccid != cqe.cid),
+                    "NVMe/TCP write {} completed before all its data was sent",
                     cqe.cid
                 );
                 if prefill {
@@ -970,13 +1040,7 @@ impl Protocol for NvmeTcpProtocol {
     }
 
     fn drain_outbox(&mut self, conn_id: usize, outbox: &mut Outbox) {
-        if let Some(queue) = self.queues.get_mut(&conn_id) {
-            if outbox.data.is_empty() {
-                std::mem::swap(&mut outbox.data, &mut queue.tx);
-            } else {
-                outbox.data.append(&mut queue.tx);
-            }
-        }
+        self.give_answers(conn_id, outbox);
         outbox.wake.append(&mut self.wake);
     }
 

@@ -74,7 +74,10 @@ uniformly random ones. The command ID is the request ID.
   `in_capsule_data_size`, 4096 by default) carries its data in the command
   capsule. A larger one waits for the target's R2Ts and answers each with
   H2CData PDUs of at most the MAXH2CDATA the target granted. Those PDUs are
-  protocol-driven sends: they are no requests and carry no latency.
+  protocol-driven sends: they are no requests and carry no latency. A large
+  PDU is handed to the transport 32 KiB at a time, and commands due on other
+  connections go out in between; a command due on the same connection
+  follows the PDU.
 - A **read** gets its data in C2HData PDUs, which are parsed as they arrive
   however large they are. A C2HData PDU with the SUCCESS flag completes the
   read; otherwise its CapsuleResp does.
