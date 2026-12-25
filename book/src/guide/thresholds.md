@@ -291,8 +291,12 @@ too, since the connection then measured nothing. For such a server, use a longer
 window or drain timeout, or skip the check.
 
 `connection_addrs` in the results marks the connections with
-[`stalled`](./output-formats.md#latency-fields), and a WARN line for each says
-what is under way on it.
+[`stalled`](./output-formats.md#latency-fields). For each connection with
+requests left after the drain, xylem logs `Connection still has pending requests
+after drain timeout` (WARN) with what is left and with `readable_bytes`, the
+bytes that arrived and that xylem has not read. With 0 the server is silent;
+with more, xylem missed their arrival, or they came at the last moment. The
+field is absent on `rdma`, which cannot tell.
 
 ### Lost connections
 

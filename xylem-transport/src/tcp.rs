@@ -441,6 +441,10 @@ impl ConnectionGroup for TcpConnectionGroup {
         }
     }
 
+    fn readable_bytes(&self, conn_id: usize) -> Option<usize> {
+        self.core.readable_bytes(conn_id)
+    }
+
     fn len(&self) -> usize {
         self.core.len()
     }

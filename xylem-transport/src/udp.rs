@@ -207,6 +207,10 @@ impl ConnectionGroup for UdpConnectionGroup {
         self.core.poll_tx_timestamps(false, "UDP", out)
     }
 
+    fn readable_bytes(&self, conn_id: usize) -> Option<usize> {
+        self.core.readable_bytes(conn_id)
+    }
+
     fn len(&self) -> usize {
         self.core.len()
     }

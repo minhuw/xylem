@@ -2722,7 +2722,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     }
 
     /// Log the requests a connection had left after the drain timeout, with
-    /// what its transport tells about it
+    /// what its transport tells about it: `readable_bytes` is 0 if the server
+    /// is silent, and more if this side missed that a response arrived
     #[cold]
     fn log_unfinished(&self, left: &Unfinished) {
         let info = self.pool.transport_info(left.connection_id);
@@ -2737,6 +2738,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             unsent = (left.unsent > 0).then_some(left.unsent),
             unmeasured = (left.unmeasured > 0).then_some(left.unmeasured),
             stalled = left.stalled.then_some(true),
+            readable_bytes = self.pool.readable_bytes(left.connection_id),
             state = info.map(|info| info.state.unwrap_or("unknown")),
             unacked = info.map(|info| info.unacked),
             total_retrans = info.map(|info| info.total_retrans),
@@ -4385,6 +4387,53 @@ mod tests {
             assert_eq!(worker.stats.request_counts_global().unsent, 1);
             assert_eq!(stalled(&worker), [false], "moves: {moves}");
         }
+    }
+
+    /// The lines of a run's log at WARN and above
+    fn warnings(run: impl FnOnce()) -> Vec<String> {
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        log.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_connection_with_requests_left_logs_what_is_left_and_its_readable_bytes() {
+        const LEFT: &str = "Connection still has pending requests after drain timeout";
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().readable = HashMap::from([(0, 73)]);
+        // A measured request without a response
+        let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+        let log = warnings(|| worker.run_at(timing::time_ns()).unwrap());
+        let lines: Vec<_> = log.iter().filter(|line| line.contains(LEFT)).collect();
+        assert_eq!(lines.len(), 1, "{log:?}");
+        assert!(lines[0].ends_with("local_addr=None pending=1 readable_bytes=73"), "{log:?}");
+        // One not written in full, on a transport that cannot tell the bytes
+        let factory = FakeFactory::default();
+        let mut worker = half_written_worker(&factory);
+        let log = warnings(|| worker.run_at(timing::time_ns()).unwrap());
+        let lines: Vec<_> = log.iter().filter(|line| line.contains(LEFT)).collect();
+        assert_eq!(lines.len(), 1, "{log:?}");
+        assert!(lines[0].ends_with("pending=0 unsent=1 stalled=true"), "{log:?}");
+        // One from the warmup
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().readable = HashMap::from([(0, 0)]);
+        let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+        worker.set_warmup(Duration::from_millis(50));
+        worker.config.drain_timeout = Duration::from_secs(1);
+        let log = warnings(|| worker.run_at(timing::time_ns()).unwrap());
+        let lines: Vec<_> = log.iter().filter(|line| line.contains(LEFT)).collect();
+        assert_eq!(lines.len(), 1, "{log:?}");
+        assert!(
+            lines[0].ends_with("pending=0 unmeasured=1 stalled=true readable_bytes=0"),
+            "{log:?}"
+        );
     }
 
     /// Run a closed loop on two connections with a warmup: connection 0 is

@@ -680,6 +680,18 @@ pub trait ConnectionGroup {
         None
     }
 
+    /// Bytes that arrived for `conn_id` and that the next receives would
+    /// return, while it is open; of a datagram transport, those of the next
+    /// datagram. `None` where the transport cannot tell.
+    ///
+    /// Queried only on cold diagnostic paths: a connection that waits for a
+    /// response has none if its server is silent, and some if this side
+    /// missed that it became readable. The default takes them from
+    /// [`Self::transport_info`].
+    fn readable_bytes(&self, conn_id: usize) -> Option<usize> {
+        self.transport_info(conn_id).map(|info| info.receive_used)
+    }
+
     /// Number of connections in the group
     fn len(&self) -> usize;
 

@@ -423,6 +423,17 @@ impl<C: GroupSocket> GroupCore<C> {
         self.connections.get(conn_id)?.as_ref()
     }
 
+    /// Bytes that arrived on `conn_id`'s socket and were not received yet
+    /// (see [`crate::ConnectionGroup::readable_bytes`])
+    pub(crate) fn readable_bytes(&self, conn_id: usize) -> Option<usize> {
+        let fd = self.get(conn_id)?.socket_fd();
+        let mut readable: libc::c_int = 0;
+        // SAFETY: the connection keeps `fd` open during the call, and
+        // FIONREAD writes one int, to `readable`
+        let ret = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut readable) };
+        (ret == 0).then_some(readable as usize)
+    }
+
     /// Look up a live connection for I/O
     pub(crate) fn conn_mut(&mut self, conn_id: usize) -> Result<&mut C> {
         self.connections
@@ -671,6 +682,55 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("(os error"), "{error}");
+    }
+
+    /// Check that `group` counts the bytes `write` sends on its connection
+    /// `conn_id` until it receives them, and none once it closed
+    fn assert_counts_readable_bytes(
+        mut group: impl crate::ConnectionGroup,
+        conn_id: usize,
+        write: impl FnOnce(&[u8]),
+    ) {
+        assert_eq!(group.readable_bytes(conn_id), Some(0));
+        write(b"hello");
+        let mut ready = Vec::new();
+        while ready.is_empty() {
+            group.poll(Duration::from_secs(1), &mut ready).unwrap();
+        }
+        assert_eq!(group.readable_bytes(conn_id), Some(5));
+        let received = group.recv(conn_id, &mut [0; 64]).unwrap();
+        assert!(matches!(received, crate::RecvOutcome::Data { len: 5, .. }), "{received:?}");
+        assert_eq!(group.readable_bytes(conn_id), Some(0));
+        group.close(conn_id).unwrap();
+        assert_eq!(group.readable_bytes(conn_id), None);
+    }
+
+    #[test]
+    fn every_kernel_socket_group_counts_its_readable_bytes() {
+        use crate::ConnectionGroup;
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut group = crate::tcp::TcpConnectionGroup::new().unwrap();
+        let conn_id = group.add_connection(&listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        assert_counts_readable_bytes(group, conn_id, |data| server.write_all(data).unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut group = crate::unix::UnixConnectionGroup::new().unwrap();
+        let conn_id = group.add_connection_path(&path).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        assert_counts_readable_bytes(group, conn_id, |data| server.write_all(data).unwrap());
+
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut group = crate::udp::UdpConnectionGroup::new().unwrap();
+        let conn_id = group.add_connection(&server.local_addr().unwrap()).unwrap();
+        let port = group.local_addr(conn_id).unwrap().port();
+        assert_counts_readable_bytes(group, conn_id, |data| {
+            server.send_to(data, ("127.0.0.1", port)).unwrap();
+        });
     }
 
     /// A connection whose "socket" is any file descriptor

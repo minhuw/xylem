@@ -2197,6 +2197,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         self.group.transport_info(connection_id)
     }
 
+    /// See [`ConnectionGroup::readable_bytes`]
+    pub(crate) fn readable_bytes(&self, connection_id: usize) -> Option<usize> {
+        self.group.readable_bytes(connection_id)
+    }
+
     /// Where `connection_id`'s response stream failed, once its receive
     /// returned the error; see [`ConnectionState::process_received`]
     pub(crate) fn take_parse_failure(&mut self, connection_id: usize) -> Option<Box<ParseFailure>> {
@@ -5628,6 +5633,8 @@ pub(crate) mod test_support {
         pub tx_polls_for: Vec<usize>,
         /// Optional transport diagnostics returned by `transport_info`
         pub transport_info: HashMap<usize, xylem_transport::ConnectionTransportInfo>,
+        /// What `readable_bytes` returns for each connection
+        pub readable: HashMap<usize, usize>,
         /// Log of `transport_info` queries
         pub transport_info_queries: Vec<usize>,
         /// Report ntcp counters (their defaults) at the window's edges
@@ -5713,6 +5720,7 @@ pub(crate) mod test_support {
                 paused_io: Vec::new(),
                 tx_polls_for: Vec::new(),
                 transport_info: HashMap::new(),
+                readable: HashMap::new(),
                 transport_info_queries: Vec::new(),
                 ntcp: false,
                 rdma: false,
@@ -6016,6 +6024,10 @@ pub(crate) mod test_support {
             let mut io = self.io.lock().unwrap();
             io.transport_info_queries.push(conn_id);
             io.transport_info.get(&conn_id).copied()
+        }
+
+        fn readable_bytes(&self, conn_id: usize) -> Option<usize> {
+            self.io.lock().unwrap().readable.get(&conn_id).copied()
         }
 
         fn ntcp_counters(&self) -> Option<xylem_transport::NtcpCounters> {
