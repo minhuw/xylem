@@ -700,6 +700,17 @@
             "type": {
               "type": "string",
               "const": "poisson"
+            },
+            "warmup_ramp": {
+              "description": "Start below `rate` and reach it during the warm-up",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WarmupRamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "additionalProperties": false,
@@ -1337,6 +1348,26 @@
         }
       },
       "additionalProperties": false
+    },
+    "WarmupRamp": {
+      "description": "A gradual start of a Poisson group: its rate rises linearly to the policy's\n`rate` during the warm-up, and its arrivals stay Poisson",
+      "type": "object",
+      "properties": {
+        "duration": {
+          "description": "Time from the start of the warm-up until the full rate, at most\n`experiment.warmup`",
+          "type": "string"
+        },
+        "start_rate": {
+          "description": "Rate at the start of the warm-up in requests per second, from 0 to `rate`",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "start_rate",
+        "duration"
+      ]
     }
   }
 }

@@ -165,6 +165,21 @@ fn default_max_pending() -> usize {
     10
 }
 
+/// A gradual start of a Poisson group: its rate rises linearly to the policy's
+/// `rate` during the warm-up, and its arrivals stay Poisson
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct WarmupRamp {
+    /// Rate at the start of the warm-up in requests per second, from 0 to `rate`
+    pub start_rate: f64,
+    /// Time from the start of the warm-up until the full rate, at most
+    /// `experiment.warmup`
+    #[serde(with = "crate::duration")]
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub duration: Duration,
+}
+
 /// Policy configuration for traffic groups
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -188,6 +203,9 @@ pub enum PolicyConfig {
         /// How arrivals reach the connections: "connection" (default) or "group"
         #[serde(default, skip_serializing_if = "Dispatch::is_connection")]
         dispatch: Dispatch,
+        /// Start below `rate` and reach it during the warm-up
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warmup_ramp: Option<WarmupRamp>,
     },
     /// Adaptive policy
     Adaptive {
@@ -312,7 +330,31 @@ fn default_max_rate() -> f64 {
     10_000_000.0
 }
 
+/// One of the `share` Poisson processes that make up `rate`, its arrivals
+/// drawn from `seed`
+fn poisson_policy(
+    rate: f64,
+    warmup_ramp: Option<WarmupRamp>,
+    share: f64,
+    seed: Option<u64>,
+) -> Result<PoissonPolicy> {
+    let policy = PoissonPolicy::with_seed(rate / share, seed)?;
+    let Some(ramp) = warmup_ramp else {
+        return Ok(policy);
+    };
+    let ramp_seed = seed.map(crate::seed::poisson_ramp_seed);
+    Ok(policy.with_warmup_ramp(ramp.start_rate / share, ramp.duration, ramp_seed)?)
+}
+
 impl PolicyConfig {
+    /// The gradual start of the policy's rate, if it has one
+    pub fn warmup_ramp(&self) -> Option<WarmupRamp> {
+        match self {
+            PolicyConfig::Poisson { warmup_ramp, .. } => *warmup_ramp,
+            _ => None,
+        }
+    }
+
     /// How arrivals reach the connections; closed loop has no arrivals and
     /// dispatches per connection
     pub fn dispatch(&self) -> Dispatch {
@@ -338,6 +380,8 @@ impl PolicyConfig {
     /// - Poisson: each connection is a Poisson process at `rate/N`. With a
     ///   `seed`, connection `c` of group `g` draws from
     ///   [`crate::seed::poisson_seed`]`(seed, g, c)`; without one, from OS entropy.
+    ///   A warm-up ramp drops arrivals of each process, by a draw of its own
+    ///   ([`crate::seed::poisson_ramp_seed`]), and leaves those after it alone.
     /// - Adaptive and the patterns: each connection runs at `1/N` of the
     ///   configured rates and starts `c/N` of a request into its schedule.
     ///
@@ -369,16 +413,16 @@ impl PolicyConfig {
                     Box::new(FixedRatePolicy::striped(rate, c, connections))
                 })))
             }
-            PolicyConfig::Poisson { rate, .. } => {
-                let per_conn_rate = *rate / num_connections;
-                // Validate the rate once, not on every connection
-                PoissonPolicy::with_seed(per_conn_rate, Some(0))?;
+            PolicyConfig::Poisson { rate, warmup_ramp, .. } => {
+                let (rate, warmup_ramp) = (*rate, *warmup_ramp);
+                // Validate the rates once, not on every connection
+                poisson_policy(rate, warmup_ramp, num_connections, Some(0))?;
                 let group_id = group.id;
                 Ok(Box::new(GroupPolicyScheduler::new(first, move |c| {
                     let seed = seed.map(|seed| crate::seed::poisson_seed(seed, group_id, c));
                     Box::new(
-                        PoissonPolicy::with_seed(per_conn_rate, seed)
-                            .expect("rate already validated"),
+                        poisson_policy(rate, warmup_ramp, num_connections, seed)
+                            .expect("rates already validated"),
                     )
                 })))
             }
@@ -485,10 +529,10 @@ impl PolicyConfig {
             PolicyConfig::FixedRate { rate, .. } => {
                 Box::new(FixedRatePolicy::striped(*rate, thread, threads))
             }
-            PolicyConfig::Poisson { rate, .. } => {
+            PolicyConfig::Poisson { rate, warmup_ramp, .. } => {
                 let seed =
                     seed.map(|seed| crate::seed::poisson_dispatch_seed(seed, group_id, thread));
-                Box::new(PoissonPolicy::with_seed(*rate / share, seed)?)
+                Box::new(poisson_policy(*rate, *warmup_ramp, share, seed)?)
             }
             PolicyConfig::Adaptive {
                 initial_rate,
@@ -777,6 +821,7 @@ mod tests {
                 traffic_policy: PolicyConfig::Poisson {
                     rate: 1000.0,
                     dispatch: Dispatch::Connection,
+                    warmup_ramp: None,
                 },
                 sampling_policy: SamplingPolicy::Unlimited,
                 protocol_config: Some(serde_json::json!({
@@ -1032,6 +1077,7 @@ mod tests {
                 PolicyConfig::Poisson {
                     rate: 4_000.0,
                     dispatch: Dispatch::Connection,
+                    warmup_ramp: None,
                 },
             ),
             group(
@@ -1041,6 +1087,7 @@ mod tests {
                 PolicyConfig::Poisson {
                     rate: 4_000.0,
                     dispatch: Dispatch::Connection,
+                    warmup_ramp: None,
                 },
             ),
         ];
@@ -1286,7 +1333,11 @@ mod tests {
             "a",
             vec![0, 1],
             8,
-            PolicyConfig::Poisson { rate: 4_000.0, dispatch: Dispatch::Group },
+            PolicyConfig::Poisson {
+                rate: 4_000.0,
+                dispatch: Dispatch::Group,
+                warmup_ramp: None,
+            },
         );
         let schedules = dispatch_schedules(&poisson, Some(7), start, 20_000);
         assert_eq!(schedules, dispatch_schedules(&poisson, Some(7), start, 20_000));
@@ -1295,6 +1346,77 @@ mod tests {
             // 2000 req/s per thread: 20,000 arrivals take about 10 s
             let span = (times[times.len() - 1] - start) as f64 / 1e9;
             assert!((9.7..10.3).contains(&span), "{span} s");
+        }
+    }
+
+    #[test]
+    fn a_warmup_ramp_leaves_the_arrivals_after_it_alone_in_both_dispatch_modes() {
+        let start = 1_000_000_000;
+        let policy = |dispatch: &str, ramp: Option<serde_json::Value>| -> PolicyConfig {
+            let mut policy =
+                serde_json::json!({ "type": "poisson", "rate": 4_000.0, "dispatch": dispatch });
+            if let Some(ramp) = ramp {
+                policy["warmup_ramp"] = ramp;
+            }
+            serde_json::from_value(policy).unwrap()
+        };
+        // Every process of the group: one per connection, or one per thread
+        let processes = |policy: PolicyConfig, seed: Option<u64>| {
+            let config = group("a", vec![0, 1], 4, policy);
+            match config.traffic_policy.dispatch() {
+                Dispatch::Connection => {
+                    group_schedules(&[config], seed, start, 6_000).remove(&0).unwrap()
+                }
+                Dispatch::Group => dispatch_schedules(&config, seed, start, 24_000),
+            }
+        };
+        let ramp = |start_rate: f64| {
+            Some(serde_json::json!({ "start_rate": start_rate, "duration": "2s" }))
+        };
+        // Times up to 8 s after the start, which every process reaches
+        let (ramp_end, end) = (start + 2_000_000_000, start + 8_000_000_000);
+        let between = |times: &[u64], from: u64, to: u64| -> Vec<u64> {
+            assert!(*times.last().unwrap() > end);
+            times.iter().copied().filter(|ns| (from..to).contains(ns)).collect()
+        };
+        for (dispatch, count) in [("connection", 8), ("group", 2)] {
+            for seed in [1, 7, 42] {
+                let plain = processes(policy(dispatch, None), Some(seed));
+                let ramped = processes(policy(dispatch, ramp(200.0)), Some(seed));
+                assert_eq!((plain.len(), ramped.len()), (count, count));
+                let (mut plain_ramping, mut ramping) = (0, 0);
+                for (plain, ramped) in plain.iter().zip(&ramped) {
+                    assert_eq!(between(ramped, ramp_end, end), between(plain, ramp_end, end));
+                    plain_ramping += between(plain, start, ramp_end).len();
+                    ramping += between(ramped, start, ramp_end).len();
+                }
+                // 8000 arrivals become (200 + 4000) / 2 * 2 s = 4200, give or
+                // take five standard deviations
+                assert!(plain_ramping.abs_diff(8_000) < 450, "{dispatch}: {plain_ramping}");
+                assert!(ramping.abs_diff(4_200) < 330, "{dispatch}: {ramping}");
+                // Each process draws its arrivals from its own seed, and what the
+                // ramp drops from another one derived from it
+                for (index, ramped) in ramped.iter().enumerate() {
+                    let seed = match dispatch {
+                        "group" => crate::seed::poisson_dispatch_seed(seed, 0, index),
+                        _ => crate::seed::poisson_seed(seed, 0, index),
+                    };
+                    let mut policy = PoissonPolicy::with_seed(4_000.0 / count as f64, Some(seed))
+                        .unwrap()
+                        .with_warmup_ramp(
+                            200.0 / count as f64,
+                            Duration::from_secs(2),
+                            Some(crate::seed::poisson_ramp_seed(seed)),
+                        )
+                        .unwrap();
+                    assert_ne!(crate::seed::poisson_ramp_seed(seed), seed);
+                    assert_eq!(&intended_times(&mut policy, start, ramped.len()), ramped);
+                }
+                // A ramp from the full rate changes nothing
+                assert_eq!(processes(policy(dispatch, ramp(4_000.0)), Some(seed)), plain);
+            }
+            let unseeded = || processes(policy(dispatch, ramp(200.0)), None);
+            assert_ne!(unseeded(), unseeded());
         }
     }
 
@@ -1333,6 +1455,7 @@ mod tests {
         let poisson = PolicyConfig::Poisson {
             rate: 40_000.0,
             dispatch: Dispatch::Group,
+            warmup_ramp: None,
         };
         assert_eq!(poisson.expected_rate(dur), Some(40_000.0));
         // (40_000 / 2) * 10 * 1.25 + 4096 = 250_000 + 4096

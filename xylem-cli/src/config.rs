@@ -556,6 +556,28 @@ impl ProfileConfig {
                     errors.push(error);
                 }
             }
+            if let PolicyConfig::Poisson { rate, warmup_ramp: Some(ramp), .. } =
+                &group.traffic_policy
+            {
+                if !ramp.start_rate.is_finite() || !(0.0..=*rate).contains(&ramp.start_rate) {
+                    errors.push(anyhow!(
+                        "Traffic group {} '{}' traffic_policy.warmup_ramp.start_rate must be \
+                         from 0 to the policy's rate",
+                        i,
+                        group.name
+                    ));
+                }
+                // A ramp must never reach into the measurement window
+                if ramp.duration.is_zero() || ramp.duration > self.experiment.warmup {
+                    errors.push(anyhow!(
+                        "Traffic group {} '{}' traffic_policy.warmup_ramp.duration must be > 0 \
+                         and at most experiment.warmup ({:?})",
+                        i,
+                        group.name,
+                        self.experiment.warmup
+                    ));
+                }
+            }
 
             // Validate all groups on the same thread use the same transport
             let threads = if valid_transport {
@@ -2591,6 +2613,89 @@ file = "results/test.json"
         let result = config.validate();
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("must have a target address"));
+    }
+
+    #[test]
+    fn a_warmup_ramp_must_end_within_the_warmup_and_start_at_most_at_the_rate() {
+        let parse = |warmup: &str, traffic_policy: &str| {
+            toml::from_str::<ProfileConfig>(&format!(
+                r#"
+[experiment]
+name = "ramp-test"
+duration = "10s"
+{warmup}
+
+[[traffic_groups]]
+name = "main"
+protocol = "redis"
+target = "127.0.0.1:6379"
+threads = [0]
+connections_per_thread = 1
+
+[traffic_groups.protocol_config.keys]
+strategy = "sequential"
+start = 0
+value_size = 64
+
+[traffic_groups.traffic_policy]
+{traffic_policy}
+
+[output]
+format = "json"
+file = "/tmp/test.json"
+"#
+            ))
+        };
+        let poisson =
+            |ramp: &str| format!("type = \"poisson\"\nrate = 1000.0\nwarmup_ramp = {ramp}");
+        let warmup = "warmup = \"4s\"";
+
+        for ramp in [
+            "{ start_rate = 50.0, duration = \"2s\" }",
+            "{ start_rate = 0, duration = \"4s\" }",
+            "{ start_rate = 1000.0, duration = \"1ms\" }",
+        ] {
+            for dispatch in ["connection", "group"] {
+                let policy = format!("{}\ndispatch = \"{dispatch}\"", poisson(ramp));
+                parse(warmup, &policy).unwrap().validate().expect(ramp);
+            }
+        }
+
+        let start_rate = "start_rate must be from 0 to the policy's rate";
+        let duration = "duration must be > 0 and at most experiment.warmup";
+        for (warmup, ramp, error) in [
+            (warmup, "{ start_rate = -1.0, duration = \"2s\" }", start_rate.to_string()),
+            (warmup, "{ start_rate = 1000.5, duration = \"2s\" }", start_rate.to_string()),
+            (warmup, "{ start_rate = nan, duration = \"2s\" }", start_rate.to_string()),
+            (warmup, "{ start_rate = inf, duration = \"2s\" }", start_rate.to_string()),
+            (warmup, "{ start_rate = 50.0, duration = \"0s\" }", format!("{duration} (4s)")),
+            (
+                warmup,
+                "{ start_rate = 50.0, duration = \"4001ms\" }",
+                format!("{duration} (4s)"),
+            ),
+            // Without a warm-up there is nothing to ramp in
+            ("", "{ start_rate = 50.0, duration = \"2s\" }", format!("{duration} (0ns)")),
+        ] {
+            let found =
+                parse(warmup, &poisson(ramp)).unwrap().validate().expect_err(ramp).to_string();
+            let expected = format!("Traffic group 0 'main' traffic_policy.warmup_ramp.{error}");
+            assert_eq!(found, expected, "{ramp}");
+        }
+
+        // Unknown and missing keys, and the key under another policy
+        for policy in [
+            poisson("{ start_rate = 50.0, duration = \"2s\", end_rate = 5.0 }"),
+            poisson("{ start_rate = 50.0 }"),
+            poisson("{ duration = \"2s\" }"),
+            "type = \"fixed-rate\"\nrate = 1000.0\n\
+             warmup_ramp = { start_rate = 50.0, duration = \"2s\" }"
+                .to_string(),
+            "type = \"closed-loop\"\nwarmup_ramp = { start_rate = 50.0, duration = \"2s\" }"
+                .to_string(),
+        ] {
+            assert!(parse(warmup, &policy).is_err(), "{policy}");
+        }
     }
 
     #[test]
