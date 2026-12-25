@@ -54,6 +54,13 @@ test-ntcp:
     @echo "🧪 Running the ntcp TUN end-to-end test..."
     tests/ntcp/tun_netns.sh
 
+# Run the end-to-end test of ntcp.dpdk.tcp_segmentation (TSO) over a TAP device
+# in an unprivileged user + network namespace; needs no root and no Docker
+# (x86_64 Linux only)
+test-ntcp-tso:
+    @echo "🧪 Running the ntcp TSO end-to-end test..."
+    tests/ntcp/tso_tap_netns.sh
+
 # Run the RDMA transport's end-to-end test over software RDMA in a VM; needs
 # no root, no RDMA card and no KVM (x86_64 Linux only)
 test-rdma:

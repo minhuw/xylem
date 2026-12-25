@@ -318,6 +318,8 @@ Each worker thread converts the NIC's clock to xylem's clock with a calibration 
 
 `just test-ntcp` runs an end-to-end test in an unprivileged user and network namespace (`unshare -rn`), with TUN devices that exist only inside it. It runs `xylem-echo-server` on the kernel side and compares ntcp with kernel TCP over the same devices, for one thread and for two. It then runs one request per connection against nginx, in closed loop and with Poisson arrivals. See `tests/ntcp/tun_netns.sh`. The DPDK backend needs a real NIC (or a virtual device) and root; its unit tests run the same code over a simulated NIC.
 
+`just test-ntcp-tso` tests [TSO](#tcp-segmentation-offload) in such a namespace, over DPDK's `net_tap` and a TAP device. It checks that xylem refuses the device as it is, and then, with a small test-only addition to the driver, that ntcp hands it segments longer than a frame and that a server receives the same data with and without TSO. `net_tap` splits the segments in software, so this shows nothing about a NIC or its speed. See `tests/ntcp/tso_tap_netns.sh`.
+
 ## Current limitations
 
 - **TCP only.** There is no user-space UDP.
