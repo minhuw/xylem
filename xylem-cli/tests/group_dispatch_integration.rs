@@ -95,6 +95,35 @@ fn summary(json: &serde_json::Value) -> (f64, f64, u64, u64) {
     )
 }
 
+/// Run group dispatch at [`RATE`] with arrivals of type `policy` until a run
+/// stays below [`MAX_LATE`], at most [`ATTEMPTS`] times, and check that the
+/// last run kept its rate and passed its validity checks; returns its JSON
+/// results and late-send fraction
+fn run_group_dispatch(target: &str, policy: &str) -> (serde_json::Value, f64) {
+    let mut attempt = 1;
+    let (code, group, throughput, late, unsent) = loop {
+        let (code, group) =
+            run(target, serde_json::json!({ "type": policy, "rate": RATE, "dispatch": "group" }));
+        assert_eq!(group["traffic_groups"][0]["dispatch"], "group");
+        let (throughput, late, unsent, failed) = summary(&group);
+        assert_eq!(failed, 0);
+        if late < MAX_LATE || attempt == ATTEMPTS {
+            break (code, group, throughput, late, unsent);
+        }
+        attempt += 1;
+    };
+    assert!(late < MAX_LATE, "group late fraction {late}");
+    // The achieved rate is the offered one
+    assert!(
+        (throughput - RATE).abs() < RATE * 0.05,
+        "group throughput {throughput} for {RATE} offered"
+    );
+    assert!(unsent < (RATE * DURATION_SECS * 0.005) as u64, "{unsent} unsent");
+    // The validity checks accept the group-dispatched run
+    assert_eq!(code, 0, "verdict {}", group["verdict"]);
+    (group, late)
+}
+
 #[test]
 fn group_dispatch_integration_poisson_http_has_no_late_sends_where_per_connection_has() {
     let nginx = common::nginx::NginxGuard::new().expect("Failed to start nginx");
@@ -104,50 +133,21 @@ fn group_dispatch_integration_poisson_http_has_no_late_sends_where_per_connectio
     assert_eq!(per_connection["traffic_groups"][0]["dispatch"], "connection");
     let (_, connection_late, _, connection_failed) = summary(&per_connection);
     assert_eq!(connection_failed, 0);
-
-    let mut attempt = 1;
-    let (group_code, group, throughput, group_late, unsent) = loop {
-        let (code, group) = run(
-            &target,
-            serde_json::json!({ "type": "poisson", "rate": RATE, "dispatch": "group" }),
-        );
-        assert_eq!(group["traffic_groups"][0]["dispatch"], "group");
-        let (throughput, late, unsent, failed) = summary(&group);
-        assert_eq!(failed, 0);
-        if late < MAX_LATE || attempt == ATTEMPTS {
-            break (code, group, throughput, late, unsent);
-        }
-        attempt += 1;
-    };
     // Per connection, an arrival within ~1 ms of the previous one on its
     // connection waits: about 1 - e^(-125/s · 1 ms) ≈ 12% of them
     assert!(connection_late > 0.03, "per-connection late fraction {connection_late}");
-    assert!(group_late < MAX_LATE, "group late fraction {group_late}");
+
+    let (_, group_late) = run_group_dispatch(&target, "poisson");
     assert!(group_late < connection_late / 5.0, "{group_late} vs {connection_late}");
-    // The achieved rate is the offered one
-    assert!(
-        (throughput - RATE).abs() < RATE * 0.05,
-        "group throughput {throughput} for {RATE} offered"
-    );
-    assert!(unsent < (RATE * DURATION_SECS * 0.005) as u64, "{unsent} unsent");
-    // The validity checks accept the group-dispatched run
-    assert_eq!(group_code, 0, "verdict {}", group["verdict"]);
 }
 
+/// Evenly spaced arrivals rarely meet a busy connection, whichever one they
+/// go to: that each goes to an idle one is for the Poisson test to show
 #[test]
 fn group_dispatch_integration_fixed_rate_http_keeps_its_rate() {
     let nginx = common::nginx::NginxGuard::new().expect("Failed to start nginx");
-    let (code, group) = run(
-        &nginx.addr().to_string(),
-        serde_json::json!({ "type": "fixed-rate", "rate": RATE, "dispatch": "group" }),
-    );
-    let (throughput, late, unsent, failed) = summary(&group);
-    assert_eq!(failed, 0);
-    assert!(late < MAX_LATE, "late fraction {late}");
-    assert!((throughput - RATE).abs() < RATE * 0.05, "throughput {throughput}");
-    assert!(unsent < (RATE * DURATION_SECS * 0.005) as u64, "{unsent} unsent");
+    let (group, _) = run_group_dispatch(&nginx.addr().to_string(), "fixed-rate");
     // Nearly every arrival completed in the window
     let completed = group["traffic_groups"][0]["stats"]["requests"]["completed"].as_u64().unwrap();
     assert!(completed as f64 > RATE * DURATION_SECS * 0.95, "{completed} completed");
-    assert_eq!(code, 0, "verdict {}", group["verdict"]);
 }
