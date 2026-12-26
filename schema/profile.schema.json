@@ -663,10 +663,12 @@
           "default": 0.005
         },
         "min_idle_ratio": {
-          "description": "Least share of the window a thread must spend in empty polls where measured",
-          "type": "number",
-          "format": "double",
-          "default": 0.05
+          "description": "Least share of the window a thread must spend in empty polls. When omitted, 0.05\nwhere measured. A value above 0 makes a run without the measurement invalid.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
         },
         "min_throughput_ratio": {
           "description": "Least share of offered requests the group must complete inside the window",

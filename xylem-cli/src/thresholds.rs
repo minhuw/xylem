@@ -1479,8 +1479,17 @@ impl crate::config::OutcomeConfig {
         let share = |ns: u64| ns as f64 / 1e9 / duration;
         for w in &r.worker_threads {
             let idle = w.ntcp_counters.as_ref().and_then(|n| n.empty_poll_ns).map(share);
-            if let Some(idle) = idle.filter(|&x| x < self.min_idle_ratio) {
-                return hit("invalid", "client idle time", idle, self.min_idle_ratio);
+            if idle.is_none() && self.min_idle_ratio.is_some_and(|x| x > 0.0) {
+                return result(
+                    "invalid",
+                    "client idle time not measured",
+                    None,
+                    self.min_idle_ratio,
+                );
+            }
+            let least = self.min_idle_ratio.unwrap_or(0.05);
+            if let Some(idle) = idle.filter(|&x| x < least) {
+                return hit("invalid", "client idle time", idle, least);
             }
             if let Some(wait) = w.window_wait_ns.map(share).filter(|&v| v > self.max_cpu_wait_ratio)
             {
@@ -1783,6 +1792,11 @@ file = "unused"
         r.worker_threads[0].ntcp_counters = Some((counters(), counters()).into());
         assert_eq!(judge(&limits, &r).reason, "client idle time");
         r.worker_threads[0].ntcp_counters = None;
+        limits.min_idle_ratio = Some(0.1);
+        assert_eq!(judge(&limits, &r).reason, "client idle time not measured");
+        limits.min_idle_ratio = Some(0.0);
+        assert_eq!(judge(&limits, &r).reason, "window too short");
+        limits.min_idle_ratio = None;
         assert_eq!(judge(&limits, &r).reason, "window too short");
         limits.max_request_window_ratio = 0.2;
         // 200 replies/s × 2 ms more per 500 ms = 0.8 more open/s, or 0.4% of 200/s.

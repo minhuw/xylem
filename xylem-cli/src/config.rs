@@ -67,9 +67,10 @@ pub struct ProfileConfig {
 pub struct OutcomeConfig {
     /// Largest growth in open requests per second as a share of the offered rate
     pub max_backlog_growth: f64,
-    /// Least share of the window a thread must spend in empty polls where measured
-    #[serde(default = "per_mille::<50>")]
-    pub min_idle_ratio: f64,
+    /// Least share of the window a thread must spend in empty polls. When omitted, 0.05
+    /// where measured. A value above 0 makes a run without the measurement invalid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_idle_ratio: Option<f64>,
     /// Largest share of the window a thread may spend waiting for a CPU
     #[serde(default = "per_mille::<10>")]
     pub max_cpu_wait_ratio: f64,
@@ -809,7 +810,7 @@ impl ProfileConfig {
         if let Some(o) = &self.outcome {
             for (key, value) in [
                 ("max_backlog_growth", o.max_backlog_growth),
-                ("min_idle_ratio", o.min_idle_ratio),
+                ("min_idle_ratio", o.min_idle_ratio.unwrap_or_default()),
                 ("max_cpu_wait_ratio", o.max_cpu_wait_ratio),
                 ("max_request_window_ratio", o.max_request_window_ratio),
                 ("min_throughput_ratio", o.min_throughput_ratio),
