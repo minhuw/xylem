@@ -818,6 +818,13 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             None => Network::new(config, io, secret, now),
         }
         .map_err(|e| network_error("ntcp network setup", e))?;
+        let config = network.config();
+        tracing::info!(
+            "ntcp ({}): retained_receive_packets={} max_connections={}",
+            config.local_address,
+            config.retained_receive_packets.map_or("default".to_string(), |n| n.to_string()),
+            config.tcp.max_connections,
+        );
         let counters_interval = if std::env::var("XYLEM_NTCP_COUNTERS").as_deref() == Ok("1") {
             Duration::from_secs(1)
         } else {
@@ -1936,10 +1943,21 @@ pub fn set_memory_cap(
     Ok(())
 }
 
+/// Places for received packets that wait
+/// ([`NetworkConfig::retained_receive_packets`]) of a stack with fewer
+/// connections than that, in this build only: ntcp's default is one per output
+/// owner, `max_connections` + 1
+///
+/// Where a backend hands frames over in bursts (DPDK, mlx5), ntcp takes in at
+/// most as many per drive as it has places free, and acknowledges a connection
+/// at most once for them. From 64 free places on, `WORK_BUDGET` and ntcp's
+/// `RX_BURST_MAX` are the limit, both 64; the rest is for packets that do wait.
+const RETAINED_RECEIVE_PACKETS: usize = 256;
+
 /// The network configuration that every backend's factory starts from: ntcp's
 /// defaults for a stack of `max_connections` connections (at least 1) at
 /// `local_ip`, with `rto_min` as the minimum of its connections' resend timer
-/// (RTO) if set
+/// (RTO) if set, and at least [`RETAINED_RECEIVE_PACKETS`]
 fn stack_config(
     local_ip: IpAddr,
     mtu: u32,
@@ -1948,6 +1966,9 @@ fn stack_config(
 ) -> NetworkConfig {
     let mut config = NetworkConfig::new(local_ip, mtu);
     config.tcp.max_connections = max_connections.max(1);
+    // Never below ntcp's own default
+    config.retained_receive_packets =
+        Some(RETAINED_RECEIVE_PACKETS.max(config.tcp.max_connections.saturating_add(1)));
     if let Some(rto_min) = rto_min {
         config.tcp.connection.rto_min_us = u64::try_from(rto_min.as_micros()).unwrap_or(u64::MAX);
     }
@@ -3646,6 +3667,23 @@ mod tests {
         assert_eq!(group.transport_info(id), None);
         assert_eq!(group.transport_info(99), None);
         group.close_all().unwrap();
+    }
+
+    /// What every backend's factory starts from: enough places for a full
+    /// burst per drive, and never fewer than ntcp's own default
+    #[test]
+    fn every_stack_has_places_for_a_full_burst() {
+        for (connections, places) in [(0, 256), (3, 256), (255, 256), (256, 257), (5000, 5001)] {
+            let config = stack_config(CLIENT.parse().unwrap(), 1500, connections, None);
+            assert_eq!(config.retained_receive_packets, Some(places), "{connections}");
+        }
+        assert!(RETAINED_RECEIVE_PACKETS >= WORK_BUDGET.receive.max(ntcp_io::RX_BURST_MAX));
+
+        // The network keeps the number
+        let (a, _b) = link();
+        let config = stack_config(CLIENT.parse().unwrap(), 1500, 3, None);
+        let group = NtcpConnectionGroup::new(config, a).unwrap();
+        assert_eq!(group.network().config().retained_receive_packets, Some(256));
     }
 
     /// What every backend's factory starts from: with a minimum the timer of
