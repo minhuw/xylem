@@ -16,6 +16,7 @@ use std::path::Path;
 use std::time::Duration;
 use xylem_common::{VerificationMismatch, VerificationReport};
 use xylem_core::connection::ConnectionReport;
+use xylem_core::stats::tuple_collector::{BucketLatencyHistogram, LatencyHistogram};
 use xylem_core::stats::{
     AggregatedStats, BreakdownClock, BreakdownSummary, OperationStats, PartSummary, RequestCounts,
     SendLagSummary, SplitMissCounts, TupleStatsCollector, WorkerSendLagSummary,
@@ -984,6 +985,11 @@ pub struct GroupStats {
     /// Latencies of every request completed by a successful response,
     /// including those completed during the drain after the window
     pub latency: LatencyStats,
+    /// Nonempty 1% steps of `latency`, as (upper bound in µs, count)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_histogram: Option<LatencyHistogram>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_histogram_by_bucket: Option<Vec<BucketLatencyHistogram>>,
     /// Latencies of the requests completed by an error reply
     /// (`requests.errors`), kept out of `latency`
     #[serde(default)]
@@ -1065,6 +1071,7 @@ impl DetailedExperimentResults {
                 &aggregated,
                 tuple_stats,
                 measured,
+                tuple_stats.keeps_records(),
             ));
         }
         self.traffic_groups.sort_by_key(|group| group.id);
@@ -1194,7 +1201,14 @@ impl DetailedExperimentResults {
             .enumerate()
             .filter_map(|(group_id, config)| {
                 let aggregated = per_group_aggregated.get(&group_id)?;
-                Some(Self::group_results(group_id, config, aggregated, tuple_stats, measured))
+                Some(Self::group_results(
+                    group_id,
+                    config,
+                    aggregated,
+                    tuple_stats,
+                    measured,
+                    include_records,
+                ))
             })
             .collect();
 
@@ -1239,7 +1253,10 @@ impl DetailedExperimentResults {
         aggregated: &AggregatedStats,
         tuple_stats: &TupleStatsCollector,
         measured: Duration,
+        include_records: bool,
     ) -> TrafficGroupResults {
+        let (latency_histogram, latency_histogram_by_bucket) =
+            tuple_stats.latency_histograms(group_id, include_records);
         let breakdown = tuple_stats.latency_breakdown(group_id);
         TrafficGroupResults {
             id: group_id,
@@ -1263,6 +1280,8 @@ impl DetailedExperimentResults {
                 tx_mbps: aggregated.tx_mbps,
                 rx_mbps: aggregated.rx_mbps,
                 latency: Self::latency_stats(aggregated),
+                latency_histogram,
+                latency_histogram_by_bucket,
                 error_latency: Self::latency_stats(&tuple_stats.error_latency(group_id)),
                 requests: tuple_stats.request_counts(group_id),
                 send_lag: SendLagStats::new(&tuple_stats.send_lag(group_id)),
@@ -2840,6 +2859,37 @@ mod raw_record_tests {
     }
 
     #[test]
+    fn group_latency_histograms_merge_connections_in_record_buckets() {
+        use xylem_core::stats::{LatencyBreakdown, ReceivedAt};
+        for policy in [SamplingPolicy::default(), SamplingPolicy::Unlimited] {
+            let bucket = Duration::from_millis(500);
+            let mut c = TupleStatsCollector::with_start_time(policy.clone(), bucket, 0);
+            let groups = [group(0, policy)];
+            c.end_measurement(1_500_000_000);
+            for (i, latency) in [1000, 1000, 1000, 1010, 1010, 1010].into_iter().enumerate() {
+                let d = Duration::from_nanos(latency);
+                let ns = i as u64 * 300_000_000;
+                let at = ReceivedAt { ns, drained: i == 5 };
+                c.record_response_at(0, i % 2, 1, d, &LatencyBreakdown::user_space(d), at);
+            }
+            let report =
+                |records| serde_json::to_value(build_results(&c, &groups, records)).unwrap();
+            let stats = &report(true)["traffic_groups"][0]["stats"];
+            let field = "latency_histogram_by_bucket";
+            assert_eq!(
+                stats[field],
+                serde_json::json!([
+                    {"time_secs": 0.0, "latency_histogram": [[1.0, 2]]},
+                    {"time_secs": 0.5, "latency_histogram": [[1.0, 1], [1.01, 1]]},
+                    {"time_secs": 1.0, "latency_histogram": [[1.01, 2]]}
+                ])
+            );
+            assert_eq!(stats["latency_histogram"], serde_json::json!([[1.0, 3], [1.01, 3]]));
+            assert!(report(false)["traffic_groups"][0]["stats"].get(field).is_none());
+        }
+    }
+
+    #[test]
     fn records_use_their_own_collector_counts_and_preserve_numeric_latencies() {
         let policies = [
             SamplingPolicy::None,
@@ -2922,6 +2972,17 @@ mod raw_record_tests {
         // A legacy record stays unknown even in a full result whose group and
         // global summaries have known percentile samples.
         let mut json = serde_json::to_value(&results).unwrap();
+        assert!(json["global"].get("latency_histogram").is_none());
+        for id in [0, 1, 2, 3, 5, 6, 7] {
+            let stats = &json["traffic_groups"][id]["stats"];
+            assert!(stats.get("latency_histogram").is_none());
+            assert!(stats.get("latency_histogram_by_bucket").is_none());
+        }
+        let stats = &mut json["traffic_groups"][4]["stats"];
+        let expected = [-694, 221, 241].map(|step| (1.01_f64.powi(step), 1));
+        assert_eq!(stats["latency_histogram"], serde_json::json!(expected));
+        stats.as_object_mut().unwrap().remove("latency_histogram");
+        stats.as_object_mut().unwrap().remove("latency_histogram_by_bucket");
         let legacy_record = json["records"]
             .as_array_mut()
             .unwrap()
@@ -2935,6 +2996,7 @@ mod raw_record_tests {
         let decoded: DetailedExperimentResults = serde_json::from_value(json).unwrap();
         assert!(decoded.global.latency.percentile_sample_count.unwrap() > 0);
         assert!(decoded.traffic_groups[4].stats.latency.percentile_sample_count.unwrap() > 0);
+        assert!(decoded.traffic_groups[4].stats.latency_histogram.is_none());
         assert!(record(&decoded, 4, 0).format_preview().ends_with("p99=n/a"));
         assert!(record(&decoded, 4, 2).format_preview().ends_with("p99=11.00μs"));
         let reserialized = serde_json::to_value(&decoded).unwrap();

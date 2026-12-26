@@ -458,6 +458,9 @@ const MEASURED_KEYS: [&str; 36] = [
 
 /// Mask the numbers of measured fields in pretty-printed JSON as `#`.
 fn mask_json(text: &str) -> String {
+    let (before, bins) = text.split_once("\"latency_histogram\": [").unwrap();
+    let (_, after) = bins.split_once("\n        ],").unwrap();
+    let text = format!("{before}\"latency_histogram\": #,{after}");
     let mut lines = Vec::new();
     for line in text.split('\n') {
         let field = line.trim_start();
@@ -609,6 +612,7 @@ const MASKED_JSON: &str = r#"{
           "sample_count": #,
           "percentile_sample_count": #
         },
+        "latency_histogram": #,
         "error_latency": {
           "min_us": null,
           "max_us": null,
@@ -804,6 +808,10 @@ fn assert_json_results(
     // which went out and came back in it, and its totals hold its window
     let connection = &groups[0]["connection_addrs"][0];
     let count = |value: &serde_json::Value, key: &str| value[key].as_u64().unwrap();
+    let stats = &groups[0]["stats"];
+    let bins = stats["latency_histogram"].as_array().unwrap();
+    let total: u64 = bins.iter().map(|bin| bin[1].as_u64().unwrap()).sum();
+    assert_eq!(total, count(&stats["latency"], "sample_count"));
     for (window, measured) in
         [("window_bytes_sent", "tx_bytes"), ("window_bytes_received", "rx_bytes")]
     {

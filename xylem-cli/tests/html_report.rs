@@ -67,6 +67,8 @@ fn html_report_preserves_data_and_escapes_profile_text() {
             tx_mbps: 0.0,
             rx_mbps: 0.0,
             latency: results.global.latency.clone(),
+            latency_histogram: None,
+            latency_histogram_by_bucket: None,
             error_latency: Default::default(),
             requests: Default::default(),
             send_lag: Default::default(),

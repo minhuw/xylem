@@ -686,6 +686,8 @@ mod optional_latency_display_tests {
                 tx_mbps: 0.0,
                 rx_mbps: 0.0,
                 latency,
+                latency_histogram: None,
+                latency_histogram_by_bucket: None,
                 error_latency: LatencyStats::default(),
                 requests: Default::default(),
                 send_lag: Default::default(),

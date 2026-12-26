@@ -646,6 +646,16 @@ durations are in microseconds:
 - `clamped_samples`: present only for an HDR histogram with `max_value_us`;
   the number of latencies above that bound, recorded as the bound.
 
+Only `hdr-histogram` and `unlimited` add `latency_histogram` beside a traffic
+group's `latency` in JSON. Its `[upper_bound_us, count]` pairs list nonempty
+steps in ascending order. Each upper bound `u` is a power of 1.01 in µs and
+covers `(u / 1.01, u]`. Zero shares the 1 ns step. For percentile `p`, add
+counts in order and take the first bound where the sum reaches
+`p / 100 * latency.sample_count`. With `include_records = true`, the same
+policies also give `latency_histogram_by_bucket` in time order. Each nonempty
+bucket has the `time_secs` of its records and a `latency_histogram` across all
+threads and connections of the group. Drain latencies stay in the last bucket.
+
 Console and HTML latency and error-latency summaries show both the recorded
 sample count and the percentile sample count. A zero percentile count means no
 observations were retained or represented; `n/a` means the count is unknown in

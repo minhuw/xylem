@@ -924,6 +924,16 @@ impl StatsEntry {
     }
 }
 
+/// Nonempty latency steps in ascending order, as (upper bound in µs, count).
+pub type LatencyHistogram = Vec<(f64, u64)>;
+
+/// A traffic group's successful responses in one time bucket.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BucketLatencyHistogram {
+    pub time_secs: f64,
+    pub latency_histogram: LatencyHistogram,
+}
+
 /// Time series data point
 #[derive(Debug, Clone)]
 pub struct TimeSeriesPoint {
@@ -2061,6 +2071,71 @@ impl TupleStatsCollector {
             .collect()
     }
 
+    /// After the run, count the group's latencies in 1% steps, optionally by time bucket.
+    pub fn latency_histograms(
+        &self,
+        group_id: usize,
+        include_records: bool,
+    ) -> (Option<LatencyHistogram>, Option<Vec<BucketLatencyHistogram>>) {
+        let max_ns = match self.get_group_policy(group_id) {
+            SamplingPolicy::Unlimited => u64::MAX,
+            SamplingPolicy::HdrHistogram { max_value_us, .. } => {
+                max_value_us.map_or(u64::MAX, |us| us.saturating_mul(1000))
+            }
+            _ => return (None, None),
+        };
+        let add = |counts: &mut BTreeMap<i32, u64>, ns: u64, n| {
+            // Zero shares the lowest step with 1 ns.
+            let us = ns.clamp(1, max_ns) as f64 / 1000.0;
+            *counts.entry(us.log(1.01).ceil() as i32).or_default() += n;
+        };
+        let add_entry = |counts: &mut BTreeMap<i32, u64>, entry: &StatsEntry| {
+            let operations = entry.operations.iter().map(|op| &op.latency);
+            for storage in std::iter::once(&entry.latency).chain(operations) {
+                // Use the same upper end of each HDR bin as the merged percentiles.
+                match &storage.quantiles {
+                    Quantiles::Samples(r) => r.samples.iter().for_each(|&ns| add(counts, ns, 1)),
+                    Quantiles::HdrHistogram { hist, .. } => hist.iter_recorded().for_each(|bin| {
+                        add(counts, bin.value_iterated_to(), bin.count_at_value());
+                    }),
+                    Quantiles::HdrBins { bins, .. } => bins.counts.iter().for_each(|&(bin, n)| {
+                        add(counts, bins.layout.highest(bin as usize), n);
+                    }),
+                    _ => unreachable!(),
+                }
+            }
+        };
+        let steps = |counts: BTreeMap<i32, u64>| {
+            counts.into_iter().map(|(step, n)| (1.01_f64.powi(step), n)).collect()
+        };
+        let mut total = BTreeMap::new();
+        if let Some(log) = self.ordered.as_ref().filter(|log| log.group == group_id) {
+            log.samples().for_each(|ns| add(&mut total, ns, 1));
+        }
+        if let Some(entry) = self.group_totals.get(&group_id) {
+            add_entry(&mut total, entry);
+        }
+        let mut by_bucket = include_records.then(Vec::new);
+        for (&time, bucket) in &self.buckets {
+            let mut counts = BTreeMap::new();
+            for (&(group, _, _), entry) in &bucket.entries {
+                if group == group_id {
+                    add_entry(&mut counts, entry);
+                }
+            }
+            for (&step, &n) in &counts {
+                *total.entry(step).or_default() += n;
+            }
+            if let Some(buckets) = by_bucket.as_mut().filter(|_| !counts.is_empty()) {
+                buckets.push(BucketLatencyHistogram {
+                    time_secs: time as f64 * self.bucket_duration().as_secs_f64(),
+                    latency_histogram: steps(counts),
+                });
+            }
+        }
+        (Some(steps(total)), by_bucket)
+    }
+
     /// What [`Self::aggregate_by_group`] gives for a group that recorded
     /// something, all zero: the statistics of group `group_id`, which it
     /// leaves out because it recorded nothing
@@ -3135,6 +3210,45 @@ mod tests {
     }
 
     #[test]
+    fn group_latency_histogram_matches_reported_percentiles() {
+        for (policy, ordered) in [
+            (SamplingPolicy::default(), false),
+            (SamplingPolicy::Unlimited, false),
+            (SamplingPolicy::Unlimited, true),
+        ] {
+            let mut c = TupleStatsCollector::new(policy, BUCKET);
+            c.set_keep_records(false);
+            if ordered {
+                c.register_group_policy(0, SamplingPolicy::Unlimited);
+                assert!(c.use_ordered_samples(0, 1000));
+            }
+            c.register_operations(0, READ_WRITE);
+            for (us, n) in [(0, 1), (7, 879), (40, 100), (800, 18), (26_000_000, 2)] {
+                let d = Duration::from_micros(us);
+                let breakdown = LatencyBreakdown::user_space(d);
+                for i in 0..n {
+                    c.record_operation_response(0, i % 2, Some((i % 2) as u8), 1, d, &breakdown);
+                }
+            }
+            assert_eq!(c.ordered.is_some(), ordered);
+            let stats = &c.aggregate_by_group(BUCKET)[&0];
+            let bins = c.latency_histograms(0, false).0.unwrap();
+            let expected = [(-694, 1), (196, 879), (371, 100), (672, 18), (1716, 2)];
+            assert_eq!(bins, expected.map(|(step, n)| (1.01_f64.powi(step), n)));
+            let ranks = bins.iter().flat_map(|&(u, n)| std::iter::repeat_n(u, n as usize));
+            assert_eq!(ranks.clone().count() as u64, stats.latency_sample_count);
+            for (p, reported) in
+                [(500, stats.latency_p50), (990, stats.latency_p99), (999, stats.latency_p999)]
+            {
+                let rank = (p * stats.latency_sample_count).div_ceil(1000);
+                let upper = ranks.clone().nth(rank as usize - 1).unwrap();
+                let us = reported.as_nanos() as f64 / 1000.0;
+                assert!(upper / 1.01 < us && us <= upper);
+            }
+        }
+    }
+
+    #[test]
     fn hdr_never_drops_out_of_range_values() {
         // The default histogram resizes: two hours exceeds the former 1 h bound.
         let two_hours = Duration::from_secs(7_200).as_nanos() as u64;
@@ -3158,6 +3272,11 @@ mod tests {
         merged.merge_ref(&storage);
         assert_eq!(merged.clamped_count(), Some(4));
         assert_eq!(LatencyStorage::from_policy(&bounded).clamped_count(), Some(0));
+
+        let policy = SamplingPolicy::HdrHistogram { sigfigs: 3, max_value_us: Some(11) };
+        let mut c = TupleStatsCollector::new(policy, BUCKET);
+        c.record_latency(0, 0, Duration::from_secs(26));
+        assert_eq!(c.latency_histograms(0, false).0.unwrap(), [(1.01_f64.powi(241), 1)]);
     }
 
     #[test]

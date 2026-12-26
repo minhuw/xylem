@@ -220,7 +220,6 @@ impl OrderedTotal {
     }
 
     /// Every logged latency
-    #[cfg(test)]
     pub fn samples(&self) -> impl Iterator<Item = u64> + '_ {
         self.samples_of(None)
     }

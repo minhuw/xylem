@@ -492,6 +492,8 @@ fn probe_stats() -> (Value, Value) {
         tx_mbps: 0.0,
         rx_mbps: 0.0,
         latency: latency.clone(),
+        latency_histogram: None,
+        latency_histogram_by_bucket: None,
         error_latency: latency,
         requests,
         send_lag,
