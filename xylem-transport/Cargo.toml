@@ -18,19 +18,19 @@ libc = { workspace = true }
 nix = { workspace = true }
 # User-space TCP (the `ntcp` and `ntcp-dpdk` features), pinned to one ntcp
 # commit; flake.nix pins the same commit as the `ntcp` input
-ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "0a54f9080927e038d5b114690e90e00c2835aeb9", optional = true }
-ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "0a54f9080927e038d5b114690e90e00c2835aeb9", optional = true }
-ntcp-io-tun = { git = "https://github.com/minhuw/ntcp", rev = "0a54f9080927e038d5b114690e90e00c2835aeb9", optional = true }
+ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "59bd72438601934c683fddd9ffbe7a4dda6a2595", optional = true }
+ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "59bd72438601934c683fddd9ffbe7a4dda6a2595", optional = true }
+ntcp-io-tun = { git = "https://github.com/minhuw/ntcp", rev = "59bd72438601934c683fddd9ffbe7a4dda6a2595", optional = true }
 # NIC clock calibration (pure Rust) and, with its `static` feature, DPDK ports
 # linked statically against the DPDK SDK (pkg-config libdpdk, from the
 # flake's dev shell)
-ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "0a54f9080927e038d5b114690e90e00c2835aeb9", optional = true }
+ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "59bd72438601934c683fddd9ffbe7a4dda6a2595", optional = true }
 # AF_XDP sockets with an XDP steering program (the `host` feature: libbpf
 # and a BPF clang, from the flake's dev shell)
-ntcp-io-af-xdp = { git = "https://github.com/minhuw/ntcp", rev = "0a54f9080927e038d5b114690e90e00c2835aeb9", optional = true }
+ntcp-io-af-xdp = { git = "https://github.com/minhuw/ntcp", rev = "59bd72438601934c683fddd9ffbe7a4dda6a2595", optional = true }
 # ConnectX ports through ntcp's own mlx5 DevX driver (the `native` feature:
 # rdma-core's libmlx5 and libibverbs, from the flake's dev shell)
-ntcp-io-mlx5 = { git = "https://github.com/minhuw/ntcp", rev = "0a54f9080927e038d5b114690e90e00c2835aeb9", optional = true }
+ntcp-io-mlx5 = { git = "https://github.com/minhuw/ntcp", rev = "59bd72438601934c683fddd9ffbe7a4dda6a2595", optional = true }
 # Byte streams over RDMA
 xylem-rdma = { path = "../xylem-rdma", features = ["verbs"], optional = true }
 
@@ -66,7 +66,7 @@ tempfile = { workspace = true }
 # ntcp's drop recorder, to count the discards no test traffic reaches; the
 # commit the `ntcp` dependencies pin
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-ntcp = { git = "https://github.com/minhuw/ntcp", rev = "0a54f9080927e038d5b114690e90e00c2835aeb9" }
+ntcp = { git = "https://github.com/minhuw/ntcp", rev = "59bd72438601934c683fddd9ffbe7a4dda6a2595" }
 
 [lints]
 workspace = true
