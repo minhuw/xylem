@@ -354,6 +354,21 @@ ntcp keeps the NIC's timestamps of up to 128 received segments per connection un
 
 `just test-ntcp-tso` tests [TSO](#tcp-segmentation-offload) in such a namespace, over DPDK's `net_tap` and a TAP device. It checks that xylem refuses the device as it is, and then, with a small test-only addition to the driver, that ntcp hands it segments longer than a frame and that a server receives the same data with and without TSO. `net_tap` splits the segments in software, so this shows nothing about a NIC or its speed. See `tests/ntcp/tso_tap_netns.sh`.
 
+`just test-ntcp-loss` compares ntcp with Linux's own TCP while frames get lost. Run it before a new ntcp commit is pinned: a stack that waits for its 200 ms resend timer where Linux resends at once still answers every request, so the other tests pass with it. Both clients send Redis SETs and GETs of 64,000 bytes to a `redis-server` over the same path of TUN devices, in which a small program loses frames on the way to the server: every frame for 200 µs, about every 50 ms (bursts), or each frame with a probability of 0.2 % (single losses). Most cells run without SACK, where only duplicate ACKs tell of a loss. The table at the end has two rows per cell:
+
+```text
+  client runs    lost  timeouts per 1,000 resends/  resends   served
+               frames                lost     lost             per s
+no SACK, bursts, 64 open
+  ntcp      5    2564       182      71.0     0.93     2386      531
+  Linux     5    4414        22       5.0     1.00     4425     1258
+  FAILED: served 0.43 of Linux's rate, the limit is 0.90; 71.0 timeouts per 1,000 lost frames, the limit is 20.0
+```
+
+Read it against the Linux row, never against an earlier table: the losses are not the same from run to run, and the rates depend on the machine. A cell fails if ntcp leaves a request unanswered, serves less than 0.9 of Linux's rate, resends more than 1.5 times as much per lost frame, or has more timeouts per 1,000 lost frames than twice Linux's plus 10. That last allowance is deliberate: with single losses both have a few timeouts, and chance decides who has more, so a fault that adds only a few passes. The control without losses must have no timeouts once the connections are open.
+
+The test needs three quiet cores for about 8 minutes. With `--short` it runs only the two cells with bursts and no SACK, in about 3 minutes. A pair of runs in which a thread had to wait for its CPU is made again once and then left out. If fewer than 3 of a cell's 5 pairs remain, or too few frames were lost, it says `CAN'T JUDGE` and ends with status 3; that is not a pass, so run it again on a quieter machine. It is not part of CI. See `tests/ntcp/loss_vs_linux.sh`.
+
 ## Current limitations
 
 - **TCP only.** There is no user-space UDP.

@@ -238,7 +238,9 @@
             # The Docker CLI with its compose and buildx plugins, for the
             # test fixtures; the daemon is the host's
             pkgs.docker-client
-            pkgs.redis # redis-cli, which Redis tests read keys with
+            # redis-cli, which Redis tests read keys with, and the server of
+            # tests/ntcp/loss_vs_linux.sh
+            pkgs.redis
             pkgs.nodejs # Runs the HTML report's JavaScript in its test
             pkgs.python3 # tests/ntcp/tun_netns.sh, tools/tfs-predict-request.py
 
@@ -249,7 +251,7 @@
           ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             # Profiling, for flamegraph
             pkgs.perf
-            # unshare and ip, for tests/ntcp/tun_netns.sh
+            # unshare, ip and tc, for the scripts in tests/ntcp
             pkgs.util-linux
             pkgs.iproute2
             pkgs.nginx # The HTTP server of tests/ntcp/tun_netns.sh

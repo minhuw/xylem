@@ -61,6 +61,13 @@ test-ntcp-tso:
     @echo "🧪 Running the ntcp TSO end-to-end test..."
     tests/ntcp/tso_tap_netns.sh
 
+# Compare ntcp with Linux's own TCP while frames get lost, in an unprivileged
+# user + network namespace; needs no root and no Docker, but three quiet cores
+# for about 8 minutes (--short: about 3). Run it before a new ntcp pin is merged
+test-ntcp-loss *ARGS:
+    @echo "🧪 Comparing ntcp with Linux's TCP under loss..."
+    tests/ntcp/loss_vs_linux.sh {{ARGS}}
+
 # Run the RDMA transport's end-to-end test over software RDMA in a VM; needs
 # no root, no RDMA card and no KVM (x86_64 Linux only)
 test-rdma:
