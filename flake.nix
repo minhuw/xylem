@@ -106,8 +106,8 @@
         # for the `ntcp-dpdk` feature; rdma-core also serves the `ntcp-mlx5`
         # feature (libmlx5, libibverbs). ntcp builds it for x86_64-linux only,
         # so `--all-features` builds need that system.
-        dpdkInputs = pkgs.lib.optionals (system == "x86_64-linux") [
-          ntcpDpdk
+        dpdkInputsFor = dpdk: zlib: pkgs.lib.optionals (system == "x86_64-linux") [
+          dpdk
           pkgs.rdma-core
           pkgs.elfutils
           pkgs.intel-ipsec-mb
@@ -118,9 +118,10 @@
           pkgs.openssl
           # zlib.pc's libdir is the static output, so the link takes libz.a
           # into the binary (DPDK's compress_zlib and bnx2x refer to it)
-          (pkgs.zlib.override { stdenv = releaseStdenv; })
+          zlib
           pkgs.zstd
         ];
+        dpdkInputs = dpdkInputsFor ntcpDpdk (pkgs.zlib.override { stdenv = releaseStdenv; });
 
         # The VM of tests/rdma: software RDMA needs kernel modules and locked
         # memory that no test may ask of its host. The kernel is only booted
@@ -208,10 +209,7 @@
           };
         };
 
-      in
-      {
-        # Development shell
-        devShells.default = pkgs.mkShell ({
+        mkDevShell = dpdkLibs: pkgs.mkShell ({
           buildInputs = buildInputs ++ [
             rustToolchain
 
@@ -255,7 +253,7 @@
             pkgs.util-linux
             pkgs.iproute2
             pkgs.nginx # The HTTP server of tests/ntcp/tun_netns.sh
-          ] ++ dpdkInputs ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+          ] ++ dpdkLibs ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             # The `ntcp-af-xdp` feature links libbpf
             pkgs.libbpf
           ] ++ pkgs.lib.optionals (system == "x86_64-linux") [
@@ -313,6 +311,11 @@
           XYLEM_RDMA_MODULES = "${rdmaTestKernel.modules}";
           XYLEM_RDMA_BUSYBOX = "${pkgs.pkgsStatic.busybox}/bin/busybox";
         });
+      in
+      {
+        devShells.default = mkDevShell dpdkInputs;
+        # GitHub runners with different CPUs share the Nix cache, so avoid -march=native in CI.
+        devShells.ci = mkDevShell (dpdkInputsFor ntcp.packages.${system}.dpdk-mlx5-nehalem pkgs.zlib);
 
         lib = { inherit packagesFor; };
 
