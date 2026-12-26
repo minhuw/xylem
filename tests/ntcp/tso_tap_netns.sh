@@ -22,6 +22,16 @@
 # touched: net_tap splits them in software (rte_gso). How a NIC splits them and
 # how fast it does, this cannot show.
 #
+# Frames can get lost here through a fault of DPDK, not of xylem or ntcp, which
+# leave the TCP checksum to the device. net_tap computes it with DPDK's
+# rte_raw_cksum_mbuf (lib/net/rte_cksum.h, seen in 26.03), whose sum is wrong
+# for nearly every frame with data split between two buffers at an odd byte: it
+# cuts the 32-bit sum to 16 bits before the byte swap and loses the carries.
+# The kernel drops such a frame and ntcp sends it again, so the test can still
+# pass. It shows as retransmitted_segments in the result file's ntcp_counters
+# and as InCsumErrors in the namespace's /proc/net/snmp; if the latter is 0,
+# retransmissions have another cause, such as a loss probe.
+#
 # Usage: tests/ntcp/tso_tap_netns.sh   (in the flake's devShell; builds first)
 # Environment: NTCP_DURATION (default 2s), CARGO_TARGET_DIR.
 set -euo pipefail
