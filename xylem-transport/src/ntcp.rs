@@ -3722,9 +3722,13 @@ mod tests {
             let id = group.add_connection(&server_addr()).unwrap();
 
             // As much as the first congestion window lets out, about ten
-            // segments: their echo meets a device that takes no ACK
-            group.send(id, &[7; 14_000]).unwrap();
+            // segments. The device refuses the last of them, so that the
+            // whole echo needs places: a drive takes in all that has arrived
+            // before it offers an ACK, and until a frame is refused none waits
+            group.send(id, &[7; 13_000]).unwrap();
             allowance.store(0, Ordering::Relaxed);
+            group.send(id, &[7; 1_000]).unwrap();
+            assert_eq!(group.network().stack_counters().backend_backpressure, 1);
             let reported = group.ntcp_counters().unwrap().retained_receive_packets;
             let waiting = |group: &NtcpConnectionGroup<GatedWire>| {
                 group.network().stack_counters().retained_input
