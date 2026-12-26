@@ -71,7 +71,7 @@ pub mod dpdk;
 #[cfg(feature = "ntcp-mlx5")]
 pub mod mlx5;
 
-/// Work done per category (received packets, transmitted packets, timers,
+/// Default work per category (received packets, transmitted packets, timers,
 /// reclaimed buffers) in one `Network::drive` call
 ///
 /// ntcp's own examples use 64 per category; revisit if ntcp recommends
@@ -723,6 +723,7 @@ impl CounterLog {
 /// descriptor, or busy-polls a backend that has none.
 pub struct NtcpConnectionGroup<P: NtcpBackend> {
     network: Network<P>,
+    receive_burst: usize,
     slots: SlotTable<ConnId>,
     /// Connections that gave up their id but not yet their stack slot
     closing: Closing,
@@ -829,6 +830,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         };
         Ok(Self {
             network,
+            receive_burst: WORK_BUDGET.receive,
             slots: SlotTable::new(),
             closing: Closing::default(),
             close_linger_timeouts: 0,
@@ -933,6 +935,11 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     /// Set how long `close_all` drives the network after closing
     pub fn set_close_linger(&mut self, linger: Duration) {
         self.close_linger = linger;
+    }
+
+    /// Limit the packets received in one `Network::drive` call.
+    pub fn set_receive_burst(&mut self, packets: usize) {
+        self.receive_burst = packets;
     }
 
     /// Override the interval for logging cumulative network counters during polling.
@@ -1185,7 +1192,11 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     /// Drive the network once: receive, transmit, timers and reclaim
     fn drive(&mut self) -> Result<DriveReport> {
         let now = self.now();
-        let report = match self.network.drive(now, WORK_BUDGET) {
+        let budget = WorkBudget {
+            receive: self.receive_burst,
+            ..WORK_BUDGET
+        };
+        let report = match self.network.drive(now, budget) {
             Ok(report) => report,
             Err(e) => return Err(self.network_error("ntcp drive", e)),
         };
@@ -1383,6 +1394,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             empty_polls: self.empty_polls,
             empty_poll_ns: self.empty_poll_ns,
             rx_desc: self.rx_desc,
+            receive_burst: self.receive_burst,
             retained_receive_packets: retained_receive_packets(self.network.config()),
             dpdk_port_tx: None,
         }

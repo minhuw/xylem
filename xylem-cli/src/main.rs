@@ -914,6 +914,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 // or DPDK address. The factory builds the stack on this thread.
                 let ntcp = config_for_worker.ntcp.as_ref().expect("validated [ntcp] section");
                 let counters_interval_ms = ntcp.counters_interval_ms;
+                let receive_burst = ntcp.receive_burst();
                 match ntcp.backend {
                     NtcpBackend::Tun => {
                         let endpoint = ntcp
@@ -932,7 +933,11 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                         .with_rto_min(ntcp.rto_min())
                         .with_retained_receive_packets(ntcp.retained_receive_packets());
                         let worker = Worker::new_multi_group_with_targets(
-                            &NtcpWorkerFactory { backend: factory, counters_interval_ms },
+                            &NtcpWorkerFactory {
+                                backend: factory,
+                                counters_interval_ms,
+                                receive_burst,
+                            },
                             protocols,
                             stats,
                             worker_config,
@@ -966,6 +971,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                             &NtcpWorkerFactory {
                                 backend: port.factory(member),
                                 counters_interval_ms,
+                                receive_burst,
                             },
                             protocols,
                             stats,
@@ -1003,6 +1009,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                             &NtcpWorkerFactory {
                                 backend: port.factory(member),
                                 counters_interval_ms,
+                                receive_burst,
                             },
                             protocols,
                             stats,
@@ -1041,6 +1048,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                             &NtcpWorkerFactory {
                                 backend: port.factory(member),
                                 counters_interval_ms,
+                                receive_burst,
                             },
                             protocols,
                             stats,
@@ -1322,11 +1330,12 @@ fn cgroup_available_bytes() -> Option<usize> {
         .min()
 }
 
-/// Apply the profile's counter interval as the worker creates its ntcp network.
+/// Apply the profile's receive burst and counter interval as the worker creates its ntcp network.
 #[cfg(all(target_os = "linux", feature = "ntcp"))]
 struct NtcpWorkerFactory<F> {
     backend: F,
     counters_interval_ms: Option<u64>,
+    receive_burst: usize,
 }
 
 #[cfg(all(target_os = "linux", feature = "ntcp"))]
@@ -1339,6 +1348,7 @@ where
 
     fn create_group(&self) -> xylem_transport::Result<Self::Group> {
         let mut group = self.backend.create_group()?;
+        group.set_receive_burst(self.receive_burst);
         if let Some(ms) = self.counters_interval_ms {
             group.set_counters_interval(std::time::Duration::from_millis(ms));
         }

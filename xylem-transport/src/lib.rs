@@ -327,6 +327,8 @@ pub struct NtcpCounters {
     /// device queue of its own (TUN, AF_XDP) and for a DPDK driver that does
     /// not tell
     pub rx_desc: Option<u16>,
+    /// Maximum packets received per `Network::drive` call
+    pub receive_burst: usize,
     /// Places the stack has for received packets that wait, set or ntcp's own
     pub retained_receive_packets: usize,
     /// Whole-port device counter from its publishing worker. A failed read

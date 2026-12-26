@@ -411,6 +411,16 @@
           "default": 1500,
           "minimum": 0
         },
+        "receive_burst": {
+          "description": "Maximum packets ntcp receives per `Network::drive` call (default 64)",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "maximum": 64,
+          "minimum": 1
+        },
         "retained_receive_packets": {
           "description": "Places that each thread's stack has for received packets that wait:\nthose of a connection whose last frame the device refused, or whose\nnext hop's address isn't known yet. With backends \"dpdk\" and \"mlx5\" the\nstack also takes at most as many frames from the device at a time as\nit has places free, 64 at most. When omitted, ntcp's own number: one\nmore than the thread's connection slots, below which xylem takes no\nvalue. Each place takes the MTU in ordinary memory",
           "type": [

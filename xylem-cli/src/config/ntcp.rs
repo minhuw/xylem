@@ -88,6 +88,10 @@ pub struct NtcpConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 1048))]
     pub rto_min_ms: Option<u64>,
+    /// Maximum packets ntcp receives per `Network::drive` call (default 64)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 64))]
+    pub receive_burst: Option<usize>,
     /// Places that each thread's stack has for received packets that wait:
     /// those of a connection whose last frame the device refused, or whose
     /// next hop's address isn't known yet. With backends "dpdk" and "mlx5" the
@@ -307,6 +311,11 @@ impl NtcpConfig {
         self.rto_min_ms.map(Duration::from_millis)
     }
 
+    /// Packet limit for each call to `Network::drive` on every backend
+    pub fn receive_burst(&self) -> usize {
+        self.receive_burst.unwrap_or(64)
+    }
+
     /// The places for received packets that wait to give each stack, if the
     /// profile sets them
     #[cfg_attr(not(all(target_os = "linux", feature = "ntcp")), allow(dead_code))]
@@ -382,6 +391,10 @@ pub fn validate(config: Option<&NtcpConfig>, groups: &[TrafficGroupConfig]) -> R
              and a longer minimum would turn its TCP fast path off; leave it out for ntcp's \
              default of 200 ms"
         );
+    }
+    let burst = config.receive_burst();
+    if !(1..=64).contains(&burst) {
+        bail!("ntcp.receive_burst must be between 1 and 64, got {burst}");
     }
     if let Some(places) = config
         .retained_receive_packets
@@ -804,6 +817,23 @@ prefix_len = 24
         for value in ["-1", "20.5", "\"20ms\""] {
             let section = format!("rto_min_ms = {value}\n");
             assert!(toml::from_str::<super::NtcpConfig>(&section).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn receive_burst_defaults_to_64_and_accepts_1_to_64() {
+        let groups = &[("tcp", "[0]")];
+        let default = profile(groups, TWO_ENDPOINTS).ntcp.unwrap();
+        assert_eq!(default.receive_burst(), 64);
+        assert!(!toml::to_string(&default).unwrap().contains("receive_burst"));
+        let section = |n| TWO_ENDPOINTS.replace("[ntcp]", &format!("[ntcp]\nreceive_burst = {n}"));
+        for n in [1, 4, 64] {
+            let mut config = profile(groups, &section(n));
+            config.validate().unwrap();
+            assert_eq!(config.ntcp.unwrap().receive_burst(), n);
+        }
+        for n in [0, 65] {
+            assert!(error(groups, &section(n)).contains("ntcp.receive_burst"));
         }
     }
 

@@ -691,6 +691,7 @@ duration = "400ms"
 [ntcp]
 backend = "dpdk"
 mtu = {mtu}
+receive_burst = 4
 retained_receive_packets = 256
 
 [ntcp.dpdk]
@@ -845,6 +846,7 @@ fn run_nvme_memif_case(
     // Each response took a poll that was not empty
     assert!(empty_polls < polls, "{counters}");
     assert!(counters["empty_poll_ns"].is_u64(), "{counters}");
+    assert_eq!(counters["receive_burst"], 4, "{counters}");
     // The places in use. memif ignores the RX descriptors asked for and its
     // driver tells none, so the results don't either
     assert_eq!(counters["retained_receive_packets"], 256, "{counters}");

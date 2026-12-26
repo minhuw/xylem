@@ -483,6 +483,9 @@ pub struct NtcpWindow {
     /// reports predating it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rx_desc: Option<u16>,
+    /// Maximum packets received per `Network::drive` call. Older reports omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receive_burst: Option<usize>,
     /// Places the worker's stack had for received packets that wait, the
     /// profile's (`ntcp.retained_receive_packets`) or ntcp's own number.
     /// Reports predating it have none.
@@ -537,6 +540,7 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
             empty_polls: Some(end.empty_polls - start.empty_polls),
             empty_poll_ns: Some(end.empty_poll_ns - start.empty_poll_ns),
             rx_desc: end.rx_desc,
+            receive_burst: Some(end.receive_burst),
             retained_receive_packets: Some(end.retained_receive_packets),
             dpdk_port_id,
             dpdk_port_tx_packets,
@@ -1968,6 +1972,7 @@ mod ntcp_window_tests {
             empty_polls: 700,
             empty_poll_ns: 90_000,
             rx_desc: Some(4096),
+            receive_burst: 64,
             retained_receive_packets: 256,
             dpdk_port_tx: Some((3, Some(400))),
         };
@@ -2003,6 +2008,7 @@ mod ntcp_window_tests {
             empty_polls: 720,
             empty_poll_ns: 93_000,
             rx_desc: Some(4096),
+            receive_burst: 64,
             retained_receive_packets: 256,
             dpdk_port_tx: Some((3, Some(412))),
         };

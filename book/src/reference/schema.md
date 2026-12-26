@@ -162,6 +162,9 @@ Groups sharing a thread must use the same transport. TCP, UDP and RDMA targets m
 numeric socket addresses, such as `"127.0.0.1:6379"` or `"[::1]:6379"`; hostname
 resolution is not supported. Unix targets are filesystem paths.
 
+In `[ntcp]`, a smaller `receive_burst` (1 to 64 packets per `Network::drive`
+call, default 64) means more ACKs and more calls on large downloads.
+
 ## Traffic Groups
 
 Traffic groups define how workload is distributed across threads and connections. Each group has its own protocol, target, and configuration. You can define multiple `[[traffic_groups]]` sections.
