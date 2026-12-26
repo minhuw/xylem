@@ -25,6 +25,8 @@ pub use rdma::RdmaConfig;
 #[serde(deny_unknown_fields)]
 pub struct ProfileConfig {
     pub experiment: ExperimentConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan: Option<ScanConfig>,
     /// Traffic groups configuration
     pub traffic_groups: Vec<xylem_core::traffic_group::TrafficGroupConfig>,
     pub output: OutputConfig,
@@ -59,6 +61,21 @@ pub struct ProfileConfig {
     /// succeeds; not part of the profile format.
     #[serde(skip)]
     pub threshold_checks: Vec<Threshold>,
+}
+
+/// Successive total rates on one set of connections.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScanConfig {
+    pub rates: Vec<f64>,
+    /// Time without load after a load's results are written
+    #[serde(with = "xylem_core::duration", default = "default_pause")]
+    #[schemars(with = "String")]
+    pub pause: Duration,
+}
+
+fn default_pause() -> Duration {
+    Duration::from_secs(2)
 }
 
 /// Run outcome limits, all fractions from 0 to 1. Requires records, 10 to 10,000 buckets and validity checks.
@@ -404,6 +421,28 @@ impl ProfileConfig {
     /// `ntcp.retained_receive_packets` is held against the threads' connections
     /// when nothing else failed.
     pub fn validate(&mut self) -> Result<()> {
+        if let Some(scan) = &self.scan {
+            let [group] = self.traffic_groups.as_slice() else {
+                bail!("[scan] requires exactly one traffic group");
+            };
+            if !matches!(
+                group.traffic_policy,
+                PolicyConfig::FixedRate { .. } | PolicyConfig::Poisson { .. }
+            ) || !matches!(group.transport.as_str(), "tcp" | "unix" | "ntcp")
+                || group.max_requests_per_connection.is_some()
+                || self.outcome.is_none()
+                || !self.thresholds.is_empty()
+                || !matches!(self.output.format, OutputFormat::Json)
+            {
+                bail!("[scan] requires fixed-rate or poisson, persistent tcp, unix or ntcp connections, [outcome], JSON output and no [thresholds]");
+            }
+            let ramp = group.traffic_policy.warmup_ramp();
+            let valid =
+                |&r: &f64| r.is_finite() && r > 0.0 && ramp.is_none_or(|v| v.start_rate <= r);
+            if scan.rates.is_empty() || !scan.rates.iter().all(valid) {
+                bail!("[scan] rates must list positive finite rates at least as high as warmup_ramp.start_rate");
+            }
+        }
         let mut errors = Vec::new();
         if self.output.real_time {
             errors.push(anyhow!("output.real_time is not supported by the CLI; use false"));
@@ -777,6 +816,12 @@ impl ProfileConfig {
             protocol_configs.push(protocol_config);
         }
 
+        if self.scan.is_some()
+            && matches!(protocol_configs.as_slice(), [ProtocolConfig::Stream(s)]
+            if s.direction == xylem_protocols::StreamDirection::Recv || s.bytes.is_some())
+        {
+            bail!("[scan] cannot set the rate of a receiving or byte-limited stream");
+        }
         if self.experiment.duration.is_none() {
             let all_byte_limited = !protocol_configs.is_empty()
                 && protocol_configs.len() == self.traffic_groups.len()
@@ -3922,6 +3967,7 @@ protocol_config = {}
     fn completion_paths_are_valid_set_paths() {
         let mut profile =
             serde_json::to_value(toml::from_str::<toml::Value>(EVERY_TABLE).unwrap()).unwrap();
+        profile["scan"] = serde_json::json!({"rates":[1000]});
         for path in crate::completions::get_config_paths() {
             let segments = parse_path(&path).unwrap();
             // A protocol_config path needs to fit one protocol

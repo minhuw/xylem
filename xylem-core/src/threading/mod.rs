@@ -4,7 +4,7 @@
 
 use crate::Result;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, PoisonError};
 use std::thread;
 
@@ -70,7 +70,8 @@ impl Drop for AbortOnFailure {
 
 /// Start gate shared by the threads of a run, and the barrier they meet at
 /// when they preload
-struct StartGate {
+pub struct StartGate {
+    deadline: Arc<AtomicU64>,
     state: Mutex<GateState>,
     released: Condvar,
     abort: RunAbort,
@@ -94,6 +95,7 @@ struct GateState {
 impl StartGate {
     fn new(count: usize, abort: RunAbort) -> Arc<Self> {
         Arc::new(Self {
+            deadline: Arc::default(),
             state: Mutex::new(GateState {
                 outstanding: count,
                 start_ns: None,
@@ -107,7 +109,7 @@ impl StartGate {
         })
     }
 
-    fn tickets(count: usize, abort: RunAbort) -> Vec<StartTicket> {
+    pub fn tickets(count: usize, abort: RunAbort) -> Vec<StartTicket> {
         let gate = Self::new(count, abort);
         (0..count).map(|_| StartTicket { gate: Some(Arc::clone(&gate)) }).collect()
     }
@@ -140,6 +142,11 @@ pub struct StartTicket {
 }
 
 impl StartTicket {
+    /// The measurement deadline shared by all owners of this load.
+    pub fn deadline(&self) -> Arc<AtomicU64> {
+        self.gate.as_ref().unwrap().deadline.clone()
+    }
+
     /// The run's stop signal, which the runtime sets once a thread failed
     pub fn run_abort(&self) -> RunAbort {
         self.gate.as_ref().expect("a ticket arrives once").abort.clone()
@@ -703,6 +710,7 @@ impl ThreadingRuntime {
             });
             handles.push(handle);
         }
+        drop(worker_factory);
         preparation.spawned();
 
         // Join every thread, which the abort stops soon after a failure, so

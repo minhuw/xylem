@@ -415,6 +415,9 @@ pub trait Protocol: Send {
         &[]
     }
 
+    /// Clear only the previous load’s verification figures.
+    fn reset_verification(&mut self) {}
+
     /// Payload verification summary if opt-in verification is enabled on this protocol
     fn verification_report(&self) -> Option<VerificationReport> {
         None

@@ -8,6 +8,7 @@ A complete Xylem configuration file contains the following sections:
 
 ```text
 [experiment]       # Experiment metadata and duration
+[scan]             # Optional list of loads on the same connections
 [[traffic_groups]] # One or more traffic generation groups with protocol_config
 [output]           # Output format and destination
 [stats]            # Optional statistics settings
@@ -450,6 +451,19 @@ request sent, so an arrival may carry another request than without the ramp.
 Under group dispatch, each thread's schedule has the ramp instead of each
 connection's. The results keep the full rate in the group's `policy` and record
 the ramp in its [`warmup_ramp`](../guide/output-formats.md#request-accounting).
+
+### Scan
+
+`[scan]` takes a nonempty `rates` array of positive rates in requests per second and
+an optional `pause` (default `"2s"`). Rates must reach `warmup_ramp.start_rate` if set.
+Use a single `fixed-rate` or `poisson` group on persistent TCP, Unix or ntcp connections, JSON output
+and [outcome](#run-outcome) with `max_backlog_growth`. Omit `[thresholds]`. See the [example](../guide/configuration/workload.md#scan).
+
+For `output.file = "run.json"`, each load gets a full `run.load-01.json`,
+`run.load-02.json`, etc. The index `run.json` lists files, rates, measurement
+edges in Unix microseconds, outcomes and reasons to continue or stop. Completing
+the list exits 0 even with `over` or `invalid`. A `fault` or expired drain stops
+the scan with status 3. Program errors exit 1.
 
 ### Sampling Policy
 

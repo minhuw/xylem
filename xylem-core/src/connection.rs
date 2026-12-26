@@ -3574,6 +3574,33 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                 .any(|dispatcher| dispatcher.next_wakeup().is_some_and(|t| t <= current_time_ns))
     }
 
+    /// Replace only arrival policies and reporting state on the drained sockets.
+    pub(crate) fn next_load(
+        &mut self,
+        groups: &[(usize, crate::traffic_group::TrafficGroup)],
+        policy: &crate::traffic_group::PolicyConfig,
+        seed: Option<u64>,
+    ) -> Result<()> {
+        self.group.reset_calibration_report();
+        for state in self.connection_states.values_mut() {
+            state.bytes = ConnectionBytes::default();
+            state.error_replies.kinds.clear();
+            state.stalled = false;
+        }
+        let mut ids = self.connection_ids.iter();
+        for (index, (group_id, group)) in groups.iter().enumerate() {
+            let mut scheduler = policy.create_scheduler(group, seed)?;
+            if let Some(arrivals) = scheduler.dispatch_policy() {
+                self.dispatchers[index] = GroupDispatcher::new(*group_id, arrivals);
+            }
+            for i in 0..group.connections_per_thread {
+                let id = ids.find(|id| !self.connection_states.get(id).unwrap().control).unwrap();
+                self.connection_states.get_mut(id).unwrap().policy = scheduler.assign_policy(i);
+            }
+        }
+        Ok(())
+    }
+
     /// Anchor every connection's intended schedule at `start_ns`, the start
     /// time all connections of all threads share (see [`Policy::anchor`]), and
     /// take every connection off the ready heap. Reschedule them with

@@ -55,6 +55,16 @@
       ],
       "default": null
     },
+    "scan": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ScanConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "stats": {
       "description": "Statistics collection configuration",
       "$ref": "#/$defs/StatsConfig",
@@ -1225,6 +1235,28 @@
             "type"
           ]
         }
+      ]
+    },
+    "ScanConfig": {
+      "description": "Successive total rates on one set of connections.",
+      "type": "object",
+      "properties": {
+        "pause": {
+          "description": "Time without load after a load's results are written",
+          "type": "string",
+          "default": "2s"
+        },
+        "rates": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "rates"
       ]
     },
     "StatsConfig": {

@@ -215,6 +215,32 @@ warmup_ramp = { start_rate = 1000.0, duration = "2s" }
 
 The ramp must end within `experiment.warmup`. Let some seconds at the full rate follow it, as here, so that the window measures a settled load; whether a ramp makes a difference for a given server has to be measured. With a seed, the measurement window has the same intended send times as without the ramp. See [warm-up ramp](../../reference/schema.md#warm-up-ramp).
 
+## Scan
+
+Run a lighter load again after a heavier one on the same connections.
+
+```toml
+[experiment]
+name = "scan"
+duration = "10s"
+[traffic_groups.traffic_policy]
+type = "fixed-rate"
+rate = 1000.0
+[scan]
+rates = [1000, 10000, 1000]
+pause = "2s"
+[stats]
+include_records = true
+bucket_duration = "1s"
+[outcome]
+max_backlog_growth = 0.01
+```
+
+Xylem connects and inserts once. Each rate replaces the group's total rate.
+Each load warms up, measures for `experiment.duration`, then drains outstanding
+requests. Then Xylem writes the results and sends nothing for the whole pause.
+See the [scan reference](../../reference/schema.md#scan) for limits and files.
+
 ## Complete Example
 
 Here's a complete traffic group configuration for a session store workload:

@@ -886,6 +886,12 @@ impl Protocol for HttpProtocol {
         }
     }
 
+    fn reset_verification(&mut self) {
+        if let Some(v) = &mut self.verify {
+            v.report = VerificationReport::default();
+        }
+    }
+
     fn verification_report(&self) -> Option<VerificationReport> {
         self.verify.as_ref().map(|v| v.report.clone())
     }

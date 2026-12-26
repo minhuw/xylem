@@ -1,0 +1,197 @@
+//! A real pair of workers, each keeping one socket through the whole scan.
+mod common;
+
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+use xylem_cli::config::ProfileConfig;
+
+fn profile() -> Value {
+    json!({
+        "experiment": {"name":"scan", "duration":"400ms", "warmup":"100ms", "seed":7,
+                       "drain_timeout":"200ms", "numa_membind":false},
+        "traffic_groups": [{"name":"echo", "protocol":"xylem-echo", "target":"127.0.0.1:1",
+            "threads":common::cpus(2), "connections_per_thread":1, "max_pending_per_connection":32,
+            "traffic_policy":{"type":"fixed-rate", "rate":10.0}}],
+        "output":{"format":"json", "file":"results.json"},
+        "stats":{"include_records":true, "bucket_duration":"40ms"},
+        "outcome":{"max_backlog_growth":0.01, "max_request_window_ratio":0.0},
+        "scan":{"rates":[1000,4000,1000]}
+    })
+}
+
+#[test]
+fn scan_profile_restrictions_and_default_pause() {
+    let parse = |v| serde_json::from_value::<ProfileConfig>(v).unwrap();
+    let mut config = parse(profile());
+    config.validate().unwrap();
+    assert_eq!(config.scan.unwrap().pause, Duration::from_secs(2));
+    let group = profile()["traffic_groups"][0].clone();
+    for (key, value) in [
+        ("/traffic_groups", json!([group, group])),
+        ("/traffic_groups/0/traffic_policy", json!({"type":"closed-loop"})),
+        (
+            "/traffic_groups/0/traffic_policy",
+            json!({"type":"sinusoidal", "base_rate":1.0,
+            "amplitude":1.0, "period":"1s"}),
+        ),
+        ("/traffic_groups/0/transport", json!("udp")),
+        ("/traffic_groups/0/transport", json!("rdma")),
+        ("/output/format", json!("html")),
+        ("/outcome", Value::Null),
+        ("/thresholds", json!({"latency":["p99 < 1ms"]})),
+        ("/scan/rates", json!([])),
+        ("/scan/rates", json!([1, 0])),
+    ] {
+        let mut v = profile();
+        v["thresholds"] = json!({});
+        v["traffic_groups"][0]["transport"] = json!("tcp");
+        *v.pointer_mut(key).unwrap() = value;
+        assert!(parse(v).validate().unwrap_err().to_string().contains("[scan]"), "{key}");
+    }
+}
+
+fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve = move |mut socket: std::net::TcpStream| {
+        let mut frame = [0; 16];
+        let mut count = 0;
+        while socket.read_exact(&mut frame).is_ok() {
+            assert_eq!(u32::from_le_bytes(frame[..4].try_into().unwrap()), count);
+            count += 1;
+            if mode == "close" {
+                break;
+            }
+            if mode != "stall" {
+                socket.write_all(&frame).unwrap();
+            }
+        }
+        count
+    };
+    let server = thread::spawn(move || {
+        let handles = [0, 1].map(|_| {
+            let (socket, _) = listener.accept().unwrap();
+            thread::spawn(move || serve(socket))
+        });
+        drop(listener);
+        handles.map(|h| h.join().unwrap())
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.toml");
+    config["traffic_groups"][0]["target"] = json!(addr.to_string());
+    config["output"]["file"] = json!(dir.path().join("echo.run.json"));
+    config["scan"]["pause"] = json!("50ms");
+    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    let output = common::cli_output(Command::new(env!("CARGO_BIN_EXE_xylem")).arg("-P").arg(path));
+    let counts = common::join_server(server, addr, 2).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(status),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let read = |name: &str| {
+        serde_json::from_slice::<Value>(&std::fs::read(dir.path().join(name)).unwrap()).unwrap()
+    };
+    let index = read("echo.run.json")["scan"].take();
+    let mut results = Vec::new();
+    let mut bytes = 0;
+    for (i, entry) in index["loads"].as_array().unwrap().iter().enumerate() {
+        let file = format!("echo.run.load-{:02}.json", i + 1);
+        assert_eq!(entry["file"], file);
+        let r = read(&file);
+        assert_eq!(entry["start_unix_us"], r["experiment"]["actual_load_loop_start_unix_us"]);
+        assert_eq!(entry["end_unix_us"], r["experiment"]["actual_load_loop_end_unix_us"]);
+        assert_eq!(entry["outcome"], r["outcome"]["name"]);
+        assert!(r["verdict"].is_string());
+        for conn in r["traffic_groups"][0]["connection_addrs"].as_array().unwrap() {
+            bytes += conn["bytes_sent"].as_u64().unwrap();
+        }
+        results.push(r);
+    }
+    if mode == "echo" {
+        assert_eq!(bytes, u64::from(counts.iter().sum::<u32>()) * 16);
+    }
+    (index, results)
+}
+
+#[test]
+fn each_window_accounts_for_its_own_requests() {
+    let (index, results) = scan(profile(), "echo", 0);
+    assert_eq!(results.len(), 3);
+    assert_eq!(index["ended"], index["loads"][2]["next"]);
+    for (i, r) in results.iter().enumerate() {
+        let global = &r["global"];
+        let req = &global["requests"];
+        let rate = [1000, 4000, 1000][i];
+        let group = &r["traffic_groups"][0];
+        assert_eq!(group["policy"], format!("fixed-rate({rate})"));
+        assert_eq!(index["loads"][i]["rate"], rate as f64);
+        assert_eq!(r["outcome"]["name"], "invalid");
+        if i > 0 {
+            let prev = index["loads"][i - 1]["end_unix_us"].as_u64().unwrap();
+            let start = index["loads"][i]["start_unix_us"].as_u64().unwrap();
+            assert!(start >= prev + 150_000); // pause and warm-up
+        }
+        let sent = req["sent"].as_u64().unwrap();
+        // A due send can cross the warm-up edge. Count the frames that actually
+        // went out during warm-up to check the entire half-second schedule.
+        let mut warmup = 0;
+        let mut measured = 0;
+        for c in group["connection_addrs"].as_array().unwrap() {
+            let window = c["window_bytes_sent"].as_u64().unwrap();
+            let bytes = c["bytes_sent"].as_u64().unwrap();
+            assert_eq!(c["bytes_received"], bytes);
+            assert!(bytes > window);
+            measured += window / 16;
+            warmup += (bytes - window) / 16;
+        }
+        assert_eq!(measured, sent);
+        assert_eq!(warmup + sent + req["unsent"].as_u64().unwrap(), rate / 2);
+        assert_eq!(global["tx_bytes"], sent * 16);
+        assert_eq!(global["latency"]["sample_count"], sent);
+        assert_eq!(global["latency_breakdown"]["service_us"]["sample_count"], sent);
+        assert_eq!(req, &group["stats"]["requests"]);
+        let mut late = 0;
+        for w in r["worker_threads"].as_array().unwrap() {
+            assert!(w.get("close_linger_timeouts").is_none());
+            late += w["send_lag"]["late_sends_per_sec"][0].as_u64().unwrap();
+        }
+        assert_eq!(req["late_sends"], late);
+        let records = r["records"].as_array().unwrap();
+        assert_eq!(records[0]["time_secs"], 0.0);
+        let total: u64 = records.iter().map(|b| b["request_count"].as_u64().unwrap()).sum();
+        assert_eq!(global["total_requests"], total);
+    }
+}
+
+#[test]
+fn poisson_group_uses_a_new_seed_even_for_the_same_rate() {
+    let mut v = profile();
+    v["traffic_groups"][0]["traffic_policy"] =
+        json!({"type":"poisson","rate":10,"dispatch":"group"});
+    v["scan"]["rates"] = json!([2000, 2000]);
+    let (_, results) = scan(v, "echo", 0);
+    let offered = |r: &Value| {
+        let q = &r["global"]["requests"];
+        q["sent"].as_u64().unwrap() + q["unsent"].as_u64().unwrap()
+    };
+    assert_ne!(offered(&results[0]), offered(&results[1]));
+}
+
+#[test]
+fn a_fault_or_exhausted_drain_stops_before_the_next_load() {
+    for (mode, reason) in
+        [("stall", "The drain timed out."), ("close", "The load reported a fault.")]
+    {
+        let mut v = profile();
+        v["experiment"]["warmup"] = json!("0s");
+        let (index, results) = scan(v, mode, 3);
+        assert_eq!(index["ended"], reason);
+        assert_eq!(results.len(), 1);
+    }
+}

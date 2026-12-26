@@ -25,6 +25,7 @@ use crate::traffic_group::OnError;
 use crate::Result;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xylem_common::{ConnectionRole, FastHashMap, Outbox, Parsed, Protocol, Rest};
@@ -478,6 +479,10 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     /// The run's stop signal, set once another thread failed; see
     /// [`Self::run_with_start`]
     run_abort: Option<RunAbort>,
+    deadline: Arc<AtomicU64>,
+    /// Leave the pool open until the controller ends the scan.
+    pub scanning: bool,
+    pub drain_exhausted: bool,
 }
 
 impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
@@ -613,6 +618,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             write_blocked_sends: 0,
             max_pending_depth: 0,
             run_abort: None,
+            deadline: Arc::default(),
+            scanning: false,
+            drain_exhausted: false,
         }
     }
 
@@ -825,6 +833,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// [`ConnectionGroup::log_counters`]), which closing its connections
     /// would have, before it returns its error.
     pub fn run_with_start(&mut self, start: StartTicket) -> Result<()> {
+        self.deadline = start.deadline();
         let abort = start.run_abort();
         self.run_abort = Some(abort.clone());
         let result = self.run_from_gate(start);
@@ -863,9 +872,10 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         preload: Option<PreloadBarrier>,
         mut wall_clock_us: impl FnMut() -> Option<u64>,
     ) -> Result<()> {
-        let idle_hold_guard = (!self.idle_hold.is_zero())
+        let idle_hold_guard = (!self.scanning && !self.idle_hold.is_zero())
             .then(|| self.idle_hold_barrier.as_ref().map(IdleHoldBarrier::guard))
             .flatten();
+        self.window_closed_ns = None;
         self.pool.set_preloading(preload.is_some());
         self.anchor_schedules(start_ns);
         self.arm_setup_deadlines();
@@ -955,7 +965,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.reschedule_all_connections();
         self.bind_steady();
 
-        if let Some(ref hook) = self.measurement_hook {
+        if let Some(hook) =
+            self.measurement_hook.as_ref().filter(|_| self.window_opened_ns.is_none())
+        {
             hook.notify_start()?;
         }
 
@@ -988,12 +1000,16 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             measure_start_ns.saturating_add(duration_ns)
         };
 
+        // Only the first worker arms the window. The controller can move its end.
+        let _ = self.deadline.compare_exchange(0, end_ns, Ordering::Relaxed, Ordering::Relaxed);
+        let mut end_ns;
         let mut stopped_early = false;
         let loop_result = loop {
             let now_ns = timing::time_ns();
 
             // Check if duration exceeded or all protocols completed their work quota
-            if !self.unbounded_duration && now_ns >= end_ns {
+            end_ns = self.deadline.load(Ordering::Relaxed);
+            if now_ns >= end_ns {
                 break Ok(());
             }
             if self.aborted() {
@@ -1088,7 +1104,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         // Where the stats' window ends: the load loop's end, before the drain
         self.pool.snapshot_window_end();
 
-        if let Some(ref hook) = self.measurement_hook {
+        if let Some(hook) = self.measurement_hook.as_ref().filter(|_| !self.scanning) {
             hook.notify_end();
         }
 
@@ -1105,13 +1121,46 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.record_deferred();
         self.check_setup_done()?;
 
-        // Optional quiescent hold before tearing down connections
-        self.run_idle_hold(idle_hold_guard)?;
-
-        // Close all connections
-        self.pool.close_all()?;
+        if !self.scanning {
+            self.run_idle_hold(idle_hold_guard)?;
+            self.pool.close_all()?;
+        }
 
         self.nic_rx_failure.take().map_or(Ok(()), Err)
+    }
+
+    /// Poll the transport without generating traffic while the controller writes results.
+    pub fn poll_between_loads(&mut self) -> Result<()> {
+        self.pool.poll(START_BARRIER_POLL, &mut self.ready_ids)
+    }
+
+    pub fn finish_scan(&mut self) -> Result<()> {
+        if let Some(hook) = &self.measurement_hook {
+            hook.notify_end();
+        }
+        self.run_idle_hold(self.idle_hold_barrier.as_ref().map(IdleHoldBarrier::guard))?;
+        self.pool.close_all()
+    }
+
+    pub fn replace_stats(&mut self, mut stats: S) -> S {
+        for (&id, protocol) in self.protocols.iter() {
+            stats.register_operations(id, protocol.operations());
+        }
+        std::mem::replace(&mut self.stats, stats)
+    }
+
+    pub fn next_load(
+        &mut self,
+        groups: &[(usize, crate::traffic_group::TrafficGroup)],
+        policy: &crate::traffic_group::PolicyConfig,
+        seed: Option<u64>,
+    ) -> Result<()> {
+        self.lost.clear();
+        self.nic_rx_window = None;
+        for protocol in self.protocols.values_mut() {
+            protocol.reset_verification();
+        }
+        self.pool.next_load(groups, policy, seed)
     }
 
     /// Finish the stats' preparation (see
@@ -2679,6 +2728,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
         }
 
+        self.drain_exhausted = pending || self.pool.has_deferred();
         let (mut timed_out, mut unsent) = (0, 0);
         let window_ns = self.window_opened_ns.zip(self.window_closed_ns);
         for left in self.pool.give_up_unfinished(timing::time_ns(), window_ns) {
@@ -2749,9 +2799,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// driven bytes back, even if the connection takes none now
     fn has_pending(&self) -> bool {
         self.pool.connection_ids().iter().any(|&id| {
-            self.pool
-                .get_state(id)
-                .is_some_and(|state| state.pending_count() > 0 || state.rest() != Rest::Nothing)
+            self.pool.get_state(id).is_some_and(|state| {
+                state.pending_count() > 0
+                    || state.rest() != Rest::Nothing
+                    || (self.scanning && state.has_queued_writes())
+            })
         })
     }
 

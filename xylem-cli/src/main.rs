@@ -3,13 +3,17 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use schemars::schema_for;
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::TryRecvError::Empty;
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use xylem_core::stats::{SamplingPolicy, TupleStatsCollector};
 use xylem_core::threading::{
     CpuPinning, FailureSource, IdleHoldBarrier, LostConnections, MeasurementHook, StartTicket,
     ThreadingRuntime, Worker, WorkerConfig, WorkerFailure,
 };
+use xylem_core::threading::{PreloadTicket, RunAbort, StartGate};
+use xylem_core::traffic_group::{PolicyConfig, TrafficGroup};
 use xylem_transport::{TcpTransportFactory, UdpTransportFactory};
 
 use output::failure::{write_failure_report, FailureReport, ThreadAccount};
@@ -203,13 +207,94 @@ type WorkerReport = (
     Vec<(usize, xylem_common::VerificationReport)>,
 );
 
+type WorkerResult = ((TupleStatsCollector, (WorkerReport, Vec<bool>)), output::WorkerThread);
+type ScanWorker<'a> =
+    (&'a mpsc::Sender<LoadReport>, &'a [(usize, TrafficGroup)], &'a SamplingPolicy);
+type Next = (StartTicket, PolicyConfig, Option<u64>);
+type LoadReport = (WorkerResult, bool, RunAbort, mpsc::Sender<Next>);
+
+fn next_load(
+    config: &mut ProfileConfig,
+    completed: usize,
+    previous: Option<&output::DetailedExperimentResults>,
+    exhausted: bool,
+) -> Result<(f64, Option<u64>), (&'static str, Verdict)> {
+    if exhausted {
+        return Err(("The drain timed out.", Verdict::InvalidRun));
+    }
+    if previous.is_some_and(|r| r.outcome.as_ref().unwrap().name == "fault") {
+        return Err(("The load reported a fault.", Verdict::InvalidRun));
+    }
+    let Some(&next) = config.scan.as_ref().unwrap().rates.get(completed) else {
+        return Err(("The list is complete.", Verdict::Pass));
+    };
+    match &mut config.traffic_groups[0].traffic_policy {
+        PolicyConfig::FixedRate { rate, .. } | PolicyConfig::Poisson { rate, .. } => *rate = next,
+        _ => unreachable!(),
+    }
+    let seed = config.experiment.seed;
+    let seed = seed.map(|s| xylem_core::seed::derive_seed(s, &format!("scan/{completed}")));
+    Ok((next, seed))
+}
+
+fn run_scan(
+    config: &mut ProfileConfig,
+    mut rate: f64,
+    count: usize,
+    accounts: &Mutex<Vec<ThreadAccount>>,
+    rx: mpsc::Receiver<LoadReport>,
+) -> anyhow::Result<Verdict> {
+    let mut loads = Vec::new();
+    let path = config.output.file.clone();
+    loop {
+        let mut reports = (0..count).map(|_| rx.recv()).collect::<Result<Vec<_>, _>>()?;
+        reports.sort_by_key(|((_, thread), ..)| thread.thread_id);
+        let exhausted = reports.iter().any(|(_, exhausted, ..)| *exhausted);
+        let abort = reports[0].2.clone();
+        let (results, replies): (Vec<_>, Vec<_>) =
+            reports.into_iter().map(|(result, _, _, next)| (result, next)).unzip();
+        let group = &config.traffic_groups[0];
+        let accounts =
+            std::mem::take(&mut *accounts.lock().unwrap_or_else(PoisonError::into_inner));
+        let target = (group.target.clone(), group.protocol.clone());
+        let number = loads.len() + 1;
+        let file = path.with_extension(format!("load-{number:02}.json"));
+        let result = finish_load(config, results, accounts, target, &file)?;
+        let next = next_load(config, number, Some(&result), exhausted);
+        let reason = match next {
+            Ok((r, _)) => format!("The next listed rate is {r}."),
+            Err((reason, _)) => reason.to_owned(),
+        };
+        loads.push(serde_json::json!({"file": file.file_name().unwrap().to_str(), "rate": rate,
+            "start_unix_us": result.experiment.actual_load_loop_start_unix_us,
+            "end_unix_us": result.experiment.actual_load_loop_end_unix_us,
+            "outcome": result.outcome.unwrap().name, "next": reason}));
+        let index = serde_json::json!({"scan": {"loads": loads, "ended": next.err().map(|e| e.0)}});
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, serde_json::to_vec_pretty(&index)?)?;
+        std::fs::rename(temp, &path)?;
+        if let Err((_, status)) = next {
+            return Ok(status);
+        }
+        let seed;
+        (rate, seed) = next.unwrap();
+        // The whole pause follows the scan file, so that whoever waits for it can read counters
+        std::thread::sleep(config.scan.as_ref().unwrap().pause);
+        for (reply, ticket) in replies.into_iter().zip(StartGate::tickets(count, abort)) {
+            reply
+                .send((ticket, config.traffic_groups[0].traffic_policy.clone(), seed))
+                .map_err(|_| anyhow::anyhow!("Scan worker stopped"))?;
+        }
+    }
+}
+
 fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict> {
     let lifecycle = xylem_core::stats::PhaseCost::process();
     tracing::info!("Xylem latency measurement tool (config-first mode)");
     tracing::info!("Loading profile: {}", profile.display());
 
     // Load and parse profile configuration with overrides
-    let config = if set.is_empty() {
+    let mut config = if set.is_empty() {
         // No overrides, just load and validate
         let mut config = ProfileConfig::from_file(&profile)?;
         config.validate()?;
@@ -421,13 +506,20 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         0
     };
 
+    let (reports, scan, arrival_seed) = if config.scan.is_some() {
+        let (rate, seed) = next_load(&mut config, 0, None, false).unwrap();
+        let (tx, rx) = mpsc::channel();
+        (Some(tx), Some((rate, rx)), seed)
+    } else {
+        (None, None, config.experiment.seed)
+    };
     // Clone config for use in worker closure
     let config_for_worker = config.clone();
 
     // For results output, derive a summary of targets/protocols
     // Single group: use that group's values
     // Multiple groups: indicate multi-target/protocol
-    let (target_address_string, output_protocol) = if config.traffic_groups.len() == 1 {
+    let target = if config.traffic_groups.len() == 1 {
         (
             config.traffic_groups[0].target.clone(),
             config.traffic_groups[0].protocol.clone(),
@@ -466,12 +558,11 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     let accounts: Arc<Mutex<Vec<ThreadAccount>>> = Arc::default();
     let accounts_for_worker = Arc::clone(&accounts);
     let build_worker = move |thread_idx, start, prepared| {
-        let start = (start, prepared);
         // Abort the idle_hold barrier if this thread fails or unwinds before
         // reaching idle_hold, so peers waiting at the barrier unblock cleanly.
         let mut idle_hold_guard = idle_hold_barrier.as_ref().map(IdleHoldBarrier::guard);
         // Pinned and, with experiment.numa_membind, bound already
-        let mut worker_thread = output::WorkerThread::new(
+        let worker_thread = output::WorkerThread::new(
             thread_idx,
             xylem_core::threading::memory_policy().map_err(|e| {
                 anyhow::anyhow!("Cannot read thread {thread_idx}'s memory policy: {e}")
@@ -594,9 +685,8 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             }
 
             // The group's connections share its rate across its threads
-            let policy_scheduler: Box<dyn xylem_core::scheduler::PolicyScheduler> = group_config
-                .traffic_policy
-                .create_scheduler(group_meta, config_for_worker.experiment.seed)?;
+            let policy_scheduler =
+                group_config.traffic_policy.create_scheduler(group_meta, arrival_seed)?;
 
             let group_target: std::net::SocketAddr =
                 group_config.target.parse().with_context(|| {
@@ -681,17 +771,9 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             })
             .collect();
 
-        struct WorkerDiagnostics {
-            send_lag: Option<output::WorkerSendLag>,
-            ntcp_counters: Option<output::NtcpWindow>,
-            rdma: Option<output::RdmaWindow>,
-            close_linger_timeouts: Option<u64>,
-            cap_blocked_sends: u64,
-            write_blocked_sends: u64,
-            max_pending_depth: usize,
-            nic_rx_drops: Option<output::NicRxDropsWindow>,
-            window_schedstat: Option<xylem_core::threading::worker::ThreadSchedstat>,
-        }
+        let groups = groups_for_thread.as_slice();
+        let scan = reports.as_ref().map(|tx| (tx, groups, &global_sampling_policy));
+        let start = (start, prepared, worker_thread, expects_reply, scan);
 
         // Helper function to wire the request dumper, request timeouts, error
         // handling, reconnect limits, busy polling and the setup timeout into
@@ -699,8 +781,8 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         // stats, its NIC clock calibration, if any, and its connections' local
         // addresses.
         #[allow(clippy::too_many_arguments)]
-        fn run_worker<G, S>(
-            mut worker: Worker<G, xylem_cli::multi_protocol::MultiProtocol, S>,
+        fn run_worker<G>(
+            mut worker: Worker<G, xylem_cli::multi_protocol::MultiProtocol>,
             request_dumper: Option<&Arc<xylem_core::request_dump::RequestDumper>>,
             thread_idx: usize,
             request_timeouts: &[(usize, Option<std::time::Duration>)],
@@ -710,11 +792,16 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             idle_hold_barrier: Option<Arc<IdleHoldBarrier>>,
             measurement_hook: Option<Arc<MeasurementHook>>,
             accounts: &Mutex<Vec<ThreadAccount>>,
-            start: (StartTicket, Option<xylem_core::threading::PreloadTicket>),
-        ) -> xylem_core::Result<(S, WorkerReport, WorkerDiagnostics)>
+            start: (
+                StartTicket,
+                Option<PreloadTicket>,
+                output::WorkerThread,
+                Vec<bool>,
+                Option<ScanWorker>,
+            ),
+        ) -> xylem_core::Result<Option<WorkerResult>>
         where
             G: xylem_transport::ConnectionGroup,
-            S: xylem_core::stats::StatsRecorder,
         {
             worker.set_thread_id(thread_idx);
             // Wire request dumper if enabled
@@ -738,32 +825,62 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             worker.set_measurement_hook(measurement_hook);
             worker.set_unbounded_duration(experiment.duration.is_none());
 
-            worker.set_warmup_preparation(start.1);
-            let run = worker.run_with_start(start.0);
-            accounts.lock().unwrap_or_else(PoisonError::into_inner).push(ThreadAccount {
-                thread_id: thread_idx,
-                failure: run.as_ref().err().map(|error| worker.failure(error)),
-                ntcp_drops: worker.ntcp_drops(),
-                lost_connections: worker.lost_connections().clone(),
-            });
-            run?;
-            let calibration = worker
-                .clock_calibration()
-                .map(|report| output::NicClockCalibration::new(thread_idx, &report));
-            let local_addrs = (thread_idx, worker.connection_reports());
-            let verification = worker.verification_reports();
-            let diag = WorkerDiagnostics {
-                send_lag: worker.send_lag_summary().map(output::WorkerSendLag::from),
-                ntcp_counters: worker.take_ntcp_window().map(output::NtcpWindow::from),
-                rdma: worker.rdma_window().map(output::RdmaWindow::from),
-                close_linger_timeouts: worker.close_linger_timeouts(),
-                cap_blocked_sends: worker.cap_blocked_sends(),
-                write_blocked_sends: worker.write_blocked_sends(),
-                max_pending_depth: worker.max_pending_depth(),
-                nic_rx_drops: worker.nic_rx_drops_window().map(output::NicRxDropsWindow::from),
-                window_schedstat: worker.window_schedstat(),
-            };
-            Ok((worker.into_stats(), (calibration, local_addrs, verification), diag))
+            let (mut ticket, prepared, mut thread, expects_reply, scan) = start;
+            worker.set_warmup_preparation(prepared);
+            worker.scanning = scan.is_some();
+            let abort = ticket.run_abort();
+            loop {
+                let run = worker.run_with_start(ticket);
+                accounts.lock().unwrap_or_else(PoisonError::into_inner).push(ThreadAccount {
+                    thread_id: thread_idx,
+                    failure: run.as_ref().err().map(|error| worker.failure(error)),
+                    ntcp_drops: worker.ntcp_drops(),
+                    lost_connections: worker.lost_connections().clone(),
+                });
+                run?;
+                if abort.is_set() {
+                    return Ok(None);
+                }
+                let calibration = worker
+                    .clock_calibration()
+                    .map(|report| output::NicClockCalibration::new(thread_idx, &report));
+                let local_addrs = (thread_idx, worker.connection_reports());
+                let report = (calibration, local_addrs, worker.verification_reports());
+                thread.completed = Some(worker.stats().window_requests());
+                thread.send_lag = worker.send_lag_summary().map(Into::into);
+                thread.ntcp_counters = worker.take_ntcp_window().map(Into::into);
+                thread.rdma = worker.rdma_window().map(Into::into);
+                thread.cap_blocked_sends = worker.cap_blocked_sends();
+                thread.write_blocked_sends = worker.write_blocked_sends();
+                thread.max_pending_depth = worker.max_pending_depth();
+                thread.nic_rx_drops = worker.nic_rx_drops_window().map(Into::into);
+                thread.window_run_ns = worker.window_schedstat().map(|s| s.run_ns);
+                thread.window_wait_ns = worker.window_schedstat().map(|s| s.wait_ns);
+                let Some((reports, groups, global)) = scan else {
+                    thread.close_linger_timeouts = worker.close_linger_timeouts();
+                    return Ok(Some(((worker.into_stats(), (report, expects_reply)), thread)));
+                };
+                let mut fresh =
+                    TupleStatsCollector::new(global.clone(), worker.stats().bucket_duration());
+                fresh.set_thread_id(thread_idx);
+                fresh.register_group_policy(0, groups[0].1.sampling_policy.clone());
+                let stats = worker.replace_stats(fresh);
+                let result = ((stats, (report, expects_reply.clone())), thread.clone());
+                let (next, rx) = mpsc::channel();
+                let message = (result, worker.drain_exhausted, abort.clone(), next);
+                reports
+                    .send(message)
+                    .map_err(|_| xylem_core::Error::Other("Scan controller stopped".into()))?;
+                let (gate, policy, seed) = loop {
+                    match rx.try_recv() {
+                        Ok(load) => break load,
+                        Err(Empty) if !abort.is_set() => worker.poll_between_loads()?,
+                        _ => return worker.finish_scan().map(|_| None),
+                    }
+                };
+                worker.next_load(groups, &policy, seed)?;
+                ticket = gate;
+            }
         }
 
         let idle_hold_barrier = idle_hold_barrier.clone();
@@ -831,9 +948,8 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
 
                 for (group_id, group_meta) in groups_for_thread.iter() {
                     let group_config = &config_for_worker.traffic_groups[*group_id];
-                    let policy_scheduler = group_config
-                        .traffic_policy
-                        .create_scheduler(group_meta, config_for_worker.experiment.seed)?;
+                    let policy_scheduler =
+                        group_config.traffic_policy.create_scheduler(group_meta, arrival_seed)?;
                     unix_groups_config.push((
                         *group_id,
                         group_config.target.clone(),
@@ -1082,7 +1198,8 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 guard.disarm();
             }
         }
-        result.map(|(stats, report, diag)| {
+        result.map(|result| {
+            let ((stats, _), _) = result.as_ref()?;
             stats.report_ordered_usage();
             for (group_id, recorded, reserved) in
                 stats.sample_reservation_overflow(reserved_global, &reserved_groups)
@@ -1096,18 +1213,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                      (scope={scope}, recorded={recorded}, reserved={reserved})"
                 );
             }
-            worker_thread.completed = Some(stats.window_requests());
-            worker_thread.send_lag = diag.send_lag;
-            worker_thread.ntcp_counters = diag.ntcp_counters;
-            worker_thread.rdma = diag.rdma;
-            worker_thread.close_linger_timeouts = diag.close_linger_timeouts;
-            worker_thread.cap_blocked_sends = diag.cap_blocked_sends;
-            worker_thread.write_blocked_sends = diag.write_blocked_sends;
-            worker_thread.max_pending_depth = diag.max_pending_depth;
-            worker_thread.nic_rx_drops = diag.nic_rx_drops;
-            worker_thread.window_run_ns = diag.window_schedstat.map(|s| s.run_ns);
-            worker_thread.window_wait_ns = diag.window_schedstat.map(|s| s.wait_ns);
-            ((stats, (report, expects_reply)), worker_thread)
+            result
         })
     };
     // Each thread's work, recording the failure of a thread that failed
@@ -1133,7 +1239,17 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         }
         result
     };
-    let run_result = runtime.run_workers_with_preparation(warmup_reservation, build_worker);
+    let mut scan_result = None;
+    let run = move || runtime.run_workers_with_preparation(warmup_reservation, build_worker);
+    let run_result = if let Some((rate, rx)) = scan {
+        std::thread::scope(|scope| {
+            let workers = scope.spawn(run);
+            scan_result = Some(run_scan(&mut config, rate, thread_ids.len(), &accounts, rx));
+            workers.join().unwrap()
+        })
+    } else {
+        run()
+    };
     let accounts = std::mem::take(&mut *accounts.lock().unwrap_or_else(PoisonError::into_inner));
 
     let results = match run_result {
@@ -1180,6 +1296,30 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             Err(e) => tracing::warn!("ntcp AF_XDP: cannot read the dropped-frame count: {e}"),
         }
     }
+    if let Some(scan) = scan_result {
+        return scan;
+    }
+    let finalization = ordered.then(xylem_core::stats::PhaseCost::process);
+    let results = results.into_iter().flatten().collect();
+    let result = finish_load(&config, results, accounts, target, &config.output.file)?;
+
+    #[cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
+    drop(ntcp_dpdk_guard);
+    if let Some(cost) = finalization {
+        cost.report("merge, replay, sort and output");
+        lifecycle.report("startup through output");
+    }
+    Ok(result.verdict)
+}
+
+fn finish_load(
+    config: &ProfileConfig,
+    results: Vec<WorkerResult>,
+    accounts: Vec<ThreadAccount>,
+    (target_address_string, output_protocol): (String, String),
+    file: &Path,
+) -> anyhow::Result<output::DetailedExperimentResults> {
+    let duration = config.experiment.duration;
     let (results, mut worker_threads): (Vec<_>, Vec<_>) = results.into_iter().unzip();
     let (results, reports): (Vec<_>, Vec<_>) = results.into_iter().unzip();
     let mut calibrations = Vec::new();
@@ -1209,8 +1349,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             }
         }
     }
-    let finalization = ordered.then(xylem_core::stats::PhaseCost::process);
-    let stats = xylem_core::stats::TupleStatsCollector::merge(results);
+    let stats = TupleStatsCollector::merge(results);
 
     // Get transport summary from traffic groups
     let unique_transports: std::collections::HashSet<_> =
@@ -1266,27 +1405,17 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     detailed_results.set_lost_connections(lost_connections);
     worker_threads.sort_by_key(|thread| thread.thread_id);
     detailed_results.worker_threads = worker_threads;
-    let verdict = thresholds::evaluate(&mut detailed_results, &config);
+    thresholds::evaluate(&mut detailed_results, config);
     if let Some(limits) = &config.outcome {
         detailed_results.outcome =
-            Some(limits.classify(&detailed_results, &config, &stats, &silent));
+            Some(limits.classify(&detailed_results, config, &stats, &silent));
     }
 
-    tracing::debug!(
-        "Output format: {:?}, path: {}",
-        config.output.format,
-        config.output.file.display()
-    );
+    tracing::debug!("Output format: {:?}, path: {}", config.output.format, file.display());
 
     // Print the summary and write output files if configured
-    output::write_results(&detailed_results, &config.output.format, &config.output.file)?;
-    #[cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
-    drop(ntcp_dpdk_guard);
-    if let Some(cost) = finalization {
-        cost.report("merge, replay, sort and output");
-        lifecycle.report("startup through output");
-    }
-    Ok(verdict)
+    output::write_results(&detailed_results, &config.output.format, file)?;
+    Ok(detailed_results)
 }
 
 /// Limit speculative resident storage to 512 MiB across workers and, on

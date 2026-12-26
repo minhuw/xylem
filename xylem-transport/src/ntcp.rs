@@ -2311,6 +2311,15 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         Ok(())
     }
 
+    fn reset_calibration_report(&mut self) {
+        if let Some(nic) = &mut self.nic {
+            nic.max_residual = None;
+            nic.rejected_samples = 0;
+            nic.converted = 0;
+            nic.unconverted = 0;
+        }
+    }
+
     fn clock_calibration(&self) -> Option<ClockCalibrationReport> {
         self.nic.as_ref().map(NicClock::report)
     }

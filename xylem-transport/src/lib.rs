@@ -622,6 +622,9 @@ pub trait ConnectionGroup {
         None
     }
 
+    /// Start a fresh report without losing the active clock fit.
+    fn reset_calibration_report(&mut self) {}
+
     /// Cumulative counters at a measurement boundary, for an ntcp worker.
     fn ntcp_counters(&self) -> Option<NtcpCounters> {
         None
