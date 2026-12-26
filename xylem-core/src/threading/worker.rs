@@ -2150,13 +2150,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 }
                 self.stats.record_rx_bytes(group_id, connection_id, response.bytes_consumed);
                 if let Some(kind) = response.error {
-                    self.stats.record_error_reply(
-                        group_id,
-                        connection_id,
-                        None,
-                        self.pool.error_kind(connection_id, kind),
-                        Some(Duration::ZERO),
-                    );
+                    // It answers no request, so it has no latency
+                    let kind = self.pool.error_kind(connection_id, kind);
+                    self.stats.record_error_reply(group_id, connection_id, None, kind, None);
                 }
                 continue;
             }

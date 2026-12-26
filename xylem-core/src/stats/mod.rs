@@ -73,7 +73,8 @@ pub trait StatsRecorder: Send {
     /// It counts as completed and toward throughput like a successful
     /// response, and in the errors by kind. Its latency is kept apart from
     /// the latency distribution of successful responses; it is `None` for a
-    /// response that the connection's end cut short, which has none.
+    /// response that the connection's end cut short and for received data that
+    /// answers no request, which have none.
     fn record_error_reply(
         &mut self,
         _group_id: usize,

@@ -18,7 +18,7 @@ transports (`udp`) are rejected at profile load.
 | `chunk_size` | integer (`>= 1`) | `65536` | Chunk size in bytes generated per one-way write in `"send"` mode. |
 | `bytes` | integer (`>= 1`, optional) | unset | Measurement byte limit. When set, measurement stops once this many bytes have transferred (or `experiment.duration` elapses first). When every traffic group is a `"stream"` group with `bytes` set, `experiment.duration` may be omitted. |
 | `seed` | integer (`u64`) | `0` | Deterministic byte-pattern seed shared between client and server. |
-| `verify` | boolean | `true` | Verify received bytes against the deterministic pattern in `"recv"` mode. Mismatches fail the `verification` validity check (exit status `3`, `verdict = "invalid_run"`). |
+| `verify` | boolean | `true` | Verify received bytes against the deterministic pattern in `"recv"` mode. Mismatches count in `requests.errors` as `ValueMismatch`, without a latency in `error_latency`, and fail the `verification` validity check (exit status `3`, `verdict = "invalid_run"`). |
 
 ### Experiment Lifecycle Keys
 

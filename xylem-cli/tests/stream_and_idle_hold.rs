@@ -338,7 +338,18 @@ file = "__RESULTS__"
             "expected ValueMismatch in errors_by_kind: {}",
             json["global"]["requests"]
         );
-        let verification = &json["traffic_groups"][0]["verification"];
+        let group = &json["traffic_groups"][0];
+        // The one read with the bad byte counts, but answers no request, so
+        // it has no latency
+        for stats in [&group["stats"], &json["global"]] {
+            let requests = &stats["requests"];
+            assert_eq!(requests["errors"], 1, "{requests}");
+            assert_eq!(requests["completed"], 1, "{requests}");
+            assert_eq!(requests["errors_by_kind"], serde_json::json!({ "ValueMismatch": 1 }));
+            assert_eq!(stats["latency"]["sample_count"], 0, "{}", stats["latency"]);
+            assert_eq!(stats["error_latency"]["sample_count"], 0, "{}", stats["error_latency"]);
+        }
+        let verification = &group["verification"];
         assert!(verification["failures"].as_u64().unwrap() >= 1);
         assert_eq!(verification["first_mismatch"]["offset"].as_u64(), Some(bad_offset));
     }
