@@ -225,9 +225,9 @@ EOF
 }
 
 FAILED=0
-# run NAME TRANSPORT THREADS NTCP_ENDPOINTS [RTO_MIN_MS]
+# run NAME TRANSPORT THREADS NTCP_ENDPOINTS [RTO_MIN_MS [RETAINED_RECEIVE_PACKETS]]
 run() {
-    local name=$1 transport=$2 threads=$3 endpoints=$4 rto_min_ms=${5:-}
+    local name=$1 transport=$2 threads=$3 endpoints=$4 rto_min_ms=${5:-} places=${6:-}
     profile "$name" "$transport" "$threads" 10.73.0.1 >"$WORK/$name.toml"
     # Keep only as many endpoints as threads run ntcp
     if [[ "$endpoints" == 1 ]]; then
@@ -236,13 +236,16 @@ run() {
     if [[ -n "$rto_min_ms" ]]; then
         sed -i "s/^backend = \"tun\"\$/&\nrto_min_ms = $rto_min_ms/" "$WORK/$name.toml"
     fi
+    if [[ -n "$places" ]]; then
+        sed -i "s/^backend = \"tun\"\$/&\nretained_receive_packets = $places/" "$WORK/$name.toml"
+    fi
     local status=0
     "$XYLEM" -P "$WORK/$name.toml" >"$WORK/$name.out" 2>"$WORK/$name.err" || status=$?
-    python3 - "$name" "$status" "$rto_min_ms" "$WORK/$name.json" "$WORK/$name.out" \
-        "$WORK/$name.err" <<'EOF' || FAILED=1
+    python3 - "$name" "$status" "$rto_min_ms" "$transport" "$places" "$CONNECTIONS" \
+        "$WORK/$name.json" "$WORK/$name.out" "$WORK/$name.err" <<'EOF' || FAILED=1
 import json, re, sys
-name, status, rto_min_ms, result, logs = (
-    sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:])
+name, status, rto_min_ms, transport, places, connections, result, logs = (
+    sys.argv[1], int(sys.argv[2]), *sys.argv[3:8], sys.argv[8:])
 problems = []
 warnings = []
 for log in logs:
@@ -261,6 +264,14 @@ try:
     named = {k: v for k, v in results["experiment"].items() if k == "ntcp_rto_min_ms"}
     if named != expected:
         problems.append(f"results name {named}, not {expected}")
+    # Each thread's places for waiting packets, the profile's or ntcp's own.
+    # TUN has no RX descriptors, and kernel TCP neither
+    expected = {"retained_receive_packets": int(places or int(connections) + 1)}
+    for thread in results["worker_threads"]:
+        counters = thread.get("ntcp_counters", {})
+        named = {k: v for k, v in counters.items() if k in ("rx_desc", "retained_receive_packets")}
+        if named != (expected if transport == "ntcp" else {}):
+            problems.append(f"thread {thread['thread_id']} names {named}, not {expected}")
 except Exception as e:
     g = None
     problems.append(f"no JSON results ({e})")
@@ -328,6 +339,7 @@ echo "xylem-echo, closed loop, $CONNECTIONS connections per thread, $DURATION"
 echo "-------------------------------------------------------------------------------"
 run ntcp-1thread ntcp "[$CPU0]" 1
 run ntcp-rto-20ms ntcp "[$CPU0]" 1 20
+run ntcp-256places ntcp "[$CPU0]" 1 "" 256
 run tcp-1thread tcp "[$CPU0]" 1
 run ntcp-2threads ntcp "[$CPU0, $CPU1]" 2
 run tcp-2threads tcp "[$CPU0, $CPU1]" 2

@@ -861,7 +861,8 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             #[cfg(all(target_os = "linux", feature = "rdma"))]
             "rdma" => {
                 // The thread's groups share its connection group
-                let connections = member_max_connections(&config_for_worker, groups_for_thread)?;
+                let connections =
+                    config::member_max_connections(&config_for_worker, groups_for_thread)?;
                 let connections = u32::try_from(connections).map_err(anyhow::Error::from)?;
                 // The first connection's target tells the device
                 let mut factory =
@@ -917,11 +918,12 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                             ntcp.mtu,
                         )
                         // Size the stack to this thread's connections
-                        .with_max_connections(member_max_connections(
+                        .with_max_connections(config::member_max_connections(
                             &config_for_worker,
                             groups_for_thread,
                         )?)
-                        .with_rto_min(ntcp.rto_min());
+                        .with_rto_min(ntcp.rto_min())
+                        .with_retained_receive_packets(ntcp.retained_receive_packets());
                         let worker = Worker::new_multi_group_with_targets(
                             &NtcpWorkerFactory { backend: factory, counters_interval_ms },
                             protocols,
@@ -1328,64 +1330,32 @@ where
     }
 }
 
-/// ntcp connection slots of a thread beyond two per connection that
-/// reconnects (`max_requests_per_connection`)
-///
-/// A connection that answered its last request holds its slot until its
-/// close handshake is done (in TIME-WAIT it holds none), about a round trip
-/// on a lossless path: less than its successor lives, hence the second slot.
-/// These are for closes that wait for a retransmission (200 ms or more) or
-/// for a descheduled server while their successors come and go. A connect
-/// without a free slot fails the run.
-const RECONNECT_SPARE_SLOTS: usize = 256;
-
-/// Connection slots the stack of an ntcp thread or the context of an RDMA
-/// thread needs: one for each connection it opens, including protocol control
-/// connections (`Protocol::connection_roles`), and if any reconnect, another
-/// for each that does and [`RECONNECT_SPARE_SLOTS`]
-#[cfg_attr(
-    not(all(target_os = "linux", any(feature = "ntcp", feature = "rdma"))),
-    allow(dead_code)
-)]
-fn member_max_connections(
-    config: &ProfileConfig,
-    groups: &[(usize, xylem_core::traffic_group::TrafficGroup)],
-) -> anyhow::Result<usize> {
-    let mut total = 0;
-    let mut reconnecting = 0;
-    for (group_id, g) in groups {
-        let group_config = &config.traffic_groups[*group_id];
-        let protocol = xylem_cli::multi_protocol::MultiProtocol::from_config(
-            &config.protocol_configs[*group_id],
-            &group_config.target,
-            &group_config.transport,
-            g.max_pending_per_connection,
-            None,
-        )?;
-        let connections =
-            xylem_core::threading::Protocol::connection_roles(&protocol, g.connections_per_thread)
-                .len();
-        total += connections;
-        if group_config.max_requests_per_connection.is_some() {
-            reconnecting += connections;
-        }
-    }
-    if reconnecting > 0 {
-        total += reconnecting + RECONNECT_SPARE_SLOTS;
-    }
-    Ok(total)
-}
-
-/// Start the DPDK port of the ntcp "dpdk" backend, if a thread uses it: one
-/// member per ntcp thread, in ascending thread order like `local_ips`
+/// Start the DPDK port of the ntcp "dpdk" backend, if a thread uses it
 #[cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
 fn start_ntcp_dpdk(
     config: &ProfileConfig,
     assignment: &xylem_core::traffic_group::ThreadGroupAssignment,
 ) -> anyhow::Result<Option<Arc<xylem_transport::NtcpDpdkPort>>> {
+    let Some(port) = ntcp_dpdk_config(config, assignment)? else {
+        return Ok(None);
+    };
+    let device = port.device.clone();
+    xylem_transport::NtcpDpdkPort::start(port)
+        .map(Some)
+        .with_context(|| format!("Failed to start the DPDK port {device}"))
+}
+
+/// What the profile says of the DPDK port of the ntcp "dpdk" backend, if a
+/// thread uses it: one member per ntcp thread, in ascending thread order like
+/// `local_ips`
+#[cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
+fn ntcp_dpdk_config(
+    config: &ProfileConfig,
+    assignment: &xylem_core::traffic_group::ThreadGroupAssignment,
+) -> anyhow::Result<Option<xylem_transport::NtcpDpdkConfig>> {
     use config::ntcp::{thread_ids, NtcpBackend};
     use xylem_core::traffic_group::TimestampSourceConfig;
-    use xylem_transport::{NtcpDpdkConfig, NtcpDpdkMember, NtcpDpdkPort};
+    use xylem_transport::{NtcpDpdkConfig, NtcpDpdkMember};
 
     let Some(ntcp) = config.ntcp.as_ref().filter(|ntcp| ntcp.backend == NtcpBackend::Dpdk) else {
         return Ok(None);
@@ -1402,7 +1372,7 @@ fn start_ntcp_dpdk(
             let groups = assignment.get_groups_for_thread(thread).expect("ntcp threads run groups");
             Ok(NtcpDpdkMember {
                 local_ip,
-                max_connections: member_max_connections(config, groups)?,
+                max_connections: config::member_max_connections(config, groups)?,
                 max_pending: groups
                     .iter()
                     .map(|(_, g)| g.max_pending_per_connection)
@@ -1414,7 +1384,7 @@ fn start_ntcp_dpdk(
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let port = NtcpDpdkPort::start(NtcpDpdkConfig {
+    Ok(Some(NtcpDpdkConfig {
         device: dpdk.device.clone(),
         eal_args: dpdk.eal_args.clone(),
         mtu: u16::try_from(ntcp.mtu).expect("validated ntcp.mtu"),
@@ -1424,10 +1394,9 @@ fn start_ntcp_dpdk(
         rx_desc: dpdk.rx_desc,
         tcp_segmentation: dpdk.tcp_segmentation,
         rto_min: ntcp.rto_min(),
+        retained_receive_packets: ntcp.retained_receive_packets(),
         members,
-    })
-    .with_context(|| format!("Failed to start the DPDK port {}", dpdk.device))?;
-    Ok(Some(port))
+    }))
 }
 
 /// Attach the AF_XDP backend's XDP program to its interface, if a thread
@@ -1459,7 +1428,7 @@ fn start_ntcp_af_xdp(
                 local_ip,
                 // The i-th ntcp thread takes the interface's queue i
                 queue: queue as u32,
-                max_connections: member_max_connections(config, groups)?,
+                max_connections: config::member_max_connections(config, groups)?,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1473,6 +1442,7 @@ fn start_ntcp_af_xdp(
         prefix_len: af_xdp.prefix_len,
         gateway: af_xdp.gateway,
         rto_min: ntcp.rto_min(),
+        retained_receive_packets: ntcp.retained_receive_packets(),
         members,
     })
     .with_context(|| format!("Failed to attach the AF_XDP backend to {}", af_xdp.ifname))?;
@@ -1504,7 +1474,7 @@ fn start_ntcp_mlx5(
             let groups = assignment.get_groups_for_thread(thread).expect("ntcp threads run groups");
             Ok(NtcpMlx5Member {
                 local_ip,
-                max_connections: member_max_connections(config, groups)?,
+                max_connections: config::member_max_connections(config, groups)?,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1518,6 +1488,7 @@ fn start_ntcp_mlx5(
         rx_buf_size: mlx5.rx_buf_size,
         tcp_segmentation: mlx5.tcp_segmentation,
         rto_min: ntcp.rto_min(),
+        retained_receive_packets: ntcp.retained_receive_packets(),
         members,
     })
     .with_context(|| format!("Failed to start the mlx5 port {}", mlx5.device))?;
@@ -1678,7 +1649,7 @@ protocol_config = { subnqn = "nqn.2016-06.io.spdk:test" }
         );
         let groups = assignment.get_groups_for_thread(0).unwrap();
         // 1 admin queue + 1 I/O queue
-        assert_eq!(member_max_connections(&config, groups).unwrap(), 2);
+        assert_eq!(config::member_max_connections(&config, groups).unwrap(), 2);
     }
 
     #[test]
@@ -1698,7 +1669,7 @@ protocol_config = { subnqn = "nqn.2016-06.io.spdk:test" }
         );
         let groups = assignment.get_groups_for_thread(0).unwrap();
         // 1 admin queue + 2 I/O queues
-        assert_eq!(member_max_connections(&config, groups).unwrap(), 3);
+        assert_eq!(config::member_max_connections(&config, groups).unwrap(), 3);
     }
 
     #[test]
@@ -1718,7 +1689,7 @@ protocol_config = { subnqn = "nqn.2016-06.io.spdk:test", io_queues_per_controlle
         );
         let groups = assignment.get_groups_for_thread(0).unwrap();
         // 2 admin queues + 2 I/O queues
-        assert_eq!(member_max_connections(&config, groups).unwrap(), 4);
+        assert_eq!(config::member_max_connections(&config, groups).unwrap(), 4);
     }
 
     #[test]
@@ -1747,7 +1718,7 @@ traffic_policy = { type = "closed-loop" }
         );
         let groups = assignment.get_groups_for_thread(0).unwrap();
         // nvme-tcp (1 admin + 2 I/O = 3) + http (3) = 6
-        assert_eq!(member_max_connections(&config, groups).unwrap(), 6);
+        assert_eq!(config::member_max_connections(&config, groups).unwrap(), 6);
     }
 
     #[test]
@@ -1776,7 +1747,71 @@ traffic_policy = { type = "closed-loop" }
 "#,
         );
         let groups = assignment.get_groups_for_thread(0).unwrap();
-        let slots = 2 * 3 + 2 + RECONNECT_SPARE_SLOTS;
-        assert_eq!(member_max_connections(&config, groups).unwrap(), slots);
+        let slots = 2 * 3 + 2 + config::RECONNECT_SPARE_SLOTS;
+        assert_eq!(config::member_max_connections(&config, groups).unwrap(), slots);
+    }
+
+    /// Two keys give an NVMe/TCP client over DPDK the port and the network
+    /// that it otherwise took a build of its own for, with both numbers in the
+    /// code
+    #[cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
+    #[test]
+    fn a_profile_sets_a_dpdk_client_s_rx_ring_and_waiting_places() {
+        use ntcp_native::{EthernetNextHop, Link, NetworkConfig};
+        use xylem_transport::ntcp::dpdk::{network_config, port_config};
+        const LOCAL_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+
+        let configs = |places: &str, rx_desc: &str| {
+            let (config, assignment) = validated_profile(&format!(
+                r#"
+[[traffic_groups]]
+name = "nvme"
+protocol = "nvme-tcp"
+target = "10.0.0.1:4420"
+transport = "ntcp"
+threads = [3]
+connections_per_thread = 4
+max_pending_per_connection = 8
+traffic_policy = {{ type = "closed-loop" }}
+protocol_config = {{ subnqn = "nqn.2016-06.io.spdk:test" }}
+
+[ntcp]
+backend = "dpdk"
+mtu = 9000
+{places}
+
+[ntcp.dpdk]
+device = "0000:05:00.0"
+local_ips = ["10.0.0.2"]
+prefix_len = 24
+{rx_desc}
+"#
+            ));
+            let port = ntcp_dpdk_config(&config, &assignment).unwrap().unwrap();
+            (port_config(&port), network_config(&port, &port.members[0], LOCAL_MAC))
+        };
+
+        // ntcp's defaults, but for the two numbers and what the profile says
+        let mut port = ntcp_io_dpdk::PortConfig::new("0000:05:00.0");
+        port.mtu = 9000;
+        port.rx_desc = 4096;
+        let mut network = NetworkConfig::new([10, 0, 0, 2].into(), 9000);
+        // 1 admin queue + 4 I/O queues
+        network.tcp.max_connections = 5;
+        network.link = Link::Ethernet {
+            local_mac: LOCAL_MAC,
+            next_hop: EthernetNextHop::Arp { prefix_len: 24, gateway: None },
+        };
+        network.retained_receive_packets = Some(256);
+        let set = configs("retained_receive_packets = 256", "rx_desc = 4096");
+        assert_eq!(set.0, port);
+        assert_eq!(format!("{:?}", set.1), format!("{network:?}"));
+
+        // Without the keys, both are ntcp's
+        port.rx_desc = 1024;
+        network.retained_receive_packets = None;
+        let unset = configs("", "");
+        assert_eq!(unset.0, port);
+        assert_eq!(format!("{:?}", unset.1), format!("{network:?}"));
     }
 }

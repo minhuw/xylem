@@ -90,6 +90,9 @@ pub struct NtcpAfXdpConfig {
     /// Minimum of the connections' resend timer (RTO), or ntcp's default,
     /// 200 ms
     pub rto_min: Option<Duration>,
+    /// Places of each member's stack for received packets that wait, or
+    /// ntcp's own number, one more than its connections
+    pub retained_receive_packets: Option<usize>,
     pub members: Vec<NtcpAfXdpMember>,
 }
 
@@ -347,6 +350,7 @@ impl TransportFactory for NtcpAfXdpFactory {
             port.mtu,
             member.max_connections,
             port.rto_min,
+            port.retained_receive_packets,
         );
         config.link = Link::Ethernet {
             local_mac: self.port.neighbors.local_mac(),

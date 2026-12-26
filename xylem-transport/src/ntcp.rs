@@ -746,6 +746,9 @@ pub struct NtcpConnectionGroup<P: NtcpBackend> {
     /// [`NtcpBackend::nic_tx_packets`], for a backend whose queue does not
     /// know its port's netdev (mlx5)
     nic_tx_reader: Option<NicTxReader>,
+    /// RX descriptors of the member's queue, as its device granted them
+    /// ([`NtcpCounters::rx_desc`])
+    rx_desc: Option<u16>,
     /// A push since the last drive left work for a drive (`more_work`), or a
     /// close did, which the network's next deadline does not cover
     push_work: bool,
@@ -818,6 +821,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             None => Network::new(config, io, secret, now),
         }
         .map_err(|e| network_error("ntcp network setup", e))?;
+        tracing::info!("{}", stack_line(network.config()));
         let counters_interval = if std::env::var("XYLEM_NTCP_COUNTERS").as_deref() == Ok("1") {
             Duration::from_secs(1)
         } else {
@@ -835,6 +839,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             tx_stamps: Vec::new(),
             nic: None,
             nic_tx_reader: None,
+            rx_desc: None,
             push_work: false,
             tx_blocked: false,
             last_tick: now,
@@ -906,6 +911,13 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     #[cfg(any(test, feature = "ntcp-mlx5"))]
     pub(crate) fn set_nic_tx_reader(&mut self, read: NicTxReader) {
         self.nic_tx_reader = Some(read);
+    }
+
+    /// Report `rx_desc` as the RX descriptors that the device granted
+    /// ([`NtcpCounters::rx_desc`]); without a call the group reports none
+    #[cfg(any(test, feature = "ntcp-dpdk", feature = "ntcp-mlx5"))]
+    pub(crate) fn set_rx_desc(&mut self, rx_desc: Option<u16>) {
+        self.rx_desc = rx_desc;
     }
 
     /// Set how long `add_connection` waits for the handshake
@@ -1370,6 +1382,8 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             polls: self.polls,
             empty_polls: self.empty_polls,
             empty_poll_ns: self.empty_poll_ns,
+            rx_desc: self.rx_desc,
+            retained_receive_packets: retained_receive_packets(self.network.config()),
             dpdk_port_tx: None,
         }
     }
@@ -1936,18 +1950,46 @@ pub fn set_memory_cap(
     Ok(())
 }
 
+/// The places for received packets that wait of a network with `config`: the
+/// number set, or ntcp's own, one for each output owner, `max_connections` + 1
+/// (the test `a_stack_has_the_places_set_or_ntcp_s_own` counts them)
+fn retained_receive_packets(config: &NetworkConfig) -> usize {
+    config
+        .retained_receive_packets
+        .unwrap_or(config.tcp.max_connections.saturating_add(1))
+}
+
+/// The log line of a stack's start: its places for received packets that
+/// wait, and whether the profile asked for that number
+fn stack_line(config: &NetworkConfig) -> String {
+    format!(
+        "ntcp ({}): retained_receive_packets={} ({}) max_connections={}",
+        config.local_address,
+        retained_receive_packets(config),
+        if config.retained_receive_packets.is_some() {
+            "requested"
+        } else {
+            "default"
+        },
+        config.tcp.max_connections,
+    )
+}
+
 /// The network configuration that every backend's factory starts from: ntcp's
 /// defaults for a stack of `max_connections` connections (at least 1) at
 /// `local_ip`, with `rto_min` as the minimum of its connections' resend timer
-/// (RTO) if set
+/// (RTO) and `retained_receive_packets` places for received packets that wait
+/// ([`NetworkConfig::retained_receive_packets`]), each if set
 fn stack_config(
     local_ip: IpAddr,
     mtu: u32,
     max_connections: usize,
     rto_min: Option<Duration>,
+    retained_receive_packets: Option<usize>,
 ) -> NetworkConfig {
     let mut config = NetworkConfig::new(local_ip, mtu);
     config.tcp.max_connections = max_connections.max(1);
+    config.retained_receive_packets = retained_receive_packets;
     if let Some(rto_min) = rto_min {
         config.tcp.connection.rto_min_us = u64::try_from(rto_min.as_micros()).unwrap_or(u64::MAX);
     }
@@ -2413,6 +2455,7 @@ pub struct NtcpTunFactory {
     mtu: u32,
     max_connections: usize,
     rto_min: Option<Duration>,
+    retained_receive_packets: Option<usize>,
 }
 
 impl NtcpTunFactory {
@@ -2423,6 +2466,7 @@ impl NtcpTunFactory {
             mtu,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             rto_min: None,
+            retained_receive_packets: None,
         }
     }
 
@@ -2442,6 +2486,14 @@ impl NtcpTunFactory {
         self.rto_min = rto_min;
         self
     }
+
+    /// Set the stack's places for received packets that wait
+    /// ([`NetworkConfig::retained_receive_packets`]); `None` keeps ntcp's
+    /// own number, one more than its connections
+    pub fn with_retained_receive_packets(mut self, places: Option<usize>) -> Self {
+        self.retained_receive_packets = places;
+        self
+    }
 }
 
 impl TransportFactory for NtcpTunFactory {
@@ -2451,7 +2503,13 @@ impl TransportFactory for NtcpTunFactory {
         let tun = ntcp_io_tun::Tun::open(&self.ifname).map_err(|e| {
             Error::Io(io::Error::new(e.kind(), format!("open TUN '{}': {e}", self.ifname)))
         })?;
-        let config = stack_config(self.local_ip, self.mtu, self.max_connections, self.rto_min);
+        let config = stack_config(
+            self.local_ip,
+            self.mtu,
+            self.max_connections,
+            self.rto_min,
+            self.retained_receive_packets,
+        );
         NtcpConnectionGroup::new(config, tun)
     }
 }
@@ -3648,6 +3706,76 @@ mod tests {
         group.close_all().unwrap();
     }
 
+    /// Counted, not read back from the configuration: the received packets
+    /// that wait at once in a stack whose device refuses every frame, while
+    /// more arrive than it has places for
+    #[test]
+    fn a_stack_has_the_places_set_or_ntcp_s_own() {
+        let count_places = |places: Option<usize>| {
+            let (a, b) = link();
+            let _server = EchoServer::start(b, true, ServerClose::Never);
+            let config = stack_config(CLIENT.parse().unwrap(), 1500, 3, None, places);
+            assert_eq!(config.retained_receive_packets, places);
+            let allowance = Arc::new(AtomicUsize::new(usize::MAX));
+            let wire = GatedWire { wire: a, allowance: allowance.clone() };
+            let mut group = NtcpConnectionGroup::new(config, wire).unwrap();
+            let id = group.add_connection(&server_addr()).unwrap();
+
+            // As much as the first congestion window lets out, about ten
+            // segments: their echo meets a device that takes no ACK
+            group.send(id, &[7; 14_000]).unwrap();
+            allowance.store(0, Ordering::Relaxed);
+            let reported = group.ntcp_counters().unwrap().retained_receive_packets;
+            let waiting = |group: &NtcpConnectionGroup<GatedWire>| {
+                group.network().stack_counters().retained_input
+            };
+            let mut ready = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while waiting(&group) < reported {
+                assert!(Instant::now() < deadline, "{} of {reported} wait", waiting(&group));
+                group.poll(Duration::from_millis(1), &mut ready).unwrap();
+            }
+            // What else arrives finds no place
+            for _ in 0..20 {
+                group.poll(Duration::from_millis(1), &mut ready).unwrap();
+                assert_eq!(waiting(&group), reported);
+            }
+
+            // None is lost for good: the whole echo comes
+            allowance.store(usize::MAX, Ordering::Relaxed);
+            assert_eq!(recv_exact(&mut group, id, 14_000), [7; 14_000]);
+            group.close_all().unwrap();
+            reported
+        };
+        // ntcp's own: one for each connection and one more
+        assert_eq!(count_places(None), 4);
+        assert_eq!(count_places(Some(6)), 6);
+    }
+
+    #[test]
+    fn a_stack_s_log_line_says_its_places_and_whether_they_were_asked_for() {
+        let line = |connections, places| {
+            stack_line(&stack_config(CLIENT.parse().unwrap(), 1500, connections, None, places))
+        };
+        assert_eq!(
+            line(4, Some(256)),
+            format!("ntcp ({CLIENT}): retained_receive_packets=256 (requested) max_connections=4")
+        );
+        assert_eq!(
+            line(4, None),
+            format!("ntcp ({CLIENT}): retained_receive_packets=5 (default) max_connections=4")
+        );
+    }
+
+    #[test]
+    fn only_a_backend_that_says_so_reports_rx_descriptors() {
+        let (a, _b) = link();
+        let mut group = client(a);
+        assert_eq!(group.ntcp_counters().unwrap().rx_desc, None);
+        group.set_rx_desc(Some(4096));
+        assert_eq!(group.ntcp_counters().unwrap().rx_desc, Some(4096));
+    }
+
     /// What every backend's factory starts from: with a minimum the timer of
     /// a sampled connection falls below ntcp's own 200 ms, without one never
     #[test]
@@ -3655,7 +3783,7 @@ mod tests {
         let sampled_rto_us = |rto_min: Option<Duration>| {
             let (a, b) = link();
             let _server = EchoServer::start(b, true, ServerClose::OnEof);
-            let config = stack_config(CLIENT.parse().unwrap(), 1500, 16, rto_min);
+            let config = stack_config(CLIENT.parse().unwrap(), 1500, 16, rto_min, None);
             let mut group = NtcpConnectionGroup::new(config, a).unwrap();
             let id = group.add_connection(&server_addr()).unwrap();
             // Enough round trips for the timer to settle on its minimum

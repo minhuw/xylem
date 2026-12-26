@@ -400,6 +400,16 @@
           "default": 1500,
           "minimum": 0
         },
+        "retained_receive_packets": {
+          "description": "Places that each thread's stack has for received packets that wait:\nthose of a connection whose last frame the device refused, or whose\nnext hop's address isn't known yet. With backends \"dpdk\" and \"mlx5\" the\nstack also takes at most as many frames from the device at a time as\nit has places free, 64 at most. When omitted, ntcp's own number: one\nmore than the thread's connection slots, below which xylem takes no\nvalue. Each place takes the MTU in ordinary memory",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "maximum": 4294967294,
+          "minimum": 2
+        },
         "rto_min_ms": {
           "description": "Minimum of the resend timer (retransmission timeout) of every ntcp\nconnection, in milliseconds, 1 to 1048; for diagnosis. When omitted,\nntcp's own minimum of 200 ms, as Linux's. It must be longer than the\npeer may hold back an ACK (10 to 200 ms, depending on its stack):\nbelow that, ntcp resends data that was not lost",
           "type": [

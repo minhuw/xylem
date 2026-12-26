@@ -51,7 +51,7 @@ use super::{
 use crate::{Error, NicRxDrops, Result, TransportFactory};
 use ntcp_io::{ClockDescriptor, DeviceCounters, PacketIo};
 use ntcp_io_dpdk::{Eal, Flow, HostedQueue, Port, PortConfig, QueueHandle};
-use ntcp_native::{EthernetNextHop, Link, SharedNeighborLimits, SharedNeighbors};
+use ntcp_native::{EthernetNextHop, Link, NetworkConfig, SharedNeighborLimits, SharedNeighbors};
 use std::ffi::{c_char, CString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -94,6 +94,7 @@ unsafe extern "C" {
     fn xylem_mlx5_tx_packets(port: u16, packets: *mut u64) -> libc::c_int;
     fn xylem_dpdk_port_facts(devargs: *const c_char, facts: *mut PortFacts) -> libc::c_int;
     fn xylem_dpdk_rx_scatter(port: u16, queues: u16) -> libc::c_int;
+    fn xylem_dpdk_rx_desc(port: u16, queue: u16, rx_desc: *mut u16) -> libc::c_int;
 }
 
 /// The facts of the one probed port that `devargs` names
@@ -361,6 +362,22 @@ fn check_rx_scatter(port: &Port, device: &str) -> Result<()> {
     }
 }
 
+/// The RX descriptors that the device granted `queue`; `None` if its driver
+/// does not tell
+fn granted_rx_desc(queue: &HostedQueue) -> Result<Option<u16>> {
+    let mut rx_desc = 0;
+    // SAFETY: HostedQueue keeps this ethdev started and its queue set up, and
+    // rx_desc is writable for the call
+    match unsafe { xylem_dpdk_rx_desc(queue.port_id(), queue.queue(), &mut rx_desc) } {
+        0 => Ok(Some(rx_desc)),
+        rc if rc == -libc::ENOTSUP => Ok(None),
+        rc => Err(io_error(
+            &format!("read the RX ring of DPDK queue {}", queue.queue()),
+            io::Error::from_raw_os_error(-rc),
+        )),
+    }
+}
+
 /// Select the single publisher for a port. mlx5's generic ethdev `opackets`
 /// comes from optional software TX queue counters.
 fn vport_tx_sample(
@@ -471,6 +488,9 @@ pub struct NtcpDpdkConfig {
     /// Minimum of the connections' resend timer (RTO), or ntcp's default,
     /// 200 ms
     pub rto_min: Option<Duration>,
+    /// Places of each member's stack for received packets that wait, or
+    /// ntcp's own number, one more than its connections
+    pub retained_receive_packets: Option<usize>,
     /// Queue `i` belongs to member `i`
     pub members: Vec<NtcpDpdkMember>,
 }
@@ -574,7 +594,7 @@ fn eal_args(config: &NtcpDpdkConfig, cpu: usize) -> Vec<String> {
 
 /// ntcp's settings of the port, but for the mbufs' size, which depends on
 /// the device
-fn port_config(config: &NtcpDpdkConfig) -> PortConfig {
+pub fn port_config(config: &NtcpDpdkConfig) -> PortConfig {
     let mut port = PortConfig::new(config.device.clone());
     port.queues = config.members.len() as u16;
     port.mtu = config.mtu;
@@ -588,6 +608,34 @@ fn port_config(config: &NtcpDpdkConfig) -> PortConfig {
     }
     port.tcp_segmentation = config.tcp_segmentation;
     port
+}
+
+/// The configuration of the network of `member`, one of `config`'s, on a port
+/// with the MAC address `local_mac`
+pub fn network_config(
+    config: &NtcpDpdkConfig,
+    member: &NtcpDpdkMember,
+    local_mac: [u8; 6],
+) -> NetworkConfig {
+    let mut network = stack_config(
+        IpAddr::V4(member.local_ip),
+        u32::from(config.mtu),
+        member.max_connections,
+        config.rto_min,
+        config.retained_receive_packets,
+    );
+    network.link = Link::Ethernet {
+        local_mac,
+        next_hop: EthernetNextHop::Arp {
+            prefix_len: config.prefix_len,
+            gateway: config.gateway,
+        },
+    };
+    if member.nic_timestamps {
+        network.rx_timestamp_ranges = NIC_RX_TIMESTAMP_RANGES;
+        network.tx_timestamp_phases = member.max_pending.max(1) + NIC_TX_TIMESTAMP_SPARE;
+    }
+    network
 }
 
 /// The frame budget of a queue whose device grants the rings asked for, by
@@ -698,8 +746,8 @@ impl NtcpDpdkPort {
             config.device,
             mac.map(|o| format!("{o:02x}")).join(":"),
             port.queues(),
-            // ntcp's Port does not tell what the device granted: the frame
-            // budget shows it once a queue is attached (`create_group`)
+            // What the device granted is logged once a queue is attached
+            // (`create_group`)
             rx_desc,
             mbufs,
             mbuf_data_size,
@@ -829,28 +877,30 @@ impl TransportFactory for NtcpDpdkFactory {
             );
         }
 
-        let mut config = stack_config(
-            IpAddr::V4(member.local_ip),
-            u32::from(port.mtu),
-            member.max_connections,
-            port.rto_min,
-        );
-        config.link = Link::Ethernet {
-            local_mac: self.port.neighbors.local_mac(),
-            next_hop: EthernetNextHop::Arp {
-                prefix_len: port.prefix_len,
-                gateway: port.gateway,
-            },
-        };
+        let rx_desc = granted_rx_desc(&queue)?;
+        match rx_desc {
+            Some(granted) => tracing::info!(
+                "ntcp DPDK: queue {} ({}) has rx_desc={granted} (granted), {} requested",
+                self.member,
+                member.local_ip,
+                self.port.rx_desc,
+            ),
+            None => tracing::info!(
+                "ntcp DPDK: queue {} ({}): the device's driver does not tell how many RX \
+                 descriptors it granted, {} requested; the results name none",
+                self.member,
+                member.local_ip,
+                self.port.rx_desc,
+            ),
+        }
+
+        let config = network_config(port, member, self.port.neighbors.local_mac());
         if port.tcp_segmentation {
             check_queue_segmentation(&config, &queue, TCP_SEGMENTATION)?;
         }
-        if member.nic_timestamps {
-            config.rx_timestamp_ranges = NIC_RX_TIMESTAMP_RANGES;
-            config.tx_timestamp_phases = member.max_pending.max(1) + NIC_TX_TIMESTAMP_SPARE;
-        }
         let mut group =
             NtcpConnectionGroup::with_shared_neighbors(config, queue, &self.port.neighbors)?;
+        group.set_rx_desc(rx_desc);
         if member.nic_timestamps {
             group.enable_nic_timestamps()?;
         }
@@ -873,6 +923,7 @@ mod tests {
             rx_desc: None,
             tcp_segmentation: false,
             rto_min: None,
+            retained_receive_packets: None,
             members: Vec::new(),
         }
     }

@@ -222,6 +222,9 @@ pub struct NtcpMlx5Config {
     /// Minimum of the connections' resend timer (RTO), or ntcp's default,
     /// 200 ms
     pub rto_min: Option<Duration>,
+    /// Places of each member's stack for received packets that wait, or
+    /// ntcp's own number, one more than its connections
+    pub retained_receive_packets: Option<usize>,
     /// Queue `i` belongs to member `i`
     pub members: Vec<NtcpMlx5Member>,
 }
@@ -236,6 +239,8 @@ pub struct NtcpMlx5Port {
     /// Queue pairs not yet taken by a member's group; they, the attached
     /// queues and the flows keep the port open
     queues: Vec<Mutex<Option<QueueHandle>>>,
+    /// Descriptors of each queue's RX ring
+    rx_desc: u16,
     vport: Arc<Vport>,
     /// Destroyed when the port is dropped, after the workers' groups
     _flows: Mutex<Vec<Flow>>,
@@ -492,6 +497,7 @@ impl NtcpMlx5Port {
             config,
             neighbors,
             queues,
+            rx_desc,
             vport: Arc::new(vport),
             _flows: Mutex::new(flows),
         }))
@@ -562,6 +568,7 @@ impl TransportFactory for NtcpMlx5Factory {
             u32::from(port.mtu),
             member.max_connections,
             port.rto_min,
+            port.retained_receive_packets,
         );
         config.link = Link::Ethernet {
             local_mac: self.port.neighbors.local_mac(),
@@ -576,6 +583,7 @@ impl TransportFactory for NtcpMlx5Factory {
         let queue_id = queue.queue();
         let mut group =
             NtcpConnectionGroup::with_shared_neighbors(config, queue, &self.port.neighbors)?;
+        group.set_rx_desc(Some(self.port.rx_desc));
         let vport = Arc::clone(&self.port.vport);
         if let Some(read) = vport_tx_reader(queue_id, move || vport.tx_packets()) {
             group.set_nic_tx_reader(read);
@@ -640,6 +648,7 @@ mod tests {
             rx_buf_size: None,
             tcp_segmentation: false,
             rto_min: None,
+            retained_receive_packets: None,
             members: vec![NtcpMlx5Member {
                 local_ip: [10, 0, 0, 2].into(),
                 max_connections: 4,
@@ -813,6 +822,7 @@ mod tests {
             rx_buf_size: None,
             tcp_segmentation: false,
             rto_min: None,
+            retained_receive_packets: None,
             members: members.clone(),
         })
         .unwrap();

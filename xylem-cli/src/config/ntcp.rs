@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
-use xylem_core::traffic_group::{TimestampSourceConfig, TrafficGroupConfig};
+use xylem_core::traffic_group::{ThreadGroupAssignment, TimestampSourceConfig, TrafficGroupConfig};
 
 /// Name of the transport in `traffic_groups[].transport`
 pub const TRANSPORT: &str = "ntcp";
@@ -49,6 +49,10 @@ pub const MLX5_FRAME_OVERHEAD: u32 = 18;
 /// every connection off it
 pub const MAX_RTO_MIN_MS: u64 = 1048;
 
+/// Most `ntcp.retained_receive_packets`: ntcp keeps `u32::MAX` as its mark for
+/// no place
+pub const MAX_RETAINED_RECEIVE_PACKETS: u32 = u32::MAX - 1;
+
 /// User-space TCP (ntcp) settings, required when a traffic group uses
 /// `transport = "ntcp"`
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -84,6 +88,16 @@ pub struct NtcpConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 1048))]
     pub rto_min_ms: Option<u64>,
+    /// Places that each thread's stack has for received packets that wait:
+    /// those of a connection whose last frame the device refused, or whose
+    /// next hop's address isn't known yet. With backends "dpdk" and "mlx5" the
+    /// stack also takes at most as many frames from the device at a time as
+    /// it has places free, 64 at most. When omitted, ntcp's own number: one
+    /// more than the thread's connection slots, below which xylem takes no
+    /// value. Each place takes the MTU in ordinary memory
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 2, max = 4294967294u32))]
+    pub retained_receive_packets: Option<u32>,
     /// Backend "tun": one endpoint per worker thread that runs ntcp traffic
     /// groups, in ascending thread-id order (ignored by the other backends)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -292,6 +306,13 @@ impl NtcpConfig {
     pub fn rto_min(&self) -> Option<Duration> {
         self.rto_min_ms.map(Duration::from_millis)
     }
+
+    /// The places for received packets that wait to give each stack, if the
+    /// profile sets them
+    #[cfg_attr(not(all(target_os = "linux", feature = "ntcp")), allow(dead_code))]
+    pub fn retained_receive_packets(&self) -> Option<usize> {
+        self.retained_receive_packets.map(|places| places as usize)
+    }
 }
 
 /// The `rto_min_ms` that a run's connections had, for its results: none
@@ -362,6 +383,16 @@ pub fn validate(config: Option<&NtcpConfig>, groups: &[TrafficGroupConfig]) -> R
              default of 200 ms"
         );
     }
+    if let Some(places) = config
+        .retained_receive_packets
+        .filter(|places| !(2..=MAX_RETAINED_RECEIVE_PACKETS).contains(places))
+    {
+        bail!(
+            "ntcp.retained_receive_packets must be between 2 and {MAX_RETAINED_RECEIVE_PACKETS}, \
+             got {places}; leave it out for ntcp's own number, one more than a thread's \
+             connection slots"
+        );
+    }
     match config.backend {
         NtcpBackend::Tun => validate_tun(config, &threads)?,
         NtcpBackend::Dpdk => validate_dpdk(config, &threads)?,
@@ -378,6 +409,31 @@ pub fn validate(config: Option<&NtcpConfig>, groups: &[TrafficGroupConfig]) -> R
                  \"dpdk\"",
                 i,
                 group.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an `ntcp.retained_receive_packets` below the number ntcp itself
+/// takes for the stack of one of the threads
+///
+/// For a profile that is valid otherwise: how many connections a thread opens
+/// depends on its groups' protocols.
+pub fn check_retained_receive_packets(profile: &super::ProfileConfig) -> Result<()> {
+    let Some(places) = profile.ntcp.as_ref().and_then(NtcpConfig::retained_receive_packets) else {
+        return Ok(());
+    };
+    let assignment = ThreadGroupAssignment::from_configs(&profile.traffic_groups);
+    for thread in thread_ids(&profile.traffic_groups) {
+        let groups = assignment.get_groups_for_thread(thread).expect("ntcp threads run groups");
+        let slots = super::member_max_connections(profile, groups)?;
+        let default = slots + 1;
+        if places < default {
+            bail!(
+                "ntcp.retained_receive_packets {places} is below ntcp's own number for thread \
+                 {thread}, {default}: one for each of its {slots} connection slots and one more; \
+                 set {default} or more, or leave it out for ntcp's own number"
             );
         }
     }
@@ -749,6 +805,44 @@ prefix_len = 24
             let section = format!("rto_min_ms = {value}\n");
             assert!(toml::from_str::<super::NtcpConfig>(&section).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn retained_receive_packets_is_unset_unless_the_section_sets_it_whatever_the_backend() {
+        for backend in ["tun", "dpdk", "af_xdp", "mlx5"] {
+            let section = |key: &str| format!("backend = \"{backend}\"\n{key}");
+            let with = |key: &str| toml::from_str::<super::NtcpConfig>(&section(key)).unwrap();
+            assert_eq!(with("").retained_receive_packets(), None);
+            let set = with("retained_receive_packets = 256\n");
+            assert_eq!(set.retained_receive_packets(), Some(256));
+            // Left out, the profile written with the results is as before
+            assert!(!toml::to_string(&with("")).unwrap().contains("retained_receive_packets"));
+        }
+    }
+
+    #[test]
+    fn retained_receive_packets_takes_only_what_ntcp_takes() {
+        // Checked whatever the groups run on, like the section's other keys
+        let error = |places: &str| {
+            let key = format!("[ntcp]\nretained_receive_packets = {places}\n");
+            error(&[("tcp", "[0]")], &TWO_ENDPOINTS.replace("[ntcp]\n", &key))
+        };
+        for places in ["0", "1", "4294967295"] {
+            let expected = format!(
+                "ntcp.retained_receive_packets must be between 2 and 4294967294, got {places}; "
+            );
+            let error = error(places);
+            assert!(error.contains(&expected), "{error}");
+        }
+        for value in ["-1", "4294967296", "\"256\"", "256.0"] {
+            let section = format!("retained_receive_packets = {value}\n");
+            let error = toml::from_str::<super::NtcpConfig>(&section).unwrap_err().to_string();
+            assert!(error.contains("retained_receive_packets"), "{value}: {error}");
+        }
+        let largest = "[ntcp]\nretained_receive_packets = 4294967294\n";
+        profile(&[("tcp", "[0]")], &TWO_ENDPOINTS.replace("[ntcp]\n", largest))
+            .validate()
+            .unwrap();
     }
 
     #[test]
@@ -1150,6 +1244,41 @@ prefix_len = 24
             let mut config = profile(&[("ntcp", "[0, 1]")], TWO_ENDPOINTS);
             config.traffic_groups[0].max_requests_per_connection = Some(1);
             config.validate().unwrap();
+        }
+
+        /// Two groups on thread 0 with 4 connections each, one on thread 1
+        fn with_places(places: u32, reconnect: bool) -> anyhow::Result<()> {
+            let key = format!("[ntcp]\nretained_receive_packets = {places}\n");
+            let section = TWO_ENDPOINTS.replace("[ntcp]\n", &key);
+            let mut config = profile(&[("ntcp", "[0, 1]"), ("ntcp", "[0]")], &section);
+            for group in &mut config.traffic_groups {
+                group.connections_per_thread = 4;
+            }
+            if reconnect {
+                config.traffic_groups[1].max_requests_per_connection = Some(1);
+            }
+            config.validate()
+        }
+
+        #[test]
+        fn fewer_places_than_ntcp_s_own_are_rejected() {
+            with_places(9, false).unwrap();
+            // Enough for thread 1 alone
+            for places in [5, 8] {
+                let message = format!("{:#}", with_places(places, false).unwrap_err());
+                assert_eq!(
+                    message,
+                    format!(
+                        "ntcp.retained_receive_packets {places} is below ntcp's own number for \
+                         thread 0, 9: one for each of its 8 connection slots and one more; set 9 \
+                         or more, or leave it out for ntcp's own number"
+                    )
+                );
+            }
+            // Connections that reconnect take a second slot each, and 256 more
+            with_places(8 + 4 + 256 + 1, true).unwrap();
+            let message = format!("{:#}", with_places(8 + 4 + 256, true).unwrap_err());
+            assert!(message.contains("thread 0, 269: "), "{message}");
         }
 
         #[test]

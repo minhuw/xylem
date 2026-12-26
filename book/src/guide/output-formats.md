@@ -600,6 +600,13 @@ On a NIC that does not measure `rx_missed`, `nic_rx_drops` reads:
 
 Each ntcp worker records TCP fast-path measurements under `worker_threads[].ntcp_counters`. The `_start` and `_end` fields sample the load-loop boundaries. `fast_path_supported` reports network support, and `fast_path_active` is true when at least one flow is eligible for the fast path. `active_flows` and `sync_pending_flows` give the flow counts at each boundary. `graduations` counts entries into the fast path during the window. `exits` and `graduate_rejects` count exits and rejected entry attempts by reason during that window, including zero for each unused reason. `tx_fast_write_fraction` is the fraction of successful native writes admitted by the fast path. `drops` counts the packets the network discarded during the window, by ntcp drop reason, and lists only the reasons that counted any. `tcp` counts the stack's TCP segments, retransmits, timeouts, loss probes and recoveries during the window, under their log names (`out_segments`, `retransmitted_segments`, `timeout_retransmitted_segments`, `timeouts`, `loss_probes`, `loss_probe_recoveries`, `sack_recoveries`, `reno_recoveries`, `dsack_received`), including zero for each that did not move. `tcp_segmentation` is there only if the profile turned on [TCP segmentation offload](transports/ntcp.md#tcp-segmentation-offload): `aggregates` counts the TCP segments longer than one frame that the device took to split during the window, and `refused` those it refused, whose data went out in single frames, for example `"tcp_segmentation": { "aggregates": 390, "refused": 0 }`. Other transports omit the object. See [TCP fast-path counters](transports/ntcp.md#tcp-fast-path-counters).
 
+Two fields of `ntcp_counters` are no counts but settings in effect, for seeing later what a run used:
+
+- `rx_desc` (optional): RX descriptors of the thread's queue, as the device granted them. That can be another number than the profile's [`dpdk.rx_desc`](transports/ntcp.md#configuration), which the log names as requested. On the mlx5 backend the two are always equal. Absent on TUN and AF_XDP, where the queue is the kernel's, and on a DPDK device whose driver does not tell the number (memif, TAP), which the log says.
+- `retained_receive_packets`: [places for received packets that wait](transports/ntcp.md#places-for-waiting-packets) in the thread's stack, whether the profile set them or ntcp took its own number.
+
+Both are absent from results of earlier releases.
+
 Three more fields of `ntcp_counters` tell whether the thread was saturated. A worker on a backend that spins (every one but TUN) uses 100% of its CPU whatever its load, so `window_run_ns` cannot:
 
 ```json

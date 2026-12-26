@@ -316,6 +316,7 @@ fn memif_client_helper() {
         rx_desc: None,
         tcp_segmentation: false,
         rto_min: Some(Duration::from_millis(20)),
+        retained_receive_packets: Some(256),
         members: vec![NtcpDpdkMember {
             local_ip: CLIENT_IP,
             max_connections: 4,
@@ -332,6 +333,10 @@ fn memif_client_helper() {
         "unexpected rx_frame_budget for default mbufs_per_queue=16383 on single queue"
     );
     assert_eq!(group.network().config().tcp.connection.rto_min_us, 20_000);
+    let counters = group.ntcp_counters().expect("an ntcp group's counters");
+    assert_eq!(counters.retained_receive_packets, 256);
+    // memif ignores the number asked for and its driver does not tell its own
+    assert_eq!(counters.rx_desc, None);
 
     let target = SocketAddr::new(IpAddr::V4(SERVER_IP), tcp_port);
     let conn_id = group.add_connection(&target).expect("client add_connection");
@@ -407,6 +412,7 @@ fn memif_multi_queue_helper() {
         rx_desc: None,
         tcp_segmentation: false,
         rto_min: None,
+        retained_receive_packets: None,
         members: vec![
             NtcpDpdkMember {
                 local_ip: Ipv4Addr::new(10, 77, 0, 2),
@@ -457,6 +463,7 @@ fn memif_segmentation_helper() {
         rx_desc: None,
         tcp_segmentation: true,
         rto_min: None,
+        retained_receive_packets: None,
         members: vec![NtcpDpdkMember {
             local_ip: CLIENT_IP,
             max_connections: 4,

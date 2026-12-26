@@ -691,8 +691,10 @@ duration = "400ms"
 [ntcp]
 backend = "dpdk"
 mtu = {mtu}
+retained_receive_packets = 256
 
 [ntcp.dpdk]
+rx_desc = 4096
 device = "net_memif,role=client,socket={sock}"
 eal_args = ["--no-huge", "-m", "512", "--no-pci", "--lcores=0@{client_cpu}", "--file-prefix", "{cli_prefix}"]
 local_ips = ["{client_ip}"]
@@ -843,6 +845,16 @@ fn run_nvme_memif_case(
     // Each response took a poll that was not empty
     assert!(empty_polls < polls, "{counters}");
     assert!(counters["empty_poll_ns"].is_u64(), "{counters}");
+    // The places in use. memif ignores the RX descriptors asked for and its
+    // driver tells none, so the results don't either
+    assert_eq!(counters["retained_receive_packets"], 256, "{counters}");
+    assert!(counters.get("rx_desc").is_none(), "{counters}");
+    for logged in [
+        " rx_desc=4096 (requested) ",
+        "): retained_receive_packets=256 (requested) max_connections=",
+    ] {
+        assert!(stdout.contains(logged), "{name}: no {logged:?} in\n{stdout}");
+    }
     assert_eq!(worker["completed"], json["global"]["total_requests"], "{worker}");
     let requests = &json["global"]["requests"];
     let completed = requests["completed"].as_u64().expect("completed count");

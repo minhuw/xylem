@@ -108,3 +108,15 @@ int xylem_dpdk_rx_scatter(uint16_t port, uint16_t queues)
     }
     return 0;
 }
+
+// The descriptors of the RX ring that the device granted a set up queue:
+// mlx5, for one, rounds the number asked for up to a power of two. -ENOTSUP
+// if its PMD doesn't tell; memif and TAP don't, and ignore the number.
+int xylem_dpdk_rx_desc(uint16_t port, uint16_t queue, uint16_t *rx_desc)
+{
+    struct rte_eth_rxq_info info;
+    int rc = rte_eth_rx_queue_info_get(port, queue, &info);
+    if (rc == 0)
+        *rx_desc = info.nb_desc;
+    return rc;
+}

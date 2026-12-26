@@ -322,6 +322,13 @@ pub struct NtcpCounters {
     /// between those readings, so an empty pass includes the sleep before
     /// it. The caller's work between `poll` calls is never included.
     pub empty_poll_ns: u64,
+    /// RX descriptors of the worker's queue as its device granted them, which
+    /// may be another number than asked for; `None` for a backend without a
+    /// device queue of its own (TUN, AF_XDP) and for a DPDK driver that does
+    /// not tell
+    pub rx_desc: Option<u16>,
+    /// Places the stack has for received packets that wait, set or ntcp's own
+    pub retained_receive_packets: usize,
     /// Whole-port device counter from its publishing worker. A failed read
     /// retains the port ID and leaves the value unavailable.
     ///

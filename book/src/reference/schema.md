@@ -205,7 +205,9 @@ type = "unlimited"
   - TCP/UDP/RDMA: numeric `"ip:port"` or `"[ipv6]:port"`
   - Unix socket: `"/path/to/socket"`
 - `transport` (string, default `"tcp"`): `"tcp"`, `"udp"`, `"unix"`, `"ntcp"`
-  (user-space TCP, needs the top-level `[ntcp]` section) or `"rdma"` (byte
+  (user-space TCP, needs the top-level `[ntcp]` section, whose keys, such as
+  `retained_receive_packets`, are listed in
+  [its guide](../guide/transports/ntcp.md#configuration)) or `"rdma"` (byte
   streams over [RDMA](../guide/transports/rdma.md), with an optional top-level
   `[rdma]` section)
 - `timestamps` (default `"user"`): timestamp source, `"user"`, `"kernel"`,

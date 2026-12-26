@@ -370,6 +370,8 @@ impl ProfileConfig {
     /// protocol_config skip parsing it, a protocol_config that fails to parse
     /// skips its UDP size check, and the thread assignment is only checked
     /// when nothing else failed, since it can only repeat the group errors.
+    /// `ntcp.retained_receive_packets` is held against the threads' connections
+    /// when nothing else failed.
     pub fn validate(&mut self) -> Result<()> {
         let mut errors = Vec::new();
         if self.output.real_time {
@@ -786,8 +788,54 @@ impl ProfileConfig {
         combine(errors)?;
         self.protocol_configs = protocol_configs;
         self.threshold_checks = threshold_checks;
-        Ok(())
+        // Counts each thread's connections, which takes the parsed
+        // protocol_configs
+        ntcp::check_retained_receive_packets(self)
     }
+}
+
+/// ntcp connection slots of a thread beyond two per connection that
+/// reconnects (`max_requests_per_connection`)
+///
+/// A connection that answered its last request holds its slot until its
+/// close handshake is done (in TIME-WAIT it holds none), about a round trip
+/// on a lossless path: less than its successor lives, hence the second slot.
+/// These are for closes that wait for a retransmission (200 ms or more) or
+/// for a descheduled server while their successors come and go. A connect
+/// without a free slot fails the run.
+pub const RECONNECT_SPARE_SLOTS: usize = 256;
+
+/// Connection slots the stack of an ntcp thread or the context of an RDMA
+/// thread needs: one for each connection it opens, including protocol control
+/// connections (`Protocol::connection_roles`), and if any reconnect, another
+/// for each that does and [`RECONNECT_SPARE_SLOTS`]
+pub fn member_max_connections(
+    config: &ProfileConfig,
+    groups: &[(usize, xylem_core::traffic_group::TrafficGroup)],
+) -> Result<usize> {
+    let mut total = 0;
+    let mut reconnecting = 0;
+    for (group_id, g) in groups {
+        let group_config = &config.traffic_groups[*group_id];
+        let protocol = crate::multi_protocol::MultiProtocol::from_config(
+            &config.protocol_configs[*group_id],
+            &group_config.target,
+            &group_config.transport,
+            g.max_pending_per_connection,
+            None,
+        )?;
+        let connections =
+            xylem_core::threading::Protocol::connection_roles(&protocol, g.connections_per_thread)
+                .len();
+        total += connections;
+        if group_config.max_requests_per_connection.is_some() {
+            reconnecting += connections;
+        }
+    }
+    if reconnecting > 0 {
+        total += reconnecting + RECONNECT_SPARE_SLOTS;
+    }
+    Ok(total)
 }
 
 /// Reject the unknown and removed keys of a whole profile, all of them at once

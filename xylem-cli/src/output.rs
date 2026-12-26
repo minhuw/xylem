@@ -452,6 +452,17 @@ pub struct NtcpWindow {
     pub empty_polls: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_poll_ns: Option<u64>,
+    /// RX descriptors of the worker's queue as its device granted them; see
+    /// [`xylem_transport::NtcpCounters::rx_desc`]. Omitted where there are
+    /// none (TUN, AF_XDP), where the device's driver does not tell, and in
+    /// reports predating it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_desc: Option<u16>,
+    /// Places the worker's stack had for received packets that wait, the
+    /// profile's (`ntcp.retained_receive_packets`) or ntcp's own number.
+    /// Reports predating it have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_receive_packets: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dpdk_port_id: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -500,6 +511,8 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
             polls: Some(end.polls - start.polls),
             empty_polls: Some(end.empty_polls - start.empty_polls),
             empty_poll_ns: Some(end.empty_poll_ns - start.empty_poll_ns),
+            rx_desc: end.rx_desc,
+            retained_receive_packets: Some(end.retained_receive_packets),
             dpdk_port_id,
             dpdk_port_tx_packets,
         }
@@ -1858,6 +1871,8 @@ mod ntcp_window_tests {
                 "polls",
                 "empty_polls",
                 "empty_poll_ns",
+                "rx_desc",
+                "retained_receive_packets",
             ] {
                 assert!(counters.get(field).is_none(), "unexpected historical field {field}");
             }
@@ -1899,6 +1914,8 @@ mod ntcp_window_tests {
             polls: 1_000,
             empty_polls: 700,
             empty_poll_ns: 90_000,
+            rx_desc: Some(4096),
+            retained_receive_packets: 256,
             dpdk_port_tx: Some((3, Some(400))),
         };
         let end = NtcpCounters {
@@ -1932,6 +1949,8 @@ mod ntcp_window_tests {
             polls: 1_500,
             empty_polls: 720,
             empty_poll_ns: 93_000,
+            rx_desc: Some(4096),
+            retained_receive_packets: 256,
             dpdk_port_tx: Some((3, Some(412))),
         };
         let report = NtcpWindow::from((start(), end));
@@ -1997,6 +2016,33 @@ mod ntcp_window_tests {
         // No TSO, no field
         assert!(json.get("tcp_segmentation").is_none(), "{json}");
         assert!(idle.get("tcp_segmentation").is_none(), "{idle}");
+    }
+
+    /// Read back from a worker's entry in the results, as a reader would
+    #[test]
+    fn a_worker_names_its_granted_rx_descriptors_and_its_places_in_use() {
+        let worker = |rx_desc| {
+            let counters = || NtcpCounters {
+                rx_desc,
+                retained_receive_packets: 256,
+                ..Default::default()
+            };
+            let mut worker = WorkerThread::new(3, xylem_core::threading::MemoryPolicy::none());
+            worker.ntcp_counters = Some(NtcpWindow::from((counters(), counters())));
+            let json = serde_json::to_string(&worker).unwrap();
+            assert_eq!(serde_json::from_str::<WorkerThread>(&json).unwrap(), worker);
+            serde_json::from_str::<JsonValue>(&json).unwrap()
+        };
+        let dpdk = worker(Some(4096));
+        assert_eq!(dpdk["ntcp_counters"]["rx_desc"], 4096);
+        assert_eq!(dpdk["ntcp_counters"]["retained_receive_packets"], 256);
+        // No descriptors, no field
+        let tun = worker(None);
+        assert!(tun["ntcp_counters"].get("rx_desc").is_none(), "{tun}");
+        assert_eq!(tun["ntcp_counters"]["retained_receive_packets"], 256);
+        // Another transport has no ntcp_counters to name them in
+        let tcp = WorkerThread::new(3, xylem_core::threading::MemoryPolicy::none());
+        assert!(serde_json::to_value(tcp).unwrap().get("ntcp_counters").is_none());
     }
 
     #[test]
