@@ -220,7 +220,11 @@ completes its request:
   group summary uses that group's policy. It is not included in `latency` or
   the [latency breakdown](#latency-breakdown). Fast rejections would otherwise
   pull the percentiles down, so `latency` and its `sample_count` cover
-  successful responses only.
+  successful responses only. A response that the connection's end cut short,
+  reported as an error reply (HTTP's
+  [`ShortBody`](protocols/http.md#verification-errors-and-run-verdict)), has
+  no latency: it counts in `errors` but adds nothing to `error_latency`,
+  whose `sample_count` is then below `errors`.
 - It is not fed back to an adaptive traffic policy, which would otherwise
   speed up on fast rejections.
 - Warmup requests and connection setup are excluded, as from every count.

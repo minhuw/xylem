@@ -72,14 +72,15 @@ pub trait StatsRecorder: Send {
     ///
     /// It counts as completed and toward throughput like a successful
     /// response, and in the errors by kind. Its latency is kept apart from
-    /// the latency distribution of successful responses.
+    /// the latency distribution of successful responses; it is `None` for a
+    /// response that the connection's end cut short, which has none.
     fn record_error_reply(
         &mut self,
         _group_id: usize,
         _connection_id: usize,
         _operation: Option<u8>,
         _kind: &str,
-        _latency: Duration,
+        _latency: Option<Duration>,
     ) {
     }
 
@@ -216,7 +217,7 @@ impl StatsRecorder for TupleStatsCollector {
         connection_id: usize,
         operation: Option<u8>,
         kind: &str,
-        latency: Duration,
+        latency: Option<Duration>,
     ) {
         TupleStatsCollector::record_operation_error_reply(
             self,

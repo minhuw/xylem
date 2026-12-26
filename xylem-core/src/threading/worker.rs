@@ -2155,7 +2155,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                         connection_id,
                         None,
                         self.pool.error_kind(connection_id, kind),
-                        Duration::ZERO,
+                        Some(Duration::ZERO),
                     );
                 }
                 continue;
@@ -2185,7 +2185,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                         connection_id,
                         response.operation,
                         kind,
-                        response.latency,
+                        Some(response.latency),
                     );
                 }
             }
@@ -2436,15 +2436,10 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         if let Some(state) = self.pool.get_state_mut(connection_id) {
             let mut failed = state.measured_pending_count() as u64;
             // The protocol's error reply completes the request whose answer
-            // was cut short, so that one did not fail as well
+            // was cut short, so that one did not fail as well. Its answer
+            // never arrived whole, so like a failed one it has no latency
             if let Some(reply) = close_error.filter(|_| state.oldest_pending_is_measured()) {
-                self.stats.record_error_reply(
-                    group_id,
-                    connection_id,
-                    None,
-                    reply.kind,
-                    Duration::ZERO,
-                );
+                self.stats.record_error_reply(group_id, connection_id, None, reply.kind, None);
                 failed -= 1;
             }
             if failed > 0 {
@@ -4533,6 +4528,38 @@ mod tests {
         assert_eq!((counts.sent, counts.completed, counts.failed), (2, 1, 1));
         assert_eq!((counts.errors, counts.errors_by_kind.get("ShortBody")), (1, 1));
         assert_eq!(lost(&worker).0, 1);
+    }
+
+    #[test]
+    fn an_answer_cut_short_counts_as_an_error_without_a_latency() {
+        let factory = FakeFactory::default();
+        let mut worker = fake_worker(&factory, 2, Box::new(UniformPolicyScheduler::closed_loop()));
+        let protocol = worker.protocols.get_mut(&0).unwrap();
+        protocol.errors = HashMap::from([(0, "503")]);
+        protocol.close_error = Some("ShortBody");
+        factory.0.lock().unwrap().live_timestamps = true;
+        worker.send_requests().unwrap();
+        // The first of two requests gets a whole error reply after 2 ms, the
+        // second an answer that the peer's close cuts short
+        let waited = Duration::from_millis(2);
+        std::thread::sleep(waited);
+        for response in [Ok(0u64.to_le_bytes().to_vec()), Err(peer_closed())] {
+            factory.0.lock().unwrap().responses.push_back(response);
+            worker.process_responses(Duration::ZERO).unwrap();
+        }
+        // Both count alike
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.completed, counts.failed), (2, 2, 0));
+        let kinds: Vec<_> = counts.errors_by_kind.iter().collect();
+        assert_eq!((counts.errors, kinds), (2, vec![("503", 1), ("ShortBody", 1)]));
+        assert_eq!(global(&worker).total_requests, 2);
+        assert_eq!(lost(&worker).0, 1);
+        // Only the whole reply has a latency, its own
+        for latency in [worker.stats.error_latency(0), worker.stats.error_latency_global()] {
+            assert_eq!(latency.latency_sample_count, 1);
+            assert!(latency.min_latency.unwrap() >= waited, "{latency:?}");
+        }
+        assert_eq!(global(&worker).latency_sample_count, 0);
     }
 
     #[test]

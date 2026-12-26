@@ -1721,30 +1721,33 @@ impl TupleStatsCollector {
         kind: &str,
         latency: Duration,
     ) {
-        self.record_operation_error_reply(group_id, connection_id, None, kind, latency);
+        self.record_operation_error_reply(group_id, connection_id, None, kind, Some(latency));
     }
 
     /// Record a measurement request of `operation` completed by an error
     /// reply as [`Self::record_error_reply`] does, also counted in its
-    /// operation's completed requests
+    /// operation's completed requests; without a `latency`, it only counts
     pub fn record_operation_error_reply(
         &mut self,
         group_id: usize,
         connection_id: usize,
         operation: Option<u8>,
         kind: &str,
-        latency: Duration,
+        latency: Option<Duration>,
     ) {
         let counts = self.request_counts_mut(group_id);
         counts.completed += 1;
         counts.errors += 1;
         counts.errors_by_kind.add(kind, 1);
-        let policy = self.group_sampling_policies.get(&group_id).unwrap_or(&self.sampling_policy);
-        self.error_latencies
-            .entry(group_id)
-            .or_insert_with(|| LatencyStorage::from_policy(policy))
-            .record(latency);
-        self.global_error_latency.record(latency);
+        if let Some(latency) = latency {
+            let policy =
+                self.group_sampling_policies.get(&group_id).unwrap_or(&self.sampling_policy);
+            self.error_latencies
+                .entry(group_id)
+                .or_insert_with(|| LatencyStorage::from_policy(policy))
+                .record(latency);
+            self.global_error_latency.record(latency);
+        }
         let drained = self.measurement_end_ns.is_some();
         let (entry, global) = self.recording_entries_at(group_id, connection_id, None, operation);
         entry.record_error_reply(operation, drained);
@@ -5222,7 +5225,7 @@ mod tests {
                 _ => respond(c, i - i / 3, 0, 100),
             }
         }
-        c.record_operation_error_reply(0, 1, Some(1), "ERR", Duration::from_micros(7));
+        c.record_operation_error_reply(0, 1, Some(1), "ERR", Some(Duration::from_micros(7)));
         c.end_measurement(crate::timing::time_ns());
         for i in 0..3 {
             respond(c, 200 + i, 0, 100);
@@ -5230,7 +5233,7 @@ mod tests {
         for i in 0..2 {
             respond(c, 200 + i, 1, 10_000);
         }
-        c.record_operation_error_reply(0, 2, Some(1), "ERR", Duration::from_micros(7));
+        c.record_operation_error_reply(0, 2, Some(1), "ERR", Some(Duration::from_micros(7)));
     }
 
     /// The operations' requests and latencies partition the group's
@@ -5412,7 +5415,7 @@ mod tests {
             // A materialized log, then an event of both kinds
             let (mut ordered, mut eager) = (ordered, eager);
             for c in [&mut ordered, &mut eager] {
-                c.record_operation_error_reply(0, 1, Some(1), "ERR", Duration::from_nanos(9));
+                c.record_operation_error_reply(0, 1, Some(1), "ERR", Some(Duration::from_nanos(9)));
                 c.record_operation_response(0, 1, Some(0), 8, Duration::from_nanos(77), &{
                     LatencyBreakdown::user_space(Duration::from_nanos(77))
                 });

@@ -523,6 +523,10 @@ fn body_mismatch_at_offset_70000_in_96k_body_fails_with_exit_3() {
     assert_eq!(json["verdict"], "invalid_run");
     let group = &json["traffic_groups"][0];
     assert!(group["stats"]["requests"]["errors_by_kind"]["BodyMismatch"].as_u64().unwrap() >= 1);
+    // Each body arrived whole, so each error has its latency
+    let error_latency = &group["stats"]["error_latency"];
+    assert_eq!(error_latency["sample_count"], group["stats"]["requests"]["errors"]);
+    assert!(error_latency["min_us"].as_f64().unwrap() > 0.0, "{error_latency}");
     assert!(group["verification"]["failures"].as_u64().unwrap() >= 1);
     let first = &group["verification"]["first_mismatch"];
     assert_eq!(first["kind"], "BodyMismatch");
@@ -579,6 +583,10 @@ fn short_body_on_eof_fails_with_exit_3_and_exact_offset() {
         count("completed") + count("timed_out") + count("failed"),
         "{requests}"
     );
+    // No answer arrived whole, so no error has a latency
+    for stats in [&group["stats"], &json["global"]] {
+        assert_eq!(stats["error_latency"]["sample_count"], 0, "{}", stats["error_latency"]);
+    }
     assert!(group["verification"]["failures"].as_u64().unwrap() >= 1);
     let first = &group["verification"]["first_mismatch"];
     assert_eq!(first["kind"], "ShortBody");

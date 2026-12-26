@@ -190,3 +190,5 @@ with code `1` on the first verification error reply:
   mismatched byte).
 - `ShortBody` — the connection closed before all `Content-Length` body bytes
   arrived, or a chunked response decoded to fewer than `verify_body_size` bytes.
+  In the first case the response never arrived whole, so it adds no latency to
+  `error_latency`.
