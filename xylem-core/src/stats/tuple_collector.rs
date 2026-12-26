@@ -1468,8 +1468,8 @@ impl TupleStatsCollector {
         self.recording_entries_at(group_id, connection_id, None, None)
     }
 
-    /// The entries of an event at `at`, or now if `None`: an event after the
-    /// measurement window (drained) belongs to the window's last bucket.
+    /// The entries of an event at `at`, or now if `None`. Once the window's
+    /// end is known, events at or after it belong to the last bucket.
     /// Both have the storage of `operation`, if any.
     fn recording_entries_at(
         &mut self,
@@ -1501,13 +1501,8 @@ impl TupleStatsCollector {
         let in_totals = group_in_total && global_in_total;
         // The clock is read only for the first record and for a bucket
         let now_ns = (!in_totals || first_record_ns.is_none()).then(|| {
-            let (now_ns, drained) = match at {
-                Some(at) => (at.ns, at.drained),
-                None => (crate::timing::time_ns(), measurement_end_ns.is_some()),
-            };
-            // Responses drained after the window belong to its last bucket.
-            let end_ns = measurement_end_ns.filter(|_| drained);
-            let now_ns = end_ns.map_or(now_ns, |end| now_ns.min(end.saturating_sub(1)));
+            let now_ns = at.map_or_else(crate::timing::time_ns, |at| at.ns);
+            let now_ns = measurement_end_ns.map_or(now_ns, |end| now_ns.min(end.saturating_sub(1)));
             first_record_ns.get_or_insert(now_ns);
             now_ns
         });
@@ -2479,7 +2474,18 @@ impl TupleStatsCollector {
             window.end = Some(super::PhaseCost::worker());
             window.usage = self.ordered.as_deref().map(OrderedTotal::usage);
         }
-        self.measurement_end_ns = Some(self.measurement_end_ns.map_or(end_ns, |e| e.max(end_ns)));
+        let end_ns = self.measurement_end_ns.map_or(end_ns, |e| e.max(end_ns));
+        self.measurement_end_ns = Some(end_ns);
+        // The last poll may already have recorded responses past the end.
+        let last = end_ns.saturating_sub(1).saturating_sub(self.experiment_start_ns)
+            / self.bucket_duration_ns;
+        for bucket in self.buckets.split_off(&(last + 1)).into_values() {
+            let target = self.buckets.entry(last).or_default();
+            for (key, entry) in bucket.entries {
+                target.entries.entry(key).and_modify(|e| e.merge_from(&entry)).or_insert(entry);
+            }
+            merge_into(&mut target.global, bucket.global);
+        }
     }
 
     /// Record an actual load-loop interval in Unix microseconds.
@@ -2532,10 +2538,9 @@ impl TupleStatsCollector {
     }
 
     /// Time a bucket overlaps the measurement window, so the partial first
-    /// and last buckets report rates over the time they covered. Responses
-    /// drained after the window are recorded in its last bucket, so no bucket
-    /// lies outside it; one that did, or any bucket without a known window,
-    /// would use the full width.
+    /// and last buckets report rates over the time they covered. Events at or
+    /// after the end of the window belong to its last bucket. A bucket with
+    /// no overlap or no known window uses the full width.
     pub fn bucket_width(&self, time_bucket: u64) -> Duration {
         let full = self.bucket_duration_ns;
         let Some((start, end)) = self.measurement_window_ns() else {
@@ -3829,6 +3834,53 @@ mod tests {
         assert_eq!(collector.window_requests(), 2);
         assert_eq!(collector.request_counts_global().completed, 3);
         assert_eq!(collector.latency_breakdown_global().service.sample_count, 3);
+    }
+
+    #[test]
+    fn a_response_received_after_the_window_s_end_counts_in_its_last_bucket() {
+        let second = 1_000_000_000;
+        let start = 100 * second;
+        let end = start + 3 * second;
+        let mut collector = TupleStatsCollector::with_start_time(
+            SamplingPolicy::Limited { max_samples: 1000, rate: 1.0 },
+            Duration::from_secs(1),
+            start,
+        );
+        let latency = Duration::from_micros(7);
+        let breakdown = LatencyBreakdown::user_space(latency);
+        for (connection, ns) in [(0, end - second / 2), (0, end + 36_000), (1, end + 36_000)] {
+            collector.record_response_at(
+                0,
+                connection,
+                8,
+                latency,
+                &breakdown,
+                ReceivedAt { ns, drained: false },
+            );
+        }
+        collector.end_measurement(end);
+        collector.record_response_at(
+            0,
+            0,
+            8,
+            latency,
+            &breakdown,
+            ReceivedAt { ns: end + 20_000, drained: false },
+        );
+        let buckets: Vec<_> = collector
+            .entries()
+            .map(|(key, entry)| {
+                (key.time_bucket, key.connection_id, entry.request_count, entry.rx_bytes)
+            })
+            .collect();
+        assert_eq!(buckets, vec![(2, 0, 3, 24), (2, 1, 1, 8)]);
+        let series = collector.time_series_global();
+        assert_eq!(series.len(), 1);
+        assert_eq!((series[0].time_bucket, series[0].request_count), (2, 4));
+        // The first response starts the window halfway through bucket 2.
+        assert_eq!(series[0].throughput_rps, 8.0);
+        let stats = collector.aggregate_global(Duration::from_secs(3));
+        assert_eq!((stats.total_requests, stats.latency_sample_count), (4, 4));
     }
 
     #[test]
