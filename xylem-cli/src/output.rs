@@ -338,6 +338,27 @@ fn write_pretty_json<T: Serialize>(results: &T, path: &str, message: &str) -> Re
     Ok(())
 }
 
+/// Growth of a group's open requests per second as a share of its offered rate,
+/// with the 95% interval
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BacklogGrowth {
+    pub group: usize,
+    pub growth: f64,
+    pub low: f64,
+    pub high: f64,
+}
+
+/// The first matching run outcome and the measurement that decided it
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Outcome {
+    pub name: String,
+    pub reason: String,
+    pub observed: Option<f64>,
+    pub limit: Option<f64>,
+    /// Every open-loop group whose backlog was measured
+    pub backlog_growth: Vec<BacklogGrowth>,
+}
+
 /// Detailed experiment results with per-group breakdown
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetailedExperimentResults {
@@ -347,6 +368,9 @@ pub struct DetailedExperimentResults {
     /// when a threshold failed, else "pass"
     #[serde(default)]
     pub verdict: Verdict,
+    /// Run outcome, present only for profiles with `[outcome]`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
     /// Every threshold expression, in key order
     #[serde(default)]
     pub thresholds: Vec<ThresholdResult>,
@@ -1234,6 +1258,7 @@ impl DetailedExperimentResults {
             },
             // `thresholds::evaluate` records the checks
             verdict: Verdict::Pass,
+            outcome: None,
             thresholds: Vec::new(),
             validity: Vec::new(),
             global,
@@ -1730,6 +1755,15 @@ impl DetailedExperimentResults {
         let status = |ok: bool| if ok { "ok" } else { "FAIL" };
         println!("{}", "-".repeat(70));
         println!("VERDICT: {}", self.verdict.label());
+        if let Some(o) = &self.outcome {
+            let value = |n: Option<f64>| n.map_or_else(|| "n/a".into(), |v| v.to_string());
+            let (v, limit) = (value(o.observed), value(o.limit));
+            println!("OUTCOME: {} — {} (observed {v}, limit {limit})", o.name, o.reason);
+            for b in &o.backlog_growth {
+                let [growth, low, high] = [b.growth, b.low, b.high].map(|share| share * 100.0);
+                println!("  Group {} backlog growth: {growth:.3}% of the offered rate (95% interval {low:.3}% to {high:.3}%)", b.group);
+            }
+        }
         println!("{}", "-".repeat(70));
         if self.validity.is_empty() {
             println!("Validity:        none applied");

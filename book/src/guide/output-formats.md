@@ -18,6 +18,10 @@ file = "results"
 The CLI sets the file extension to `.json` or `.html` as appropriate. `file` is
 required even for `human`. All formats also print a human-readable summary.
 
+## Run outcome
+
+With [`[outcome]`](./thresholds.md#run-outcome), the console and JSON include one result for the run. For example, `"outcome": {"name":"over","reason":"backlog growth, lower end","observed":0.012,"limit":0.01,"backlog_growth":[{"group":0,"growth":0.015,"low":0.012,"high":0.018}]}`. Figures are counts or ratios, with `null` for unavailable or inapplicable values. `backlog_growth` gives the growth and its 95% interval for every open-loop group where it was measured, whatever the outcome.
+
 ## Run phases
 
 Every thread first opens its connections. Once all threads have, the run

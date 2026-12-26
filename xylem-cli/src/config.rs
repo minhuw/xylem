@@ -48,6 +48,9 @@ pub struct ProfileConfig {
     /// Checks that the run applied its configured load
     #[serde(default)]
     pub validity: ValidityConfig,
+    /// Report how the run ended, independently of the verdict
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<OutcomeConfig>,
     /// Typed protocol_config of each traffic group, in group order.
     /// Empty until `validate` succeeds; not part of the profile format.
     #[serde(skip)]
@@ -56,6 +59,33 @@ pub struct ProfileConfig {
     /// succeeds; not part of the profile format.
     #[serde(skip)]
     pub threshold_checks: Vec<Threshold>,
+}
+
+/// Run outcome limits, all fractions from 0 to 1. Requires records, 10 to 10,000 buckets and validity checks.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutcomeConfig {
+    /// Largest growth in open requests per second as a share of the offered rate
+    pub max_backlog_growth: f64,
+    /// Least share of the window a thread must spend in empty polls where measured
+    #[serde(default = "per_mille::<50>")]
+    pub min_idle_ratio: f64,
+    /// Largest share of the window a thread may spend waiting for a CPU
+    #[serde(default = "per_mille::<10>")]
+    pub max_cpu_wait_ratio: f64,
+    /// Largest share of the window the smallest bucket median may span
+    #[serde(default = "per_mille::<20>")]
+    pub max_request_window_ratio: f64,
+    /// Least share of offered requests the group must complete inside the window
+    #[serde(default = "per_mille::<970>")]
+    pub min_throughput_ratio: f64,
+    /// Largest estimated share of sends that went out late without blocking
+    #[serde(default = "per_mille::<5>")]
+    pub max_unblocked_late_ratio: f64,
+}
+
+fn per_mille<const N: u16>() -> f64 {
+    f64::from(N) / 1000.0
 }
 
 /// Experiment metadata
@@ -776,6 +806,32 @@ impl ProfileConfig {
         // Output validation - format is now an enum, so always valid
 
         self.validity.validate(&mut errors);
+        if let Some(o) = &self.outcome {
+            for (key, value) in [
+                ("max_backlog_growth", o.max_backlog_growth),
+                ("min_idle_ratio", o.min_idle_ratio),
+                ("max_cpu_wait_ratio", o.max_cpu_wait_ratio),
+                ("max_request_window_ratio", o.max_request_window_ratio),
+                ("min_throughput_ratio", o.min_throughput_ratio),
+                ("max_unblocked_late_ratio", o.max_unblocked_late_ratio),
+            ] {
+                if !(0.0..=1.0).contains(&value) {
+                    errors.push(anyhow!("outcome.{key} must be between 0 and 1, got {value}"));
+                }
+            }
+            if !self.validity.enabled {
+                errors.push(anyhow!("[outcome] requires [validity] enabled = true"));
+            }
+            if !self.stats.include_records {
+                errors.push(anyhow!("[outcome] requires [stats] include_records = true"));
+            }
+            // The growth compares every pair of buckets
+            let bucket = self.stats.bucket_duration;
+            if self.experiment.duration.is_none_or(|d| d / 10 < bucket || d / 10_000 > bucket) {
+                errors
+                    .push(anyhow!("[outcome] requires duration of 10 to 10,000 × bucket_duration"));
+            }
+        }
         let threshold_checks =
             match crate::thresholds::parse_thresholds(&self.thresholds, &self.traffic_groups) {
                 Ok(threshold_checks) => threshold_checks,

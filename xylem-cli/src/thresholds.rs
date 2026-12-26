@@ -11,14 +11,15 @@
 
 use crate::config::{ProfileConfig, ProtocolConfig};
 use crate::output::{
-    BreakdownPartStats, ConnectionAddr, DetailedExperimentResults, GlobalStats, GroupStats,
-    LatencyBreakdownStats, LatencyStats, SendLagStats, VerificationStats,
+    BacklogGrowth, BreakdownPartStats, ConnectionAddr, DetailedExperimentResults, GlobalStats,
+    GroupStats, LatencyBreakdownStats, LatencyStats, Outcome, SendLagStats, VerificationStats,
 };
 use anyhow::{bail, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use xylem_core::stats::TupleStatsCollector;
 use xylem_core::stats::{BreakdownClock, ErrorKindCounts, RequestCounts, LATE_SEND_THRESHOLD};
 use xylem_core::threading::LostConnections;
 use xylem_core::traffic_group::{PolicyConfig, TimestampSourceConfig, TrafficGroupConfig};
@@ -1320,6 +1321,224 @@ fn check_group_validity(
     outcome(Some(observed), Some(reason))
 }
 
+/// Student's t for a two-sided 95% interval, as (degrees of freedom, t)
+const T95: [(f64, f64); 14] = [
+    (1.0, 12.71),
+    (2.0, 4.303),
+    (3.0, 3.182),
+    (4.0, 2.776),
+    (5.0, 2.571),
+    (6.0, 2.447),
+    (7.0, 2.365),
+    (8.0, 2.306),
+    (9.0, 2.262),
+    (10.0, 2.228),
+    (12.0, 2.179),
+    (15.0, 2.131),
+    (20.0, 2.086),
+    (30.0, 2.042),
+];
+
+/// Minimum median as a share of the interval (ns), and Theil–Sen growth per arrival
+/// with its 95% interval.
+fn growth(
+    stats: &TupleStatsCollector,
+    id: usize,
+    start: u64,
+    end: u64,
+    offered: f64,
+) -> Option<(f64, BacklogGrowth)> {
+    let (first_send, drain) = stats.measurement_window_ns()?;
+    let epoch = stats.experiment_start_ns();
+    let width = stats.bucket_duration().as_nanos() as u64;
+    // The first rate accounts for a partial bucket. The last mean includes the drain.
+    let offset = start - epoch;
+    let partial = start != first_send && !offset.is_multiple_of(width);
+    let first = offset / width + u64::from(partial);
+    let stop = (end.min(drain - 1) - epoch) / width;
+    let seconds = stats.bucket_duration().as_secs_f64();
+    let mut entries = stats.entries().filter(|(k, _)| k.group_id == id).peekable();
+    let mut bins = Vec::new();
+    let mut shortest = u64::MAX;
+    for p in stats.time_series_by_group(id) {
+        let (mut n, mut replies, mut sum) = (0, 0, 0.0);
+        while let Some((_, e)) = entries.next_if(|(k, _)| k.time_bucket == p.time_bucket) {
+            let latency = e.all_latency();
+            if latency.count() > 0 {
+                n += latency.count();
+                replies += e.request_count;
+                sum += e.request_count as f64 * latency.mean() as f64;
+            }
+        }
+        if n > 0 && (first..stop).contains(&p.time_bucket) {
+            // With limited sampling, weight each connection by its reply count.
+            let mut mean = p.latency_mean_ns as f64;
+            if n != p.request_count {
+                mean = sum / replies as f64;
+            }
+            bins.push((p.time_bucket as f64 * seconds, p.throughput_rps * mean / 1e9));
+            shortest = shortest.min(p.latency_p50_ns);
+        }
+    }
+    if bins.len() < 3 || offered <= 0.0 {
+        return None;
+    }
+    let span = shortest as f64 / (end - start) as f64;
+    let mut slopes = Vec::new();
+    for (j, &(t, b)) in bins.iter().enumerate() {
+        for &(s, a) in &bins[..j] {
+            slopes.push((b - a) / (t - s));
+        }
+    }
+    slopes.sort_unstable_by(f64::total_cmp);
+    let slope = (slopes[slopes.len() / 2] + slopes[(slopes.len() - 1) / 2]) / 2.0;
+    // Neighbouring buckets depend on each other. Widen a straight line's interval by the
+    // lag-1 autocorrelation of what the slope leaves over, corrected for its bias in short series.
+    let n = bins.len() as f64;
+    let centered = |values: Vec<f64>| {
+        let mean = values.iter().sum::<f64>() / n;
+        values.into_iter().map(|v| v - mean).collect::<Vec<_>>()
+    };
+    let squares = |values: &[f64]| values.iter().map(|v| v * v).sum::<f64>();
+    let times = centered(bins.iter().map(|&(t, _)| t).collect());
+    let rest = centered(bins.iter().map(|&(t, b)| b - slope * t).collect());
+    let left = squares(&rest);
+    let mut lag = 0.0;
+    if left > 0.0 {
+        lag = rest.windows(2).map(|w| w[0] * w[1]).sum::<f64>() / left;
+    }
+    let lag = (lag + (1.0 + 4.0 * lag) / n).clamp(0.0, 0.95);
+    let widen = (1.0 + lag) / (1.0 - lag);
+    let freedom = (n * (1.0 - lag) / (1.0 + lag) - 2.0).max(1.0);
+    let t = T95.iter().rfind(|(df, _)| *df <= freedom)?.1;
+    let half = t * (left / (n - 2.0) * widen / squares(&times)).sqrt();
+    let share = |v: f64| v / offered;
+    let (low, high) = (share(slope - half), share(slope + half));
+    Some((
+        span,
+        BacklogGrowth {
+            group: id,
+            growth: share(slope),
+            low,
+            high,
+        },
+    ))
+}
+
+impl crate::config::OutcomeConfig {
+    pub fn classify(
+        &self,
+        r: &DetailedExperimentResults,
+        config: &ProfileConfig,
+        stats: &TupleStatsCollector,
+        silent: &[u64],
+    ) -> Outcome {
+        let req = &r.global.requests;
+        let groups = &r.traffic_groups;
+        let duration = r.experiment.measured_duration_secs;
+        let offered = |q: &RequestCounts| q.sent + q.unsent;
+        let policy = |id: usize| &config.traffic_groups[id].traffic_policy;
+        let open = groups.iter().filter(|g| !matches!(policy(g.id), PolicyConfig::ClosedLoop));
+        let replies = |id: usize| !matches!(config.protocol_configs[id], ProtocolConfig::Stream(_));
+        let series: Vec<_> = open
+            .clone()
+            .filter(|g| replies(g.id))
+            .map(|g| {
+                let (start, end) = stats.measurement_window_ns()?;
+                let rate = offered(&g.stats.requests) as f64 / duration;
+                growth(stats, g.id, start, end, rate)
+            })
+            .collect();
+        let backlog: Vec<_> = series.iter().flatten().map(|&(_, growth)| growth).collect();
+        let result = |name: &str, reason: &str, observed, limit| Outcome {
+            name: name.into(),
+            reason: reason.into(),
+            observed,
+            limit,
+            backlog_growth: backlog.clone(),
+        };
+        let hit = |name, reason, value, limit| result(name, reason, Some(value), Some(limit));
+        let busy = groups
+            .iter()
+            .filter(|g| offered(&g.stats.requests) >= 10 * g.connections as u64);
+        let verified = groups.iter().filter_map(|g| g.verification.as_ref());
+        let lost = groups.iter().filter_map(|g| g.lost_connections.as_ref());
+        let conns = groups.iter().flat_map(|g| &g.connection_addrs);
+        for (reason, count) in [
+            ("error replies", req.errors),
+            ("verification failures", verified.map(|v| v.failures).sum()),
+            ("lost connections", lost.map(|l| l.count).sum()),
+            ("failed requests", req.failed),
+            ("stalled connections", conns.filter(|c| c.stalled).count() as u64),
+            ("silent load connections", busy.map(|g| silent[g.id]).sum()),
+        ] {
+            if count > 0 {
+                return hit("fault", reason, count as f64, 0.0);
+            }
+        }
+        let share = |ns: u64| ns as f64 / 1e9 / duration;
+        for w in &r.worker_threads {
+            let idle = w.ntcp_counters.as_ref().and_then(|n| n.empty_poll_ns).map(share);
+            if let Some(idle) = idle.filter(|&x| x < self.min_idle_ratio) {
+                return hit("invalid", "client idle time", idle, self.min_idle_ratio);
+            }
+            if let Some(wait) = w.window_wait_ns.map(share).filter(|&v| v > self.max_cpu_wait_ratio)
+            {
+                return hit("invalid", "CPU wait", wait, self.max_cpu_wait_ratio);
+            }
+        }
+        for measured in &series {
+            let Some((span, _)) = *measured else {
+                return result("invalid", "backlog not measured", None, None);
+            };
+            let limit = self.max_request_window_ratio;
+            if span > limit {
+                return hit("invalid", "window too short", span, limit);
+            }
+        }
+        let low = backlog.iter().map(|b| b.low).fold(f64::NEG_INFINITY, f64::max);
+        if low > self.max_backlog_growth {
+            return hit("over", "backlog growth, lower end", low, self.max_backlog_growth);
+        }
+        if req.timed_out > 0 {
+            return hit("fault", "timed out requests", req.timed_out as f64, 0.0);
+        }
+        let mut late = 0.0_f64;
+        for g in open {
+            let workers = r.worker_threads.iter().filter(|w| g.threads.contains(&w.thread_id));
+            let cap: u64 = workers.clone().map(|w| w.cap_blocked_sends).sum();
+            if cap > 0 {
+                return hit("failed", "cap-blocked sends", cap as f64, 0.0);
+            }
+            let writes: u64 = workers.map(|w| w.write_blocked_sends).sum();
+            let q = &g.stats.requests;
+            let sent = q.sent as f64;
+            let total = offered(q) as f64;
+            let v = &config.validity;
+            let behind = q.late_sends as f64 / sent > v.max_late_send_ratio;
+            if writes > 0 && (behind || q.unsent as f64 / total > v.max_unsent_ratio) {
+                return hit("failed", "write-blocked sends", writes as f64, 0.0);
+            }
+            let ratio = g.stats.total_requests as f64 / total;
+            if replies(g.id) && ratio < self.min_throughput_ratio {
+                return hit("failed", "throughput", ratio, self.min_throughput_ratio);
+            }
+            late = late.max(q.late_sends.saturating_sub(writes) as f64 / sent);
+        }
+        if late > self.max_unblocked_late_ratio {
+            return hit("invalid", "unblocked late sends", late, self.max_unblocked_late_ratio);
+        }
+        if let Some(v) = r.validity.iter().find(|v| !v.ok) {
+            return result("invalid", v.reason.as_deref().unwrap(), v.observed, Some(v.limit));
+        }
+        let high = backlog.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max);
+        if high >= self.max_backlog_growth {
+            return hit("undecided", "backlog growth, upper end", high, self.max_backlog_growth);
+        }
+        result("good", "no issues detected", None, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1426,6 +1645,214 @@ file = "unused"
         }
         results.global.requests.sent = 110;
         results
+    }
+
+    #[test]
+    fn outcome_requires_records_ten_buckets_validity_and_fractions() {
+        let section = "[outcome]\nmax_backlog_growth = 0.001\n[stats]";
+        let bad = |stats| profile(&format!("{section}\n{stats}")).unwrap_err().to_string();
+        assert!(bad("bucket_duration = '100ms'").contains("include_records = true"));
+        assert!(bad("include_records = true\nbucket_duration = '101ms'").contains("10 to 10,000 ×"));
+        assert!(bad("include_records = true\nbucket_duration = '10us'").contains("10 to 10,000 ×"));
+        assert!(profile("[outcome]\n[stats]\ninclude_records = true")
+            .unwrap_err()
+            .to_string()
+            .contains("max_backlog_growth"));
+        let valid = "include_records = true\nbucket_duration = '100ms'";
+        assert!(bad(&format!("{valid}\n[validity]\nenabled = false")).contains("enabled = true"));
+        for ratio in ["nan", "97"] {
+            let text = format!("[outcome]\nmax_backlog_growth = {ratio}\n[stats]\n{valid}");
+            assert!(profile(&text).unwrap_err().to_string().contains("outcome.max_backlog_growth"));
+        }
+    }
+
+    const BUCKET: u64 = 500_000_000;
+
+    fn measured(
+        us: [u64; 10],
+        policy: SamplingPolicy,
+    ) -> (ProfileConfig, TupleStatsCollector, DetailedExperimentResults) {
+        use xylem_core::stats::{LatencyBreakdown, ReceivedAt};
+        let mut c = profile("").unwrap();
+        c.outcome = Some(toml::from_str("max_backlog_growth = 0.001").unwrap());
+        c.traffic_groups[0].connections_per_thread = 2;
+        c.experiment.duration = Some(Duration::from_secs(5));
+        c.stats.bucket_duration = Duration::from_nanos(BUCKET);
+        c.stats.include_records = true;
+        c.validate().unwrap();
+        let mut stats = TupleStatsCollector::with_start_time(policy, c.stats.bucket_duration, 0);
+        // The first bucket covers 250 ms. Catch up after a pause in the next nonempty bucket.
+        let mut due = 0;
+        for (k, micros) in us.into_iter().enumerate() {
+            due += if k == 0 { 50 } else { 100 };
+            if micros == 0 {
+                continue;
+            }
+            let ns = (k as u64 * BUCKET).max(BUCKET / 2);
+            let latency = Duration::from_micros(micros);
+            let split = LatencyBreakdown::user_space(latency);
+            let at = ReceivedAt { ns, drained: false };
+            for i in 0..std::mem::take(&mut due) {
+                stats.record_response_at(0, i % 2, 1, latency, &split, at);
+            }
+            if k == 0 {
+                stats.record_response_at(1, 0, 1, latency, &split, at);
+            }
+        }
+        stats.request_counts_mut(1).sent = 1;
+        stats.request_counts_mut(0).sent = 950;
+        stats.end_measurement(10 * BUCKET);
+        let at = ReceivedAt { ns: 11 * BUCKET, drained: true };
+        let latency = Duration::from_secs(2);
+        let split = LatencyBreakdown::user_space(latency);
+        for i in 0..due {
+            stats.record_response_at(0, i % 2, 1, latency, &split, at);
+        }
+        let mut r = DetailedExperimentResults::from_tuple_stats(
+            "run".into(),
+            None,
+            None,
+            "host".into(),
+            "xylem-echo".into(),
+            "tcp".into(),
+            Duration::from_secs(5),
+            &stats,
+            &c.traffic_groups,
+            true,
+        );
+        r.worker_threads = workers_with_close_timeouts(&[None, None]);
+        evaluate(&mut r, &c);
+        (c, stats, r)
+    }
+
+    #[test]
+    fn outcome_uses_growth_not_absolute_latency_or_one_pause() {
+        let mut pause = [50_000; 10];
+        pause[4] = 500_000;
+        let mut first = [120_000; 10];
+        first[0] = 50_000;
+        for (us, name) in [([50_000; 10], "good"), (pause, "undecided"), (first, "undecided")] {
+            let (c, stats, r) = measured(us, SamplingPolicy::Unlimited);
+            let outcome = c.outcome.as_ref().unwrap().classify(&r, &c, &stats, &[0, 0]);
+            assert_eq!(outcome.name, name, "{outcome:?}");
+            assert!(outcome.backlog_growth[0].growth.abs() < 1e-12, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn growth_inside_a_longer_run() {
+        let mut us = [1000; 10];
+        // Twice the rate at bucket 5, so 6.5 ms there gives 2.6 open requests.
+        us[2..7].copy_from_slice(&[10_000, 11_000, 0, 6500, 14_000]);
+        let (_, stats, _) = measured(us, SamplingPolicy::Unlimited);
+        let (span, share) = growth(&stats, 0, 2 * BUCKET, 7 * BUCKET, 100.).unwrap();
+        assert_eq!(span, 0.0026);
+        assert!((share.growth - 0.004).abs() < 1e-12);
+    }
+
+    #[test]
+    fn growth_interval_allows_for_dependent_buckets() {
+        let us = [50, 60, 75, 70, 65, 80, 90, 85, 80, 1].map(|ms| ms * 1000);
+        let (_, stats, _) = measured(us, SamplingPolicy::Unlimited);
+        let (_, b) = growth(&stats, 0, BUCKET / 2, 10 * BUCKET, 200.).unwrap();
+        // Worked out apart from this code, with the lag-1 autocorrelation of 0.139
+        for (value, expected) in [(b.growth, 0.0075), (b.low, 0.001369641), (b.high, 0.013630359)] {
+            assert!((value - expected).abs() < 1e-8, "{b:?}");
+        }
+    }
+
+    #[test]
+    fn outcome_first_match_wins_across_threads() {
+        let mut us = std::array::from_fn(|k| 120_000 + k as u64 * 2000);
+        us[9] = 1; // The last bucket would make the window look long enough.
+        let (c, stats, mut r) = measured(us, SamplingPolicy::Unlimited);
+        let mut limits = c.outcome.clone().unwrap();
+        let judge = |limits: &crate::config::OutcomeConfig, r: &DetailedExperimentResults| {
+            limits.classify(r, &c, &stats, &[0, 0])
+        };
+        r.global.requests.errors = 1;
+        r.worker_threads[1].window_wait_ns = Some(50_000_000);
+        r.global.requests.timed_out = 1;
+        r.worker_threads[0].cap_blocked_sends = 1;
+        r.traffic_groups[0].stats.requests.late_sends = 9;
+        assert_eq!(judge(&limits, &r).reason, "error replies");
+        r.global.requests.errors = 0;
+        assert_eq!(judge(&limits, &r).reason, "CPU wait");
+        r.worker_threads[1].window_wait_ns = None;
+        let counters = xylem_transport::NtcpCounters::default;
+        r.worker_threads[0].ntcp_counters = Some((counters(), counters()).into());
+        assert_eq!(judge(&limits, &r).reason, "client idle time");
+        r.worker_threads[0].ntcp_counters = None;
+        assert_eq!(judge(&limits, &r).reason, "window too short");
+        limits.max_request_window_ratio = 0.2;
+        // 200 replies/s × 2 ms more per 500 ms = 0.8 more open/s, or 0.4% of 200/s.
+        let over = judge(&limits, &r);
+        assert_eq!(over.name, "over");
+        assert!((over.observed.unwrap() - 0.004).abs() < 1e-9);
+        assert!((over.backlog_growth[0].growth - 0.004).abs() < 1e-12);
+        assert_eq!(over.limit, Some(0.001));
+        limits.max_backlog_growth = 0.03;
+        assert_eq!(judge(&limits, &r).reason, "timed out requests");
+        r.global.requests.timed_out = 0;
+        assert_eq!(judge(&limits, &r).reason, "cap-blocked sends");
+        r.worker_threads[0].cap_blocked_sends = 0;
+        assert_eq!(judge(&limits, &r).reason, "unblocked late sends");
+        r.worker_threads[1].write_blocked_sends = 6; // Only the closed loop uses thread 1.
+        assert_eq!(judge(&limits, &r).reason, "unblocked late sends");
+        r.worker_threads[0].write_blocked_sends = 6;
+        assert_eq!(judge(&limits, &r).name, "good");
+        r.traffic_groups[0].stats.requests.late_sends = 10;
+        evaluate(&mut r, &c);
+        assert_eq!(judge(&limits, &r).reason, "write-blocked sends");
+        r.traffic_groups[0].stats.requests.late_sends = 0;
+        r.worker_threads[0].write_blocked_sends = 0;
+        r.traffic_groups[0].stats.requests.sent = 998;
+        r.traffic_groups[0].stats.requests.unsent = 2;
+        evaluate(&mut r, &c);
+        r.traffic_groups[0].stats.total_requests = 969;
+        assert_eq!(judge(&limits, &r).reason, "throughput");
+        r.traffic_groups[0].stats.total_requests = 970;
+        let invalid = r.validity.iter().find(|v| !v.ok).unwrap();
+        assert_eq!(judge(&limits, &r).reason, *invalid.reason.as_ref().unwrap());
+    }
+
+    #[test]
+    fn outcome_needs_sampled_buckets_and_counts_in_window_completions() {
+        let (mut c, stats, mut r) = measured([1000; 10], SamplingPolicy::None);
+        let limits = c.outcome.as_ref().unwrap();
+        let o = limits.classify(&r, &c, &stats, &[0, 0]);
+        assert_eq!(o.name, "invalid");
+        assert_eq!(o.reason, "backlog not measured");
+        assert_eq!((o.observed, o.limit), (None, None));
+        c.protocol_configs[0] = ProtocolConfig::Stream(Default::default());
+        r.traffic_groups[0].stats.total_requests = 0;
+        assert_eq!(limits.classify(&r, &c, &stats, &[0, 0]).name, "good");
+        for (start, name) in [(3, "good"), (7, "failed")] {
+            let mut us = [1000; 10];
+            us[start..start + 3].fill(0);
+            let (c, stats, r) = measured(us, SamplingPolicy::Unlimited);
+            let o = c.outcome.as_ref().unwrap().classify(&r, &c, &stats, &[0, 0]);
+            assert_eq!(o.name, name);
+            if start == 7 {
+                assert_eq!(o.reason, "throughput");
+            }
+        }
+    }
+
+    #[test]
+    fn silent_connections_need_ten_offers_per_load_connection() {
+        let (c, stats, mut r) = measured([1000; 10], SamplingPolicy::Unlimited);
+        let limits = c.outcome.as_ref().unwrap();
+        r.traffic_groups[0].stats.requests.sent = 19;
+        r.traffic_groups[0].stats.total_requests = 19;
+        assert_eq!(limits.classify(&r, &c, &stats, &[1, 0]).name, "good");
+        r.traffic_groups[0].stats.requests.unsent = 1;
+        let fault = limits.classify(&r, &c, &stats, &[1, 0]);
+        assert_eq!(fault.reason, "silent load connections");
+        assert_eq!(fault.observed, Some(1.));
+        r.traffic_groups[0].stats.requests = RequestCounts::default();
+        let nothing = limits.classify(&r, &c, &stats, &[0, 0]);
+        assert_eq!(nothing.reason, "backlog not measured");
     }
 
     #[test]

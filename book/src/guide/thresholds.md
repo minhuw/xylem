@@ -7,7 +7,7 @@ two things against the final results:
   the run is *invalid*: its statistics describe some other load.
 - **Thresholds** check the default timeout limits and the expressions in `[thresholds]`.
 
-The outcome is the run's *verdict*: in the results file, the console summary,
+The run's *verdict* appears in the results file, the console summary,
 the HTML report, and the exit status.
 
 ```toml
@@ -49,6 +49,25 @@ file = "results.json"
 max_unsent_ratio = 0.001        # the defaults
 max_late_send_ratio = 0.01
 ```
+
+## Run outcome
+
+Set `max_backlog_growth` in `[outcome]` (required, e.g. `0.01` for 1%), `[stats] include_records = true`, `validity.enabled = true` and a duration of 10 to 10,000 buckets.
+The first match across all groups and threads gives the [outcome](./output-formats.md#run-outcome). The verdict and exit status stay independent.
+
+1. **fault** — an error reply, verification mismatch, lost connection, failed request, stall or load connection that expected replies but received no bytes in the window when its group offered at least ten requests per load connection on average.
+2. **invalid** — a thread spent less than `min_idle_ratio` (0.05) of the window in empty polls where measured, or more than `max_cpu_wait_ratio` (0.01) waiting for a CPU. On ntcp’s TUN backend empty poll time says nothing about saturation. Set `min_idle_ratio = 0` to disable that check.
+3. **invalid** — an open loop expecting replies has fewer than three sampled buckets (`backlog not measured`) or its smallest bucket median exceeds `max_request_window_ratio` (0.02) of the window (`window too short`). The 2% default flags long, steady requests before the throughput check can fail because replies in the drain don’t count.
+4. **over** — the whole 95% interval of an open loop's backlog growth lies above `max_backlog_growth`.
+5. **fault** — requests remained after the drain or expired on UDP.
+6. **failed** — an open-loop group hit its cap, its threads saw blocked writes while late or unsent shares exceeded `[validity]` limits, or it expected replies and completed less than `min_throughput_ratio` (0.97) of its offered requests in the window.
+7. **invalid** — an open-loop group’s approximate share of unblocked late sends (subtract its threads’ write-blocked sends from late sends, floor at zero and divide by sends) exceeds `max_unblocked_late_ratio` (0.005), or another validity check failed.
+8. **undecided** — the interval's upper end reaches `max_backlog_growth`. A longer run narrows the interval.
+9. **good** — none of the above.
+
+Steps 3 and 4 omit the last bucket, which includes drain latencies, and buckets without latency samples. Little’s law estimates open requests as replies per second times mean latency in seconds from the intended send time, weighted by replies across connections.
+Backlog growth is the median change in open requests per second across all pairs of remaining bucket starts (Theil–Sen), divided by the group’s offered rate (sent plus unsent per measured second).
+Its interval is that of a straight line's slope, widened by the autocorrelation of neighbouring buckets. It is approximate: in simulated 30-bucket runs it held the true growth in about 9 of 10.
 
 ## Exit status
 

@@ -41,6 +41,7 @@ The configuration is divided into several sections:
 - **[Transport Configuration](./configuration/transport.md)** - Configure network transport options
 - **[Protocol Selection](./configuration/protocol.md)** - Protocol-specific settings
 - **[Thresholds and Validity](./thresholds.md)** - `[thresholds]` and `[validity]`: pass/fail limits on the results, checks that the run applied its load, and the exit status
+- **[Run outcome](./thresholds.md#run-outcome)** - `[outcome]` reports how the run ended and which measurement decided it
 
 ## Basic Example
 

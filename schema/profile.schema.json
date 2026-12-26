@@ -18,6 +18,17 @@
         }
       ]
     },
+    "outcome": {
+      "description": "Report how the run ended, independently of the verdict",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OutcomeConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "output": {
       "$ref": "#/$defs/OutputConfig"
     },
@@ -612,6 +623,51 @@
           "type": "string",
           "const": "abort"
         }
+      ]
+    },
+    "OutcomeConfig": {
+      "description": "Run outcome limits, all fractions from 0 to 1. Requires records, 10 to 10,000 buckets and validity checks.",
+      "type": "object",
+      "properties": {
+        "max_backlog_growth": {
+          "description": "Largest growth in open requests per second as a share of the offered rate",
+          "type": "number",
+          "format": "double"
+        },
+        "max_cpu_wait_ratio": {
+          "description": "Largest share of the window a thread may spend waiting for a CPU",
+          "type": "number",
+          "format": "double",
+          "default": 0.01
+        },
+        "max_request_window_ratio": {
+          "description": "Largest share of the window the smallest bucket median may span",
+          "type": "number",
+          "format": "double",
+          "default": 0.02
+        },
+        "max_unblocked_late_ratio": {
+          "description": "Largest estimated share of sends that went out late without blocking",
+          "type": "number",
+          "format": "double",
+          "default": 0.005
+        },
+        "min_idle_ratio": {
+          "description": "Least share of the window a thread must spend in empty polls where measured",
+          "type": "number",
+          "format": "double",
+          "default": 0.05
+        },
+        "min_throughput_ratio": {
+          "description": "Least share of offered requests the group must complete inside the window",
+          "type": "number",
+          "format": "double",
+          "default": 0.97
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max_backlog_growth"
       ]
     },
     "OutputConfig": {

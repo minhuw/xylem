@@ -14,6 +14,7 @@ A complete Xylem configuration file contains the following sections:
 [request_dump]     # Optional request CSV dump settings
 [thresholds]       # Optional pass/fail limits on the results
 [validity]         # Optional checks that the run applied its load
+[outcome]          # Optional run classification
 ```
 
 Every section, and every table inside one, rejects unknown keys, except that
@@ -575,6 +576,16 @@ skip = []
   `"kernel_split"`, `"verification"`, `"stalled_connections"`, default empty)
 
 Other `[validity]` keys are rejected.
+
+## Run outcome
+
+`[outcome]` enables the [run outcome](../guide/thresholds.md#run-outcome). All six values are finite fractions from 0 to 1 inclusive.
+
+- `max_backlog_growth` (required) limits backlog growth relative to the offered rate.
+- `min_idle_ratio` (default 0.05) and `max_cpu_wait_ratio` (default 0.01) bound time in empty polls and time waiting for a CPU.
+- `max_request_window_ratio` (default 0.02) limits the smallest bucket median as a share of the window.
+- `min_throughput_ratio` (default 0.97) sets the minimum share of offered requests answered in the window.
+- `max_unblocked_late_ratio` (default 0.005) limits the estimated share of sends that were late without blocking.
 
 ## Request Dump
 

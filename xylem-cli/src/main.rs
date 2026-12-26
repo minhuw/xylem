@@ -617,10 +617,17 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
 
         // Calculate total connections for worker config, including those a
         // protocol opens for its own use (Protocol::connection_roles)
-        let opened = |group_id: &usize, load: usize| {
-            protocols.get(group_id).map_or(load, |protocol| {
-                xylem_core::threading::Protocol::connection_roles(protocol, load).len()
-            })
+        let mut expects_reply = Vec::new();
+        let mut opened = |group_id: &usize, load: usize| {
+            let protocol = &protocols[group_id];
+            let roles = xylem_common::Protocol::connection_roles(protocol, load);
+            if config_for_worker.outcome.is_some() {
+                let stream =
+                    matches!(protocol, xylem_cli::multi_protocol::MultiProtocol::Stream(_));
+                use xylem_common::ConnectionRole::Load;
+                expects_reply.extend(roles.iter().map(|&r| !stream && r == Load));
+            }
+            roles.len()
         };
         // For Unix transport, groups_config is empty - we'll compute from groups_for_thread instead
         let (total_conn_count, default_target): (usize, std::net::SocketAddr) = if is_unix_transport
@@ -1092,7 +1099,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             worker_thread.nic_rx_drops = diag.nic_rx_drops;
             worker_thread.window_run_ns = diag.window_schedstat.map(|s| s.run_ns);
             worker_thread.window_wait_ns = diag.window_schedstat.map(|s| s.wait_ns);
-            ((stats, report), worker_thread)
+            ((stats, (report, expects_reply)), worker_thread)
         })
     };
     // Each thread's work, recording the failure of a thread that failed
@@ -1173,7 +1180,12 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         usize,
         xylem_common::VerificationReport,
     > = std::collections::BTreeMap::new();
-    for (calibration, addrs, verification) in reports {
+    let mut silent = vec![0; config.traffic_groups.len()];
+    for ((calibration, addrs, verification), expects_reply) in reports {
+        for (expected, conn) in expects_reply.into_iter().zip(&addrs.1) {
+            let bytes = conn.window_bytes.expect("completed measurement window");
+            silent[conn.group_id] += u64::from(expected && bytes.received == 0);
+        }
         if let Some(calibration) = calibration {
             calibrations.push(calibration);
         }
@@ -1247,6 +1259,10 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     worker_threads.sort_by_key(|thread| thread.thread_id);
     detailed_results.worker_threads = worker_threads;
     let verdict = thresholds::evaluate(&mut detailed_results, &config);
+    if let Some(limits) = &config.outcome {
+        detailed_results.outcome =
+            Some(limits.classify(&detailed_results, &config, &stats, &silent));
+    }
 
     tracing::debug!(
         "Output format: {:?}, path: {}",
