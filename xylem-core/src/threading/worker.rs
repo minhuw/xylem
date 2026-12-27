@@ -33,6 +33,10 @@ use xylem_transport::{
     Closer, ConnectionGroup, NicCount, NicRxDrops, NtcpCounters, RdmaCounters, TransportFactory,
 };
 
+/// Set in a scan load's shared `deadline` once the controller stops the load;
+/// the other bits then hold the last bucket (see `Worker::enter_scan_bucket`)
+pub const SCAN_STOP: u64 = 1 << 63;
+
 /// One completed bucket of a scan. HDR with two significant digits uses
 /// integer indexing and at most 7424 counters for the full nanosecond range.
 pub struct ScanBucket {
@@ -47,7 +51,7 @@ impl Default for ScanBucket {
     }
 }
 
-type Publish = Box<dyn Fn(u64, usize, ScanBucket) -> bool + Send>;
+type Publish = Box<dyn Fn(usize, ScanBucket) -> bool + Send>;
 
 pub fn unix_time_us() -> Option<u64> {
     SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_micros().try_into().ok()
@@ -504,6 +508,7 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     publish: Option<(u64, Publish)>,
     live: Option<ScanBucket>,
     next_bucket: u64,
+    scan_end_ns: u64,
 }
 
 impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
@@ -647,6 +652,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             publish: None,
             live: None,
             next_bucket: u64::MAX,
+            scan_end_ns: u64::MAX,
         }
     }
 
@@ -745,7 +751,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     }
 
     /// Prepare the recorder after warmup, then wait for all owners before
-    /// setting the shared measurement epoch and deadline.
+    /// setting the shared measurement epoch.
     pub fn set_warmup_preparation(&mut self, ticket: Option<PreloadTicket>) {
         self.warmup_preparation = ticket;
     }
@@ -1025,27 +1031,35 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         #[cfg(target_os = "linux")]
         let schedstat_start = read_thread_schedstat()?;
 
-        let end_ns = if self.unbounded_duration {
+        let mut end_ns = if self.publish.is_some() {
+            self.scan_end_ns = measure_start_ns;
+            self.advance_scan(measure_start_ns)?;
+            self.scan_end_ns
+        } else if self.unbounded_duration {
             u64::MAX
         } else {
             let duration_ns = self.config.duration.as_nanos().min(u64::MAX as u128) as u64;
             measure_start_ns.saturating_add(duration_ns)
         };
 
-        // Only the first worker arms the window. The controller can move its end.
-        let _ = self.deadline.compare_exchange(0, end_ns, Ordering::Relaxed, Ordering::Relaxed);
-        let mut end_ns;
         let mut stopped_early = false;
         let loop_result = loop {
             let now_ns = timing::time_ns();
 
             // Check if duration exceeded or all protocols completed their work quota
-            end_ns = self.deadline.load(Ordering::Relaxed);
-            if now_ns >= end_ns {
-                break Ok(());
-            }
             if self.aborted() {
                 break Ok(());
+            }
+            if now_ns >= end_ns {
+                if let Err(error) = self.advance_scan(now_ns) {
+                    break Err(error);
+                }
+                if self.publish.is_some() {
+                    end_ns = self.scan_end_ns;
+                }
+                if now_ns >= end_ns {
+                    break Ok(());
+                }
             }
             if self.all_protocols_done() {
                 stopped_early = true;
@@ -1128,6 +1142,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.publish_until(actual_end_ns)?;
         self.live = None;
         self.next_bucket = u64::MAX;
+        self.scan_end_ns = u64::MAX;
         self.ntcp_window = ntcp_start.zip(self.pool.ntcp_counters());
         self.rdma_window =
             rdma_start.zip(self.pool.rdma_counters()).map(|(start, end)| RdmaCounters {
@@ -1173,12 +1188,42 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.live = Some(ScanBucket::default());
     }
 
+    /// Publish every scan bucket finished by `now_ns` and enter the next one:
+    /// a reply counts in the bucket in which the pass that reads it began.
+    /// `scan_end_ns` stays in the past once the load's last bucket is over, and
+    /// is never reached outside a scan.
+    fn advance_scan(&mut self, now_ns: u64) -> Result<()> {
+        while now_ns >= self.scan_end_ns {
+            self.publish_until(self.scan_end_ns)?;
+            let width = self.publish.as_ref().unwrap().0;
+            let done = (self.scan_end_ns - self.send_lag.measure_start_ns) / width;
+            if !self.enter_scan_bucket(done + 1, self.config.duration.as_nanos() as u64 / width) {
+                break;
+            }
+            self.scan_end_ns += width;
+        }
+        Ok(())
+    }
+
+    /// Whether this worker may measure bucket `bucket`, counted from 1. Until
+    /// the controller stops the load, `deadline` is the highest bucket that
+    /// any worker has entered, so the stop can't fall before it; from then on
+    /// it is the last bucket, which every worker measures to its end.
+    fn enter_scan_bucket(&self, bucket: u64, cap: u64) -> bool {
+        let entered =
+            |seen: u64| (bucket <= cap && seen & SCAN_STOP == 0).then_some(seen.max(bucket));
+        match self.deadline.try_update(Ordering::AcqRel, Ordering::Acquire, entered) {
+            Ok(_) => true,
+            Err(seen) => seen & SCAN_STOP != 0 && bucket <= seen & !SCAN_STOP,
+        }
+    }
+
     fn publish_until(&mut self, now: u64) -> Result<()> {
         while now >= self.next_bucket {
             let (width, send) = self.publish.as_ref().unwrap();
             let epoch = self.send_lag.measure_start_ns;
             let bucket = std::mem::take(self.live.as_mut().unwrap());
-            if !send(epoch, ((self.next_bucket - epoch) / width) as usize, bucket) {
+            if !send(((self.next_bucket - epoch) / width) as usize, bucket) {
                 return Err(crate::Error::Other("Scan controller stopped".into()));
             }
             self.next_bucket += width;
@@ -2007,7 +2052,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         // Samples of responses that came before their TX timestamps: those
         // whose stamps just arrived, and those that waited long enough
         let now_ns = timing::time_ns();
-        self.publish_until(now_ns)?;
+        self.advance_scan(now_ns)?;
         self.pool.expire_deferred_at(now_ns);
         self.record_deferred();
         self.finish_draining_for_reconnect()?;
@@ -3629,46 +3674,147 @@ mod tests {
     }
 
     #[test]
+    fn scan_workers_share_a_window_even_when_the_stop_arrives_late() {
+        use crate::threading::{CpuPinning, ThreadingRuntime};
+        use std::sync::mpsc;
+
+        for trigger_bucket in [7usize, 12] {
+            let (tx, rx) = mpsc::channel::<(usize, Arc<AtomicU64>)>();
+            let controller = std::thread::spawn(move || {
+                let (_, d) = rx.iter().find(|&(k, _)| k >= trigger_bucket).unwrap();
+                let (min, cap) = (4u64, 12u64);
+                let prev = d
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                        Some(c.max(min).min(cap) | SCAN_STOP)
+                    })
+                    .unwrap();
+                let chosen = (prev & !SCAN_STOP).max(min).min(cap);
+                for _ in rx {}
+                chosen
+            });
+            let runtime = ThreadingRuntime::with_thread_ids(vec![0, 1], CpuPinning::None);
+            let width = Duration::from_millis(10);
+            let cap = Duration::from_millis(120);
+            let measured = runtime
+                .run_workers_with_preparation(false, move |_, start, _| {
+                    let factory = FakeFactory::default();
+                    let mut worker =
+                        fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+                    worker.protocols.get_mut(&0).unwrap().limit = Some(0);
+                    let d = start.deadline();
+                    let tx = tx.clone();
+                    worker.stream_buckets(
+                        width,
+                        cap,
+                        Box::new(move |k, _| {
+                            let _ = tx.send((k, d.clone()));
+                            true
+                        }),
+                    );
+                    worker.run_with_start(start)?;
+                    Ok(worker.stats.measurement_end_ns().unwrap()
+                        - worker.stats.experiment_start_ns())
+                })
+                .unwrap();
+            let buckets = controller.join().unwrap();
+            assert!((trigger_bucket as u64..=12).contains(&buckets), "{buckets}");
+            let chosen_ns = buckets * width.as_nanos() as u64;
+            assert_eq!(measured, vec![chosen_ns, chosen_ns]);
+        }
+    }
+
+    #[test]
+    fn a_reply_after_a_long_stall_counts_in_the_scan_bucket_it_came_in() {
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+        let width = Duration::from_millis(10);
+        let buckets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = buckets.clone();
+        let publish = move |k, bucket: ScanBucket| {
+            sink.lock().unwrap().push((k, bucket.histogram.len()));
+            true
+        };
+        worker.stream_buckets(width, 5 * width, Box::new(publish));
+        let start = timing::time_ns();
+        worker.send_lag.start(start, Some(5 * width));
+        worker.next_bucket = start + width.as_nanos() as u64;
+        worker.scan_end_ns = start;
+        worker.advance_scan(start).unwrap();
+        worker.send_requests().unwrap();
+        factory.0.lock().unwrap().responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
+        // Off the CPU from the first bucket until the fourth
+        timing::test_clock::advance(Duration::from_millis(35));
+        worker.process_responses(Duration::ZERO).unwrap();
+        // It entered the fourth, and a worker that is behind doesn't undo that
+        assert_eq!(worker.deadline.load(Ordering::Acquire), 4);
+        assert!(worker.enter_scan_bucket(2, 5));
+        assert_eq!(worker.deadline.load(Ordering::Acquire), 4);
+        worker.advance_scan(start + 5 * width.as_nanos() as u64).unwrap();
+        assert_eq!(*buckets.lock().unwrap(), [(1, 0), (2, 0), (3, 0), (4, 1), (5, 0)]);
+    }
+
+    #[test]
     fn prepared_workers_share_the_post_warmup_epoch_and_exclude_setup_replies() {
         use crate::threading::{CpuPinning, ThreadingRuntime};
         let duration = Duration::from_millis(40);
+        // Scripted setup/preload/warmup accounting uses TestClock so OS stalls
+        // cannot end warmup before the queued replies are processed.
+        for (preload, expected) in [(2, 1), (0, 2)] {
+            let runtime = ThreadingRuntime::new(1);
+            let mut results = runtime
+                .run_workers_with_preparation(true, move |_, start, ticket| {
+                    let _clock = timing::test_clock::TestClock::start();
+                    let factory = FakeFactory::default();
+                    // Setup, optional preload, timed warmup success(es), one
+                    // error; the next request stays pending across the boundary.
+                    for n in 0..4u64 {
+                        factory.0.lock().unwrap().responses.push_back(Ok(n.to_le_bytes().to_vec()));
+                    }
+                    let mut worker =
+                        fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+                    let protocol = worker.protocols.get_mut(&0).unwrap();
+                    protocol.setup = 1;
+                    protocol.report_setup = true;
+                    protocol.preload = preload;
+                    protocol.errors.insert(3, "warmup-error");
+                    worker.config.duration = duration;
+                    worker.set_warmup(Duration::from_millis(25));
+                    worker.set_warmup_preparation(ticket);
+                    worker.stats = TupleStatsCollector::new(SamplingPolicy::Unlimited, duration);
+                    worker.stats.set_keep_records(false);
+                    worker.stats.register_group_policy(0, SamplingPolicy::Unlimited);
+                    assert!(worker.stats.use_ordered_samples(0, 4096));
+                    worker.run_with_start(start)?;
+                    Ok((worker.warmup_responses, worker.stats.request_counts_global()))
+                })
+                .unwrap();
+            let (warmup_responses, counts) = results.pop().unwrap();
+            assert_eq!(warmup_responses, expected, "preload={preload}");
+            assert_eq!(counts, Default::default(), "preload={preload}");
+        }
+        // Workers that finish warmup at different times still start measuring
+        // at the same post-warmup rendezvous epoch.
         let runtime = ThreadingRuntime::with_thread_ids(vec![0, 3], CpuPinning::None);
-        let results = runtime
+        let epochs = runtime
             .run_workers_with_preparation(true, move |id, start, ticket| {
                 let factory = FakeFactory::default();
-                // One preload, one real timed warmup success, one error. The
-                // fourth warmup request remains outstanding through the boundary.
-                for n in 0..4u64 {
-                    factory.0.lock().unwrap().responses.push_back(Ok(n.to_le_bytes().to_vec()));
-                }
                 let mut worker =
                     fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
                 let protocol = worker.protocols.get_mut(&0).unwrap();
-                protocol.setup = 1;
-                protocol.report_setup = true;
                 protocol.preload = if id == 0 { 2 } else { 0 };
-                protocol.errors.insert(3, "warmup-error");
-                worker.config.duration = duration;
-                worker.set_warmup(Duration::from_millis(25));
+                protocol.limit = Some(protocol.preload);
+                for n in 0..protocol.preload {
+                    factory.0.lock().unwrap().responses.push_back(Ok(n.to_le_bytes().to_vec()));
+                }
+                worker.config.duration = Duration::from_millis(5);
+                worker.set_warmup(Duration::from_millis(if id == 0 { 1 } else { 15 }));
                 worker.set_warmup_preparation(ticket);
-                worker.stats = TupleStatsCollector::new(SamplingPolicy::Unlimited, duration);
-                worker.stats.set_keep_records(false);
-                worker.stats.register_group_policy(0, SamplingPolicy::Unlimited);
-                assert!(worker.stats.use_ordered_samples(0, 4096));
                 worker.run_with_start(start)?;
-                Ok((
-                    worker.stats.experiment_start_ns(),
-                    worker.warmup_responses,
-                    worker.stats.request_counts_global(),
-                ))
+                Ok(worker.stats.experiment_start_ns())
             })
             .unwrap();
-        assert_eq!(results[0].0, results[1].0);
-        assert_eq!(results[0].1, 1);
-        assert_eq!(results[1].1, 2);
-        for (_, _, counts) in results {
-            assert_eq!(counts, Default::default());
-        }
+        assert_eq!(epochs[0], epochs[1]);
     }
 
     /// A worker keeps polling its transport between the rendezvous after

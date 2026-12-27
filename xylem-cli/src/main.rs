@@ -12,7 +12,7 @@ use std::time::Duration;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use xylem_cli::scan::{Block, Look, Search};
 use xylem_core::stats::{SamplingPolicy, TupleStatsCollector};
-use xylem_core::threading::worker::{unix_time_us, ScanBucket};
+use xylem_core::threading::worker::{unix_time_us, ScanBucket, SCAN_STOP};
 use xylem_core::threading::{
     CpuPinning, FailureSource, IdleHoldBarrier, LostConnections, MeasurementHook, StartTicket,
     ThreadingRuntime, Worker, WorkerConfig, WorkerFailure,
@@ -221,7 +221,7 @@ type ScanWorker<'a> = (
 );
 type Next = (StartTicket, PolicyConfig, Option<u64>, Option<Duration>);
 enum Event {
-    Bucket(u64, usize, Arc<AtomicU64>, ScanBucket),
+    Bucket(usize, Arc<AtomicU64>, ScanBucket),
     Done(Box<LoadReport>),
 }
 type LoadReport = (WorkerResult, bool, RunAbort, mpsc::Sender<Next>, Option<u64>, Option<u64>);
@@ -299,12 +299,12 @@ fn run_scan(
         let mut chosen = None;
         while reports.len() < count {
             let event = rx.recv()?;
-            let (epoch, k, deadline, bucket) = match event {
+            let (k, deadline, bucket) = match event {
                 Event::Done(r) => {
                     reports.push(*r);
                     continue;
                 }
-                Event::Bucket(epoch, k, d, b) => (epoch, k, d, b),
+                Event::Bucket(k, d, b) => (k, d, b),
             };
             if chosen.is_some() || k > end {
                 continue;
@@ -325,10 +325,14 @@ fn run_scan(
                 && due
                 && look.decide(&bins[..k], &blocks[..=b], config, probe, first, k == end)
             {
-                let stop = (xylem_core::timing::time_ns() + 100_000_000 - epoch).div_ceil(tick);
-                let buckets = stop.min(end as u64);
-                chosen = Some(Duration::from_nanos(buckets * tick));
-                deadline.fetch_min(epoch + buckets * tick, Ordering::Relaxed);
+                // At least one bucket more, and none before the last that a worker has entered
+                let last = |seen: u64| (seen & !SCAN_STOP).max(k as u64 + 1).min(end as u64);
+                let seen = deadline
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |seen| {
+                        Some(last(seen) | SCAN_STOP)
+                    })
+                    .unwrap();
+                chosen = Some(Duration::from_nanos(last(seen) * tick));
             }
         }
         let number = loads.len() + 1;
@@ -977,7 +981,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 if let Some(duration) = cap {
                     let d = ticket.deadline();
                     let tx = scan.unwrap().0.clone();
-                    let publish = move |t, k, b| tx.send(Event::Bucket(t, k, d.clone(), b)).is_ok();
+                    let publish = move |k, b| tx.send(Event::Bucket(k, d.clone(), b)).is_ok();
                     let width = worker.stats().bucket_duration();
                     worker.stream_buckets(width, duration, Box::new(publish));
                 }
@@ -1880,8 +1884,9 @@ mod tests {
         }))
         .unwrap();
         let (tx, rx) = mpsc::channel();
+        let deadline = Arc::new(AtomicU64::new(12));
         for k in [1, 1, 2, 2, 3, 3] {
-            tx.send(Event::Bucket(1, k, Arc::default(), ScanBucket::default())).unwrap();
+            tx.send(Event::Bucket(k, deadline.clone(), ScanBucket::default())).unwrap();
         }
         for (id, length) in [(0, 12_000_000), (1, 13_000_000)] {
             let mut stats = TupleStatsCollector::new(Default::default(), Duration::from_millis(1));

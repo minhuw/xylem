@@ -142,7 +142,9 @@ pub struct StartTicket {
 }
 
 impl StartTicket {
-    /// The measurement deadline shared by all owners of this load.
+    /// What the threads of a scan's load share about its end: the highest
+    /// bucket that one of them entered, or the last one once the controller
+    /// stopped the load (see [`worker::SCAN_STOP`]). Unused in other runs.
     pub fn deadline(&self) -> Arc<AtomicU64> {
         self.gate.as_ref().unwrap().deadline.clone()
     }
