@@ -118,7 +118,7 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
     };
     let index = read("echo.run.json")["scan"].take();
     let mut results = Vec::new();
-    let mut bytes = 0;
+    let (mut bytes, mut requests) = (0, 0);
     for (i, entry) in index["loads"].as_array().unwrap().iter().enumerate() {
         let file = format!("echo.run.load-{:02}.json", i + 1);
         assert_eq!(entry["file"], file);
@@ -143,11 +143,13 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
         assert!(r["verdict"].is_string());
         for conn in r["traffic_groups"][0]["connection_addrs"].as_array().unwrap() {
             bytes += conn["bytes_sent"].as_u64().unwrap();
+            requests += conn["requests_sent"].as_u64().unwrap();
         }
         results.push(r);
     }
     if mode == "echo" {
-        assert_eq!(bytes, u64::from(counts.iter().sum::<u32>()) * 16);
+        assert_eq!(requests, u64::from(counts.iter().sum::<u32>()));
+        assert_eq!(bytes, requests * 16);
     }
     (index, results)
 }
@@ -179,6 +181,7 @@ fn each_window_accounts_for_its_own_requests() {
             let window = c["window_bytes_sent"].as_u64().unwrap();
             let bytes = c["bytes_sent"].as_u64().unwrap();
             assert_eq!(c["bytes_received"], bytes);
+            assert_eq!(c["requests_sent"], bytes / 16);
             assert!(bytes > window);
             measured += window / 16;
             warmup += (bytes - window) / 16;

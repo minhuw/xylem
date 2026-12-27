@@ -3406,6 +3406,7 @@ mod tests {
             assert_eq!(worker.send_requests().unwrap(), 1);
             assert_eq!(worker.send_requests().unwrap(), 0);
             assert_eq!(worker.stats.request_counts_global().sent, 0);
+            assert_eq!(worker.connection_reports()[0].requests_sent, 0);
             for (limit, stamp) in [(Some(3), stamps[1]), (None, stamps[2])] {
                 {
                     let mut io = factory.0.lock().unwrap();
@@ -3417,6 +3418,10 @@ mod tests {
                 assert_eq!(worker.send_requests().unwrap(), 0);
                 assert_eq!(worker.protocols.at(0).next_id, 1);
                 assert_eq!(worker.stats.request_counts_global().sent, u64::from(limit.is_none()));
+                assert_eq!(
+                    worker.connection_reports()[0].requests_sent,
+                    u64::from(limit.is_none())
+                );
             }
             {
                 let mut io = factory.0.lock().unwrap();
@@ -3431,6 +3436,7 @@ mod tests {
                 Some(stamps[3].duration_since(&stamps[2]))
             );
             assert_eq!(worker.send_requests().unwrap(), 1);
+            assert_eq!(worker.connection_reports()[0].requests_sent, 2);
             let io = factory.0.lock().unwrap();
             assert_eq!(io.sent.iter().map(Vec::len).collect::<Vec<_>>(), [3, 5, 8]);
             assert_eq!(io.sent.concat(), [0u64.to_le_bytes(), 1u64.to_le_bytes()].concat());
@@ -8144,13 +8150,15 @@ mod tests {
         let reports: Vec<_> = worker
             .connection_reports()
             .iter()
-            .map(|report| (report.connection_id, report.bytes, report.window_bytes))
+            .map(|report| {
+                (report.connection_id, report.bytes, report.window_bytes, report.requests_sent)
+            })
             .collect();
         assert_eq!(
             reports,
             [
-                (0, bytes(3 * 16, 3 * 8), Some(bytes(16, 8))),
-                (1, bytes(16, 8), Some(bytes(0, 0))),
+                (0, bytes(3 * 16, 3 * 8), Some(bytes(16, 8)), 3),
+                (1, bytes(16, 8), Some(bytes(0, 0)), 1),
             ]
         );
         // The window's sends are its measured requests

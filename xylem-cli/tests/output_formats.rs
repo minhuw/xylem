@@ -417,7 +417,7 @@ fn summary_values(json_text: &str) -> Vec<String> {
 }
 
 /// JSON fields whose values are measured.
-const MEASURED_KEYS: [&str; 36] = [
+const MEASURED_KEYS: [&str; 37] = [
     "measured_duration_secs",
     "actual_load_loop_start_unix_us",
     "actual_load_loop_end_unix_us",
@@ -454,6 +454,7 @@ const MEASURED_KEYS: [&str; 36] = [
     "window_bytes_received",
     "bytes_sent",
     "bytes_received",
+    "requests_sent",
 ];
 
 /// Mask the numbers of measured fields in pretty-printed JSON as `#`.
@@ -676,7 +677,8 @@ const MASKED_JSON: &str = r#"{
           "window_bytes_sent": #,
           "window_bytes_received": #,
           "bytes_sent": #,
-          "bytes_received": #
+          "bytes_received": #,
+          "requests_sent": #
         }
       ]
     }
@@ -827,6 +829,11 @@ fn assert_json_results(
         );
         assert!(count(connection, total) >= count(connection, window), "{connection}");
     }
+    assert_eq!(count(connection, "requests_sent") * 16, count(connection, "bytes_sent"));
+    assert!(
+        count(connection, "requests_sent") >= count(&groups[0]["stats"]["requests"], "sent"),
+        "{connection}"
+    );
     for latency in [&json["global"]["latency"], &groups[0]["stats"]["latency"]] {
         // The default HDR histogram records every latency, so min and max
         // bracket the percentiles and the sample count is the request count.
@@ -1282,4 +1289,72 @@ fn open_loop_json_exports_per_worker_send_lag() {
         total_worker_late_sends, global_late_sends,
         "sum of per-worker late_sends_per_sec != global.requests.late_sends"
     );
+}
+
+/// Answer the memcached commands on `socket`, a GET after 25 ms, until the
+/// client closes it; returns how many SETs and GETs came.
+fn count_memcached_commands(mut socket: std::net::TcpStream) -> [u64; 2] {
+    use std::io::{BufRead, BufReader};
+    let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+    let [mut sets, mut gets] = [0; 2];
+    while let Some(Ok(line)) = lines.next() {
+        let reply = if let Some(key) = line.strip_prefix("get ") {
+            gets += 1;
+            std::thread::sleep(Duration::from_millis(25));
+            format!("VALUE {key} 0 8\r\n12345678\r\nEND\r\n")
+        } else {
+            assert!(line.starts_with("set "), "{line}");
+            lines.next().unwrap().unwrap();
+            sets += 1;
+            "STORED\r\n".to_owned()
+        };
+        socket.write_all(reply.as_bytes()).unwrap();
+    }
+    [sets, gets]
+}
+
+#[test]
+fn requests_sent_counts_what_the_server_got_from_the_fill_to_the_drain() {
+    for (policy, max_pending) in [
+        (serde_json::json!({ "type": "closed-loop" }), 1),
+        (serde_json::json!({ "type": "fixed-rate", "rate": 100.0 }), 64),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let sockets = [0, 1].map(|_| listener.accept().unwrap().0);
+            drop(listener);
+            let counts = sockets.map(|s| std::thread::spawn(|| count_memcached_commands(s)));
+            counts.map(|c| c.join().unwrap())
+        });
+        let json = common::run_profile(serde_json::json!({
+            "experiment": {
+                "name": "requests-sent", "duration": "150ms", "warmup": "150ms",
+                "drain_timeout": "5s"
+            },
+            "traffic_groups": [{
+                "name": "cache", "threads": [common::cpu()], "connections_per_thread": 2,
+                "max_pending_per_connection": max_pending, "target": target,
+                "protocol": "memcached-ascii", "traffic_policy": policy,
+                "protocol_config": {
+                    "keys": { "strategy": "round-robin", "max": 10, "value_size": 8 },
+                    "insert_phase": { "key_count": 10 }
+                }
+            }],
+            "validity": { "skip": ["late_sends", "unsent"] }
+        }));
+        let [[sets_0, gets_0], [sets_1, gets_1]] = common::join_server(server, target, 2).unwrap();
+        let (sets, gets) = (sets_0 + sets_1, gets_0 + gets_1);
+        let group = &json["traffic_groups"][0];
+        let requests = &group["stats"]["requests"];
+        let count = |value: &serde_json::Value, key: &str| value[key].as_u64().unwrap();
+        // Each phase sent something: the fill, the warm-up and the window,
+        // whose last requests were answered in the drain
+        assert_eq!(sets, 10);
+        assert!(gets > count(requests, "sent") && count(requests, "sent") > 0, "{requests}");
+        assert!(count(requests, "completed") > count(&group["stats"], "total_requests"));
+        let connections = group["connection_addrs"].as_array().unwrap();
+        let reported: u64 = connections.iter().map(|c| count(c, "requests_sent")).sum();
+        assert_eq!(reported, sets + gets, "{policy}");
+    }
 }

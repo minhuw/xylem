@@ -3318,6 +3318,7 @@ enabled = false
                 window_bytes_received: 0,
                 bytes_sent: 8,
                 bytes_received: 0,
+                requests_sent: 1,
                 stalled,
             })
             .collect();

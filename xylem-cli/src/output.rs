@@ -983,6 +983,9 @@ pub struct ConnectionAddr {
     /// included
     pub bytes_sent: u64,
     pub bytes_received: u64,
+    /// Requests whose last byte the transport took, from connect to close:
+    /// setup, fill, warmup, window and drain included
+    pub requests_sent: u64,
     /// Whether the connection stood still when the run ended, with a request
     /// under way that `requests.timed_out` does not count (see
     /// [`ConnectionReport::stalled`]); omitted when it did not
@@ -1068,6 +1071,7 @@ impl DetailedExperimentResults {
                     window_bytes_received: window.received,
                     bytes_sent: report.bytes.sent,
                     bytes_received: report.bytes.received,
+                    requests_sent: report.requests_sent,
                     stalled: report.stalled,
                 });
             }
@@ -3206,7 +3210,8 @@ mod raw_record_tests {
                 "window_bytes_sent": 16,
                 "window_bytes_received": 8,
                 "bytes_sent": 16,
-                "bytes_received": 8
+                "bytes_received": 8,
+                "requests_sent": 0
             }])
         );
     }
@@ -3226,6 +3231,7 @@ mod raw_record_tests {
             local_addr: None,
             bytes: ConnectionBytes { sent: bytes.0, received: bytes.1 },
             window_bytes: Some(ConnectionBytes { sent: window.0, received: window.1 }),
+            requests_sent: 0,
             stalled: false,
         }
     }
@@ -3240,8 +3246,10 @@ mod raw_record_tests {
         // Counts past 2^31 and 2^32 keep every bit
         let mut first = connection(0, 0, (5 << 30, 3 << 30), (1 << 32, 1 << 31));
         first.local_addr = Some("10.0.0.2:40112".parse().unwrap());
+        first.requests_sent = (1 << 33) + 7;
         // Only a stalled connection says so
         let mut stalled = connection(0, 0, (300, 200), (100, 50));
+        stalled.requests_sent = 3;
         stalled.stalled = true;
         results.set_connection_addrs([
             (1, vec![stalled]),
@@ -3257,13 +3265,14 @@ mod raw_record_tests {
             [
                 r#"{"thread_id":0,"connection_id":0,"local_addr":"10.0.0.2:40112","#.to_owned()
                     + r#""window_bytes_sent":4294967296,"window_bytes_received":2147483648,"#
-                    + r#""bytes_sent":5368709120,"bytes_received":3221225472}"#,
+                    + r#""bytes_sent":5368709120,"bytes_received":3221225472,"#
+                    + r#""requests_sent":8589934599}"#,
                 r#"{"thread_id":0,"connection_id":1,"local_addr":null,"#.to_owned()
                     + r#""window_bytes_sent":0,"window_bytes_received":0,"#
-                    + r#""bytes_sent":24,"bytes_received":16}"#,
+                    + r#""bytes_sent":24,"bytes_received":16,"requests_sent":0}"#,
                 r#"{"thread_id":1,"connection_id":0,"local_addr":null,"#.to_owned()
                     + r#""window_bytes_sent":100,"window_bytes_received":50,"#
-                    + r#""bytes_sent":300,"bytes_received":200,"stalled":true}"#,
+                    + r#""bytes_sent":300,"bytes_received":200,"requests_sent":3,"stalled":true}"#,
             ]
         );
         let json = serde_json::to_value(&results).unwrap();

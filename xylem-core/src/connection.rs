@@ -415,6 +415,9 @@ pub struct ConnectionReport {
     /// before the drain (see [`crate::threading::Worker::run_at`]); `None`
     /// unless the run reached both
     pub window_bytes: Option<ConnectionBytes>,
+    /// Requests whose last byte the transport took, from the connection's
+    /// connect to its close: setup, fill, warmup, window and drain included
+    pub requests_sent: u64,
     /// Whether the connection stood still when the drain ended: a request was
     /// under way that is not in the timed-out ones, but for [`STALL_TIME`] or
     /// longer no byte had moved in either direction
@@ -673,6 +676,9 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     /// Bytes the transport took and returned on every socket of the
     /// connection: not reset on reconnect
     bytes: ConnectionBytes,
+    /// Requests whose last byte the transport took on every socket of the
+    /// connection: not reset on reconnect
+    requests_sent: u64,
     /// `bytes` as the measurement window started and ended
     window_start: Option<ConnectionBytes>,
     window_end: Option<ConnectionBytes>,
@@ -751,6 +757,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             queued_bytes: 0,
             sent_bytes: 0,
             bytes: ConnectionBytes::default(),
+            requests_sent: 0,
             window_start: None,
             window_end: None,
             stalled: false,
@@ -1144,6 +1151,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         }
         let receipt = progress.receipt;
         while let Some(request) = self.requests.take_accepted(self.sent_bytes) {
+            self.requests_sent += 1;
             if !request.expects_response {
                 self.unsent_one_way = self.unsent_one_way.saturating_sub(1);
             }
@@ -3589,6 +3597,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         self.group.reset_calibration_report();
         for state in self.connection_states.values_mut() {
             state.bytes = ConnectionBytes::default();
+            state.requests_sent = 0;
             state.error_replies.kinds.clear();
             state.stalled = false;
         }
@@ -3824,6 +3833,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                     .window_start
                     .zip(state.window_end)
                     .map(|(start, end)| end.since(start)),
+                requests_sent: state.requests_sent,
                 stalled: state.stalled,
             })
             .collect();
@@ -4406,13 +4416,15 @@ mod tests {
         let reports: Vec<_> = pool
             .connection_reports()
             .iter()
-            .map(|report| (report.connection_id, report.bytes, report.window_bytes))
+            .map(|report| {
+                (report.connection_id, report.bytes, report.window_bytes, report.requests_sent)
+            })
             .collect();
         assert_eq!(
             reports,
             [
-                (0, bytes(16 + 5 + 8, 12 + 9), Some(bytes(5, 0))),
-                (1, bytes(30, 20 + 4), Some(bytes(30, 20))),
+                (0, bytes(16 + 5 + 8, 12 + 9), Some(bytes(5, 0)), 2),
+                (1, bytes(30, 20 + 4), Some(bytes(30, 20)), 1),
             ]
         );
 
@@ -4425,7 +4437,89 @@ mod tests {
         let [report] = pool.connection_reports()[..] else {
             unreachable!()
         };
-        assert_eq!((report.bytes, report.window_bytes), (bytes(8, 8), None));
+        assert_eq!(
+            (report.bytes, report.window_bytes, report.requests_sent),
+            (bytes(8, 8), None, 1)
+        );
+    }
+
+    #[test]
+    fn connections_count_requests_sent_across_writes_reconnects_and_loads() {
+        let (factory, mut pool) = fake_pool(false, 8);
+        let io = factory.0.clone();
+        let count = |pool: &ConnectionPool<test_support::FakeGroup, u64>| {
+            pool.connection_reports()[0].requests_sent
+        };
+
+        // Setup request and pipelined requests taken in one write
+        pool.queue_setup(0, &[0; 8], 1).unwrap();
+        pool.queue_request(0, &[0; 16], 2, true, None).unwrap();
+        pool.queue_request(0, &[0; 16], 3, false, None).unwrap();
+        assert_eq!(count(&pool), 0, "queued only, not taken by transport yet");
+        pool.flush().unwrap();
+        assert_eq!(count(&pool), 3);
+
+        // Partial writes across two pipelined requests: each counts only when
+        // its last byte is taken
+        io.lock().unwrap().accept_limit = Some(24);
+        pool.queue_request(0, &[0; 16], 4, false, None).unwrap();
+        pool.queue_request(0, &[0; 16], 5, false, None).unwrap();
+        pool.flush().unwrap();
+        assert_eq!(count(&pool), 4);
+        {
+            let mut io = io.lock().unwrap();
+            io.accept_limit = Some(4);
+            io.writable = true;
+        }
+        pool.write_queued(0).unwrap();
+        assert_eq!(count(&pool), 4);
+        io.lock().unwrap().accept_limit = None;
+        pool.write_queued(0).unwrap();
+        assert_eq!(count(&pool), 5);
+
+        // Protocol-driven bytes (and pieces holding a request) do not count,
+        // while the held request counts once its last byte is taken
+        pool.send_driven(0, &[0; 6]).unwrap();
+        pool.send_piece(0, &[0; 4], Rest::OpenMessage).unwrap();
+        pool.queue_one_way(0, &[0; 10], 6, false, None, None).unwrap();
+        pool.flush().unwrap();
+        assert_eq!(count(&pool), 5);
+        pool.send_piece(0, &[0; 4], Rest::Nothing).unwrap();
+        assert_eq!(count(&pool), 6);
+
+        // Partial write cut off by reconnect does not count; resending the
+        // same request ID on the replacement socket counts again
+        io.lock().unwrap().accept_limit = Some(10);
+        pool.send(0, &[0; 30], 7, false).unwrap();
+        assert_eq!(count(&pool), 6);
+        pool.close_for_reconnect(0).unwrap();
+        assert!(pool.start_reconnect(0, None).unwrap().is_some());
+        io.lock().unwrap().accept_limit = None;
+        pool.send(0, &[0; 16], 3, false).unwrap();
+        assert_eq!(count(&pool), 7);
+
+        // Closing while requests await replies keeps them counted
+        let group = crate::traffic_group::TrafficGroup {
+            id: 0,
+            name: "g".to_string(),
+            protocol: "echo".to_string(),
+            target: "127.0.0.1:1".to_string(),
+            transport: "tcp".to_string(),
+            threads: vec![0],
+            connections_per_thread: 1,
+            first_connection: 0,
+            max_pending_per_connection: 8,
+            sampling_policy: crate::stats::SamplingPolicy::Unlimited,
+            protocol_config: None,
+        };
+        // A scan's next_load resets requests_sent alongside bytes
+        pool.next_load(&[(0, group)], &crate::traffic_group::PolicyConfig::ClosedLoop, Some(1))
+            .unwrap();
+        assert_eq!(count(&pool), 0);
+        assert_eq!(pool.connection_reports()[0].bytes, ConnectionBytes::default());
+        pool.send(0, &[0; 8], 9, false).unwrap();
+        pool.close_all().unwrap();
+        assert_eq!(count(&pool), 1);
     }
 
     #[test]
