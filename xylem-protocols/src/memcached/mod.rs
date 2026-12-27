@@ -155,28 +155,11 @@ impl Workload {
 }
 
 /// Insert phase state for data population before measurement
-pub struct InsertPhaseState {
-    /// Total number of keys to insert
-    key_count: u64,
-    /// Number of keys inserted so far
-    inserted: u64,
-    /// Fixed value size for inserts (used when `value_sizes` is `None`)
-    value_size: usize,
-    /// Optional variable value size generator for inserts
-    value_sizes: Option<Box<dyn ValueSizeGenerator>>,
-    /// Key generator for inserts (clone of workload generator to preserve distribution/seed)
-    key_gen: Option<crate::workload::KeyGeneration>,
-}
+pub type InsertPhaseState = crate::workload::InsertPhaseState<Box<dyn ValueSizeGenerator>>;
 
 impl std::fmt::Debug for InsertPhaseState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InsertPhaseState")
-            .field("key_count", &self.key_count)
-            .field("inserted", &self.inserted)
-            .field("value_size", &self.value_size)
-            .field("value_sizes", &self.value_sizes.as_ref().map(|_| "<generator>"))
-            .field("key_gen", &self.key_gen)
-            .finish()
+        f.debug_struct("InsertPhaseState").field("offsets", &self.offsets).finish()
     }
 }
 
@@ -187,13 +170,8 @@ impl InsertPhaseState {
         value_size: usize,
         key_gen: Option<crate::workload::KeyGeneration>,
     ) -> Self {
-        Self {
-            key_count,
-            inserted: 0,
-            value_size,
-            value_sizes: None,
-            key_gen,
-        }
+        let sizes = Box::new(crate::workload::FixedSize::new(value_size));
+        Self::with_value_sizes(key_count, sizes, key_gen)
     }
 
     /// Create new insert phase state with a value size generator
@@ -202,41 +180,12 @@ impl InsertPhaseState {
         value_sizes: Box<dyn ValueSizeGenerator>,
         key_gen: Option<crate::workload::KeyGeneration>,
     ) -> Self {
-        Self {
-            key_count,
-            inserted: 0,
-            value_size: 0,
-            value_sizes: Some(value_sizes),
-            key_gen,
-        }
-    }
-
-    /// Check if insert phase is complete
-    pub fn is_complete(&self) -> bool {
-        self.inserted >= self.key_count
+        Self::range(key_count, value_sizes).with_keys(key_gen.as_ref())
     }
 
     /// Get next value size for an insert (`SET`) request
     pub fn next_value_size(&mut self) -> usize {
-        match &mut self.value_sizes {
-            Some(sizes) => sizes.next_size_for_command("SET"),
-            None => self.value_size,
-        }
-    }
-
-    /// Get next key to insert, returns None if insert phase is complete
-    pub fn next_key(&mut self) -> Option<u64> {
-        if self.inserted >= self.key_count {
-            None
-        } else {
-            self.inserted += 1;
-            let key = if let Some(ref mut key_gen) = self.key_gen {
-                key_gen.next_key()
-            } else {
-                self.inserted - 1 // Fallback to sequential if no generator is configured
-            };
-            Some(key)
-        }
+        self.value_size.next_size_for_command("SET")
     }
 }
 

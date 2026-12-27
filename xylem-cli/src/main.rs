@@ -725,7 +725,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 .map(|seed| xylem_core::seed::protocol_seed(seed, *group_id, thread_idx));
             // Validation parsed each group's protocol_config, in group order.
             // The group's target is the HTTP Host header unless the config sets one.
-            let protocol = xylem_cli::multi_protocol::MultiProtocol::from_config(
+            let mut protocol = xylem_cli::multi_protocol::MultiProtocol::from_config(
                 &config_for_worker.protocol_configs[*group_id],
                 &group_config.target,
                 &group_config.transport,
@@ -733,6 +733,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 protocol_seed,
             )?;
 
+            protocol.partition_inserts(thread_idx, &group_meta.threads);
             protocols.insert(*group_id, protocol);
         }
 

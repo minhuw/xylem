@@ -24,7 +24,7 @@ pub struct MemcachedAsciiProtocol {
     conn_recv_seq: HashMap<usize, u64>,
     key_prefix: String,
     /// Insert phase state
-    insert_phase: Option<InsertPhaseState>,
+    pub insert_phase: Option<InsertPhaseState>,
     /// UDP framing and reassembly; `None` over byte streams
     udp: Option<UdpFraming>,
 }

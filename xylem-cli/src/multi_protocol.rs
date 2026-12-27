@@ -21,6 +21,20 @@ pub enum MultiProtocol {
 }
 
 impl MultiProtocol {
+    /// Limit the insert phase to `thread`'s share. A thread listed twice is one worker.
+    pub fn partition_inserts(&mut self, thread: usize, threads: &[usize]) {
+        use xylem_protocols::workload::InsertPhaseState as Fill;
+        let ids: std::collections::BTreeSet<_> = threads.iter().copied().collect();
+        let (w, threads) = (ids.range(..thread).count(), ids.len());
+        match self {
+            Self::Redis(p) => Fill::partition(&mut p.insert_phase, w, threads),
+            Self::Masstree(p) => Fill::partition(&mut p.insert_phase, w, threads),
+            Self::MemcachedAscii(p) => Fill::partition(&mut p.insert_phase, w, threads),
+            Self::MemcachedBinary(p) => Fill::partition(&mut p.insert_phase, w, threads),
+            _ => (),
+        }
+    }
+
     /// Construct a traffic group's protocol from the protocol_config that
     /// `ProfileConfig::validate` parsed. HTTP sends `target` as the Host header
     /// unless the config sets `host`, and HTTP/2 and gRPC as `:authority`
@@ -443,6 +457,39 @@ pub fn create_xylem_echo_protocol() -> MultiProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insert_phase_strides_from_the_sequential_start_and_leaves_load_keys_alone() {
+        use serde_json::{from_value, json};
+        for (count, w) in (0..4).flat_map(|w| [(3, w), (11, w)]) {
+            let config = json!({
+                "keys": {"strategy": "sequential", "start": 123, "value_size": 4},
+                "insert_phase": {"key_count": count},
+            });
+            for config in [
+                ProtocolConfig::Redis(from_value(config.clone()).unwrap()),
+                ProtocolConfig::Masstree(from_value(config.clone()).unwrap()),
+                ProtocolConfig::MemcachedAscii(from_value(config.clone()).unwrap()),
+                ProtocolConfig::MemcachedBinary(from_value(config).unwrap()),
+            ] {
+                let mut p = MultiProtocol::from_config(&config, "", "tcp", 1, None).unwrap();
+                p.partition_inserts(w + 9, &[11, 9, 12, 9, 10]);
+                if let MultiProtocol::Masstree(mt) = &mut p {
+                    mt.mark_handshake_done(0);
+                }
+                for key in (123 + w..123 + count).step_by(4) {
+                    assert!(p.preload_pending(0));
+                    let r = p.next_request(0);
+                    assert!(r.metadata.is_warmup);
+                    assert!(String::from_utf8_lossy(&r.data).contains(&format!("key:{key}")));
+                }
+                assert!(!p.preload_pending(0));
+                let r = p.next_request(0);
+                assert!(!r.metadata.is_warmup);
+                assert!(String::from_utf8_lossy(&r.data).contains("key:123"));
+            }
+        }
+    }
 
     #[test]
     fn test_create_redis_protocol() {

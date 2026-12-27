@@ -223,16 +223,16 @@ fn memcached_ascii_from_default_config_counts_keys_from_zero() {
 }
 
 #[test]
-fn memcached_ascii_from_config_seeded_random_get_replays_insert_keys() {
+fn memcached_ascii_from_config_seeded_random_get_after_ordered_inserts() {
     let mut protocol =
         MemcachedAsciiProtocol::from_config(&seeded_random_get_config(), Some(42)).unwrap();
     assert!(protocol.is_in_insert_phase());
     assert_requests(
         &mut protocol,
         vec![
-            (0, Request::warmup(b"set r:728 0 0 5\r\nxxxxx\r\n".to_vec(), (0, 0))),
-            (1, Request::warmup(b"set r:394 0 0 5\r\nxxxxx\r\n".to_vec(), (1, 0))),
-            (0, Request::warmup(b"set r:704 0 0 5\r\nxxxxx\r\n".to_vec(), (0, 1))),
+            (0, Request::warmup(b"set r:0 0 0 5\r\nxxxxx\r\n".to_vec(), (0, 0))),
+            (1, Request::warmup(b"set r:1 0 0 5\r\nxxxxx\r\n".to_vec(), (1, 0))),
+            (0, Request::warmup(b"set r:2 0 0 5\r\nxxxxx\r\n".to_vec(), (0, 1))),
             (1, Request::measurement(b"get r:728\r\n".to_vec(), (1, 1))),
             (0, Request::measurement(b"get r:394\r\n".to_vec(), (0, 2))),
             (1, Request::measurement(b"get r:704\r\n".to_vec(), (1, 2))),
@@ -244,14 +244,14 @@ fn memcached_ascii_from_config_seeded_random_get_replays_insert_keys() {
 }
 
 #[test]
-fn memcached_ascii_from_config_seeded_zipfian_set_replays_insert_keys() {
+fn memcached_ascii_from_config_seeded_zipfian_set_after_ordered_inserts() {
     let mut protocol =
         MemcachedAsciiProtocol::from_config(&seeded_zipfian_set_config(), Some(42)).unwrap();
     assert_requests(
         &mut protocol,
         vec![
-            (0, Request::warmup(b"set z:2 0 0 2\r\nxx\r\n".to_vec(), (0, 0))),
-            (1, Request::warmup(b"set z:3 0 0 2\r\nxx\r\n".to_vec(), (1, 0))),
+            (0, Request::warmup(b"set z:0 0 0 2\r\nxx\r\n".to_vec(), (0, 0))),
+            (1, Request::warmup(b"set z:1 0 0 2\r\nxx\r\n".to_vec(), (1, 0))),
             (0, Request::measurement(b"set z:2 0 0 4\r\nxxxx\r\n".to_vec(), (0, 1))),
             (1, Request::measurement(b"set z:3 0 0 4\r\nxxxx\r\n".to_vec(), (1, 1))),
             (0, Request::measurement(b"set z:33 0 0 4\r\nxxxx\r\n".to_vec(), (0, 2))),
@@ -461,16 +461,16 @@ fn memcached_binary_from_default_config_counts_keys_from_zero() {
 }
 
 #[test]
-fn memcached_binary_from_config_seeded_random_get_replays_insert_keys() {
+fn memcached_binary_from_config_seeded_random_get_after_ordered_inserts() {
     let mut protocol =
         MemcachedBinaryProtocol::from_config(&seeded_random_get_config(), Some(42)).unwrap();
     assert!(protocol.is_in_insert_phase());
     assert_requests(
         &mut protocol,
         vec![
-            (0, Request::warmup(binary_set("r:728", 5), (0, 0))),
-            (1, Request::warmup(binary_set("r:394", 5), (1, 0))),
-            (0, Request::warmup(binary_set("r:704", 5), (0, 1))),
+            (0, Request::warmup(binary_set("r:0", 5), (0, 0))),
+            (1, Request::warmup(binary_set("r:1", 5), (1, 0))),
+            (0, Request::warmup(binary_set("r:2", 5), (0, 1))),
             (1, Request::measurement(binary_get("r:728"), (1, 1))),
             (0, Request::measurement(binary_get("r:394"), (0, 2))),
             (1, Request::measurement(binary_get("r:704"), (1, 2))),
@@ -482,14 +482,14 @@ fn memcached_binary_from_config_seeded_random_get_replays_insert_keys() {
 }
 
 #[test]
-fn memcached_binary_from_config_seeded_zipfian_set_replays_insert_keys() {
+fn memcached_binary_from_config_seeded_zipfian_set_after_ordered_inserts() {
     let mut protocol =
         MemcachedBinaryProtocol::from_config(&seeded_zipfian_set_config(), Some(42)).unwrap();
     assert_requests(
         &mut protocol,
         vec![
-            (0, Request::warmup(binary_set("z:2", 2), (0, 0))),
-            (1, Request::warmup(binary_set("z:3", 2), (1, 0))),
+            (0, Request::warmup(binary_set("z:0", 2), (0, 0))),
+            (1, Request::warmup(binary_set("z:1", 2), (1, 0))),
             (0, Request::measurement(binary_set("z:2", 4), (0, 1))),
             (1, Request::measurement(binary_set("z:3", 4), (1, 1))),
             (0, Request::measurement(binary_set("z:33", 4), (0, 2))),
@@ -973,7 +973,7 @@ fn masstree_preload_templates_follow_the_shared_cursor_and_actual_wrapping_conne
     let mut seqs = [0u16; 2];
     let mut buf = vec![0xff; 128];
     let storage = buf.as_ptr();
-    for key in 0..100_000 {
+    for key in 99_999..199_999 {
         let slot = usize::from(key % 4 == 0);
         let conn = ids[slot];
         let seq = seqs[slot];
@@ -1409,7 +1409,7 @@ fn masstree_seeded_random_data_fills_insert_and_set_values() {
     assert_requests(
         &mut protocol,
         vec![
-            (0, Request::warmup(masstree_set(0, "rd:0", b"m>}b"), (0, 0))),
+            (0, Request::warmup(masstree_set(0, "rd:5", b"m>}b"), (0, 0))),
             (1, Request::measurement(masstree_set(0, "rd:5", b"kX,Y4x"), (1, 0))),
             (0, Request::measurement(masstree_set(1, "rd:6", b"Up`'FT"), (0, 1))),
             (1, Request::measurement(masstree_set(1, "rd:7", b"5%WL0r"), (1, 1))),
@@ -1448,7 +1448,7 @@ fn masstree_reset_restarts_handshakes_ids_and_keys_but_not_insert_phase() {
     complete_masstree_handshake(&mut protocol, 0);
     assert_requests(
         &mut protocol,
-        vec![(0, Request::warmup(masstree_set(0, "key:0", b"x"), (0, 0)))],
+        vec![(0, Request::warmup(masstree_set(0, "key:10", b"x"), (0, 0)))],
     );
     protocol.reset();
     complete_masstree_handshake(&mut protocol, 0);
@@ -1456,7 +1456,7 @@ fn masstree_reset_restarts_handshakes_ids_and_keys_but_not_insert_phase() {
     assert_requests(
         &mut protocol,
         vec![
-            (0, Request::warmup(masstree_set(0, "key:1", b"x"), (0, 0))),
+            (0, Request::warmup(masstree_set(0, "key:11", b"x"), (0, 0))),
             (1, Request::measurement(masstree_get(0, "key:10"), (1, 0))),
             (0, Request::measurement(masstree_get(1, "key:11"), (0, 1))),
         ],

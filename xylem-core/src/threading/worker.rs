@@ -5084,19 +5084,21 @@ mod tests {
 
     #[test]
     fn measurement_waits_for_every_preload_reply_of_every_thread() {
-        // Two threads of two connections, whose protocols each preload two
-        // requests, which the server answers slowly. Without the barrier,
-        // a connection that drew no preload request would measure at once.
+        // Thread 2 has no keys. The other two wait for two slow replies each.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let target = listener.local_addr().unwrap();
-        let runtime = crate::threading::ThreadingRuntime::new(2);
+        let runtime = crate::threading::ThreadingRuntime::new(3);
         let server =
-            thread::spawn(move || recording_echo_server(listener, 4, 2, Duration::from_millis(30)));
+            thread::spawn(move || recording_echo_server(listener, 6, 2, Duration::from_millis(30)));
         let windows = runtime
-            .run_workers_with_start(move |_, start| {
+            .run_workers_with_start(move |id, start| {
                 let mut stats = TupleStatsCollector::default();
                 stats.register_group_policy(0, SamplingPolicy::Unlimited);
-                let protocol = FakeProtocol { preload: 2, ..Default::default() };
+                let protocol = FakeProtocol {
+                    next_id: if id == 2 { 2 } else { 0 },
+                    preload: 2,
+                    ..Default::default()
+                };
                 let config = WorkerConfig {
                     target,
                     duration: Duration::from_millis(20),
@@ -5106,6 +5108,7 @@ mod tests {
                 };
                 let factory = TcpTransportFactory::default();
                 let mut worker = Worker::with_closed_loop(&factory, protocol, stats, config)?;
+                worker.set_warmup(Duration::from_millis(5));
                 worker.run_with_start(start)?;
                 Ok(worker.stats.actual_load_loop_unix_us())
             })
@@ -5113,10 +5116,10 @@ mod tests {
         let log = server.join().unwrap();
         let log = log.lock().unwrap();
         let last_preload_reply = log.iter().filter(|e| e.0 < 2).map(|e| e.2).max().unwrap();
-        let first_measured = log.iter().filter(|e| e.0 >= 2).map(|e| e.1).min().unwrap();
-        assert_eq!(log.iter().filter(|e| e.0 < 2).count(), 4, "each thread preloads");
-        assert!(first_measured > last_preload_reply, "measured before every preload reply");
-        // Both threads measured, from one start after preload
+        let first_load = log.iter().filter(|e| e.0 >= 2).map(|e| e.1).min().unwrap();
+        assert_eq!(log.iter().filter(|e| e.0 < 2).count(), 4, "two threads preload");
+        assert!(first_load > last_preload_reply, "sent load before every preload reply");
+        // All three threads measured, from one start after preload
         let unix_us = |instant: std::time::Instant| {
             let ago = std::time::Instant::now() - instant;
             unix_time_us().unwrap() - ago.as_micros() as u64

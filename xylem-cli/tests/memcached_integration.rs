@@ -295,11 +295,7 @@ fn memcached_binary_runs_every_operation_in_a_mix() {
 
 /// Incr on the stored non-numeric values is an error reply of each codec's kind
 ///
-/// Two connections share the thread's insert phase, and the keys are fewer
-/// than the requests in flight, so incrs go out with the insert SETs, on the
-/// other connection than the SET of their key. Measurement waits for the
-/// replies to both connections' SETs, so no incr reaches a key before its
-/// large SET and misses.
+/// Both threads must finish the round-robin fill before sending random incrs.
 #[test]
 fn memcached_incr_of_a_non_numeric_value_is_an_error_reply() {
     let memcached = common::memcached::MemcachedGuard::new().expect("Failed to start Memcached");
@@ -311,10 +307,14 @@ fn memcached_incr_of_a_non_numeric_value_is_an_error_reply() {
             "keys": { "strategy": "round-robin", "max": 12, "value_size": 4,
                 "prefix": format!("{protocol}:") },
             "insert_phase": { "value_size": 500_000 },
-            "operation": "incr",
+            "operations": { "strategy": "weighted", "commands": [
+                { "name": "incr", "weight": 1.0, "keys": { "strategy": "random",
+                    "max": 12, "value_size": 4, "prefix": format!("{protocol}:") } }
+            ] },
         });
         let target = memcached.addr().to_string();
         let mut profile = memcached_profile(protocol, target, "tcp", config);
+        profile["traffic_groups"][0]["threads"] = serde_json::json!(common::cpus(2));
         profile["traffic_groups"][0]["max_pending_per_connection"] = 16.into();
         let json = common::run_profile(profile);
         let requests = &json["global"]["requests"];
@@ -323,6 +323,7 @@ fn memcached_incr_of_a_non_numeric_value_is_an_error_reply() {
         assert_eq!(requests["errors"], completed, "{requests}");
         assert_eq!(requests["errors_by_kind"], serde_json::json!({ kind: completed }));
         let after = memcached.stats();
+        assert_eq!(after["cmd_set"] - before["cmd_set"], 12);
         let misses = after["incr_misses"] - before.get("incr_misses").copied().unwrap_or(0);
         assert_eq!(misses, 0, "{protocol}: incr reached keys the insert phase had not set");
     }

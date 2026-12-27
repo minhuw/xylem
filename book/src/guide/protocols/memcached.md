@@ -69,18 +69,14 @@ With `per_command`, `set`, `add` and `replace` take their own sizes.
 
 ## Insert Phase
 
-`insert_phase` SETs keys before anything is measured: `key_count` keys
-(default: the keyspace size of `keys`, required for sequential keys), drawn
-like the measured keys. `insert_phase.value_size` accepts either a fixed byte
-count or a `value_size` distribution; when omitted, it defaults to `value_size`
-if set, and otherwise to `keys.value_size`. Redis takes the same section
-(fixed sizes only), and so does Masstree,
-which inserts keys 0 to `key_count - 1`. Each thread
-inserts all of them, and its connections share the work. The inserts are
-[preload](../output-formats.md#run-phases): they go out as fast as the
-pipelines allow, and no thread measures until every insert of every thread
-has its reply, so a measured request never reaches a key before its SET. An
-insert's error reply fails the run.
+`insert_phase` writes `key_count` consecutive keys once per traffic group in
+Memcached, Redis and Masstree. The count defaults to the keyspace size and is
+required for `sequential`. The first key is `keys.start` for `sequential` and
+zero otherwise. Thread `w` (from zero, by ascending ID) starts at the
+first key plus `w` and advances by the number of threads. Its connections
+share that work. Even threads with no keys wait for every [preload](../output-formats.md#run-phases)
+reply before warm-up or measurement. An insert error fails the run.
+`insert_phase.value_size` accepts a fixed size or, for Memcached, a distribution. It defaults to Memcached's `value_size` if set, otherwise `keys.value_size`.
 
 ## Error Replies
 
