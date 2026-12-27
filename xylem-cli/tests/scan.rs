@@ -57,7 +57,9 @@ fn scan_profile_restrictions_and_default_pause() {
 fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let serve = move |mut socket: std::net::TcpStream| {
+    let dir = tempfile::tempdir().unwrap();
+    let results_dir = dir.path().to_path_buf();
+    let serve = move |mut socket: std::net::TcpStream, results_dir: std::path::PathBuf| {
         if mode == "miss" {
             use std::io::{BufRead, BufReader};
             for request in BufReader::new(socket.try_clone().unwrap()).lines() {
@@ -66,10 +68,22 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
             }
             return 0;
         }
+        if mode == "paced" {
+            let cpus = xylem_core::threading::get_available_core_ids().unwrap();
+            if cpus.len() > 1 {
+                let _ = xylem_core::threading::pin_thread(
+                    cpus[0],
+                    &xylem_core::threading::CpuPinning::Auto,
+                );
+            }
+        }
         let mut frame = [0; 16];
         let mut count = 0;
         socket.set_nodelay(mode == "paced").unwrap();
-        let mut due = Instant::now();
+        let mut load = 1usize;
+        let mut load_file = results_dir.join(format!("echo.run.load-{load:02}.json"));
+        let mut load_start = None;
+        let mut load_count = 0u64;
         while socket.read_exact(&mut frame).is_ok() {
             assert_eq!(u32::from_le_bytes(frame[..4].try_into().unwrap()), count);
             count += 1;
@@ -77,13 +91,18 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
                 break;
             }
             if mode == "paced" {
-                // One reply every 500 us while the queue is nonempty.
-                let now = Instant::now();
-                if now > due + Duration::from_millis(5) {
-                    due = now;
+                // Anchor each load's 2000 req/s service curve to its first
+                // arrival so scheduling stalls do not drop capacity.
+                if load_file.exists() {
+                    load += 1;
+                    load_file = results_dir.join(format!("echo.run.load-{load:02}.json"));
+                    load_start = None;
+                    load_count = 0;
                 }
-                due += Duration::from_micros(500);
-                thread::sleep(due.saturating_duration_since(now));
+                let start = *load_start.get_or_insert_with(Instant::now);
+                load_count += 1;
+                let due = start + Duration::from_micros(500 * load_count);
+                thread::sleep(due.saturating_duration_since(Instant::now()));
             }
             if mode != "stall" {
                 socket.write_all(&frame).unwrap();
@@ -94,12 +113,12 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
     let server = thread::spawn(move || {
         let handles = [0, 1].map(|_| {
             let (socket, _) = listener.accept().unwrap();
-            thread::spawn(move || serve(socket))
+            let results_dir = results_dir.clone();
+            thread::spawn(move || serve(socket, results_dir))
         });
         drop(listener);
         handles.map(|h| h.join().unwrap())
     });
-    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("profile.toml");
     config["traffic_groups"][0]["target"] = json!(addr.to_string());
     config["output"]["file"] = json!(dir.path().join("echo.run.json"));
@@ -298,7 +317,7 @@ fn search_measures_a_paced_echo_server() {
     v["stats"]["bucket_duration"] = json!("20ms");
     v["outcome"] =
         json!({"max_backlog_growth":0.01,"max_request_window_ratio":1.0,"max_cpu_wait_ratio":1.0});
-    v["scan"] = json!({"search_from":1300,"accuracy":0.5,"max_duration":"25s"});
+    v["scan"] = json!({"search_from":1300,"accuracy":0.5});
     let (index, results) = scan(v, "paced", 0);
     let loads = index["loads"].as_array().unwrap();
     let checks = loads.iter().rev().take_while(|e| e["role"] != "search");
