@@ -44,12 +44,13 @@ phases:
 
    **Preload** (an `insert_phase`, NVMe/TCP `verify`) is warmup that must
    be done before anything is measured. If any traffic group has some, every
-   thread first sends its setup and preload requests as fast as its pipeline
-   allows, off every schedule, and holds every other request. Once a thread
-   has no setup or preload left and every reply has arrived, it waits for
-   the others; the measurement phase starts shortly after the last thread
-   finished, at one time all threads share, so no measured request reaches
-   the server before the data the preload wrote. The connections of a thread
+   thread first sends its setup and preload requests off every schedule, with
+   at most one open per connection whatever `max_pending_per_connection` is,
+   and holds every other request. Once a thread has no setup or preload left
+   and every reply has arrived, it waits for the others; the measurement
+   phase starts shortly after the last thread finished, at one time all
+   threads share, so no measured request reaches the server before the data
+   the preload wrote. The connections of a thread
    share its insert phase: one connection's measured requests wait for the
    replies to the others' inserts. An error reply to a preload request
    (whatever `on_error` says), a connection the server closes, or a request
@@ -65,7 +66,7 @@ phases:
    after the start, or after the end of preload if there is one. Every
    rate-driven schedule and the stats' time buckets count from that start
    too. Only responses that arrive in this window count toward throughput.
-3. **Drain**: sending stops, and the run waits up to
+3. **Drain**: no new request is sent, and the run waits up to
    `experiment.drain_timeout` (default 1 s) until no request is pending.
    Requests completed during the drain contribute their latency to the
    percentiles and statistics, but not to throughput. Requests still pending

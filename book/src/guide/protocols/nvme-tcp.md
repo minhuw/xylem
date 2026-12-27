@@ -51,7 +51,9 @@ ICResp first. The admin queue then connects (Fabrics Connect, QID 0) and
 gets the controller ID, reads CAP, enables the controller, waits for
 CSTS.RDY, and identifies the controller (in-capsule data size, MDTS) and the
 namespace (LBA size and count). Only then do the controller's I/O queues
-connect, with its controller ID and `max_pending_per_connection` entries.
+connect, with its controller ID and `max_pending_per_connection + 1`
+entries, since a queue can have one command fewer in flight than it has
+entries; xylem keeps at most `max_pending_per_connection` in flight.
 
 All of that is connection setup: none of it is measured, and an open-loop
 schedule starts once a queue has connected. Admin queues never carry load,

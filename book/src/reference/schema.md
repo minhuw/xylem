@@ -47,7 +47,9 @@ seed = 42
   gave every thread this seed itself, so a given seed now generates different
   keys than it did there.
 - `warmup` (string, default `"0s"`): how long to send load before the
-  measurement window starts. Its requests are excluded from every statistic.
+  measurement window starts. Its requests are excluded from every statistic,
+  except that the counts of the optional response verification (`http`,
+  `masstree` and `stream`) include them.
   The load runs at its full rate from the start, unless a `poisson` group has
   a [warm-up ramp](#warm-up-ramp). If the only group is `closed-loop` with
   unlimited sampling, `"user"` timestamps and no `max_requests_per_connection`,
@@ -56,9 +58,11 @@ seed = 42
   Until then they receive the replies still pending, which do not count, and
   send no request.
 - `drain_timeout` (string, default `"1s"`): after the measurement window, how
-  long to wait for responses that are still pending. Nothing is sent during the
-  drain. Requests still pending when it ends count as `timed_out`; see
-  [run phases](../guide/output-formats.md#run-phases).
+  long to wait for responses that are still pending. No new request is sent
+  during the drain, only what the pending ones still need: the rest of a partly
+  written request, the data of an NVMe/TCP write that the target asks for, and
+  HTTP/2 body and control frames. Requests still pending when it ends count as
+  `timed_out`; see [run phases](../guide/output-formats.md#run-phases).
 - `setup_timeout` (string, default `"10s"`, more than zero): how long a
   connection may take to set up, counted from the start of its connect, so it
   includes the connect and the wait for the other threads to open theirs.
@@ -225,7 +229,7 @@ type = "unlimited"
   fails before it starts, with exit status 1, no results and a
   [failure report](../guide/thresholds.md#failed-runs)
 - `connections_per_thread` (integer, required): Number of connections per thread
-- `max_pending_per_connection` (integer, required): Maximum pending requests per connection
+- `max_pending_per_connection` (integer, default 10): Maximum pending requests per connection
   - `1` = no pipelining (accurate latency measurement)
   - Higher values = pipelining enabled
 - `max_requests_per_connection` (integer, optional, `tcp` and `ntcp` only):
