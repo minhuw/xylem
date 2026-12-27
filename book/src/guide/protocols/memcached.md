@@ -28,6 +28,10 @@ key_count = 10000   # SET every key as warmup before measuring
 type = "closed-loop"
 ```
 
+`key_size` in `protocol_config` sets the total key length in bytes, including the prefix.
+With `key_size = 10`, key 7 is `key:000007` during both fill and measurement.
+The largest key must fit, and group and command keys must use bounded distributions.
+
 ## Operations
 
 | Name | ASCII request | Binary request | Parameters |

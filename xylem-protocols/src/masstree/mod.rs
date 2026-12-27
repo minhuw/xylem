@@ -327,7 +327,7 @@ impl VerifyState {
         &mut self,
         conn_id: usize,
         seq: u16,
-        key_prefix: &str,
+        key_prefix: &KeyFmt,
         key_buf: &mut String,
         first_col: Option<&[u8]>,
         col_count: u32,
@@ -416,7 +416,7 @@ impl VerifyState {
         &mut self,
         conn_id: usize,
         seq: u16,
-        key_prefix: &str,
+        key_prefix: &KeyFmt,
         key_buf: &mut String,
         col0_len: usize,
         col_count: u32,
@@ -439,7 +439,7 @@ impl VerifyState {
 
     fn finalize_stream(
         &mut self,
-        key_prefix: &str,
+        key_prefix: &KeyFmt,
         key_buf: &mut String,
         col0_len: usize,
         sv: StreamVerifyState,
@@ -642,6 +642,8 @@ impl SendStates {
     }
 }
 
+type KeyFmt = (String, usize);
+
 pub struct MasstreeProtocol {
     /// Operation of each measurement request
     selector: Box<dyn CommandSelector<MasstreeOp>>,
@@ -654,8 +656,8 @@ pub struct MasstreeProtocol {
     value_size: usize,
     /// Value sizes of SET and PUT columns, by command name
     value_sizes: Option<Box<dyn ValueSizeGenerator>>,
-    /// Key prefix for generated keys (default: "key:")
-    key_prefix: String,
+    /// Key prefix and minimum decimal width
+    key_prefix: KeyFmt,
     /// RNG for random data generation (only used when random_data is true)
     rng: Option<rand::rngs::SmallRng>,
     /// Insert phase state (None = no insert phase, go straight to measurement)
@@ -678,7 +680,7 @@ impl MasstreeProtocol {
             key_gen: None,
             value_size: 64,
             value_sizes: None,
-            key_prefix: "key:".to_string(),
+            key_prefix: ("key:".to_string(), 0),
             rng: None,
             insert_phase: None,
             key_buf: String::new(),
@@ -733,7 +735,7 @@ impl MasstreeProtocol {
             key_gen: Some(key_gen),
             value_size,
             value_sizes: None,
-            key_prefix,
+            key_prefix: (key_prefix, 0),
             rng,
             key_buf: String::new(),
             verify: None,
@@ -782,9 +784,7 @@ impl MasstreeProtocol {
     /// protocol's key buffer, which the caller takes and gives back
     fn format_key(&mut self, key: u64) -> String {
         let mut out = std::mem::take(&mut self.key_buf);
-        out.clear();
-        out.push_str(&self.key_prefix);
-        push_decimal(&mut out, key);
+        format_key_into(&self.key_prefix, key, &mut out);
         out
     }
 
@@ -852,7 +852,8 @@ impl MasstreeProtocol {
     ) -> Result<Range<usize>> {
         let mut scratch = [0; 20];
         let digits = decimal_digits(key, &mut scratch);
-        let key_len = self.key_prefix.len() + digits.len();
+        let (prefix, width) = &self.key_prefix;
+        let key_len = prefix.len() + digits.len().max(*width);
         buf.reserve(8 + 5 + key_len + payload_capacity);
         header[4..6].copy_from_slice(&seq.to_be_bytes());
         buf.extend_from_slice(&header);
@@ -862,7 +863,8 @@ impl MasstreeProtocol {
             encode::write_str_len(buf, u32::try_from(key_len)?)?;
         }
         let start = buf.len();
-        buf.extend_from_slice(self.key_prefix.as_bytes());
+        buf.extend_from_slice(prefix.as_bytes());
+        buf.resize(start + key_len - digits.len(), b'0');
         buf.extend_from_slice(digits);
         Ok(start..buf.len())
     }
@@ -1341,19 +1343,12 @@ impl Protocol for MasstreeProtocol {
 }
 
 /// Format `prefix` + decimal `key` into `buf` without allocating.
-fn format_key_into<'a>(prefix: &str, key: u64, buf: &'a mut String) -> &'a str {
+fn format_key_into<'a>((prefix, width): &KeyFmt, key: u64, buf: &'a mut String) -> &'a str {
     buf.clear();
     buf.push_str(prefix);
-    push_decimal(buf, key);
+    use std::fmt::Write;
+    write!(buf, "{key:0width$}").unwrap();
     buf.as_str()
-}
-
-/// Append `n` in decimal to `out`, as `{n}` formats it
-fn push_decimal(out: &mut String, n: u64) {
-    let mut digits = [0; 20];
-    out.push_str(
-        std::str::from_utf8(decimal_digits(n, &mut digits)).expect("decimal digits are ASCII"),
-    );
 }
 
 fn decimal_digits(mut n: u64, digits: &mut [u8; 20]) -> &[u8] {
@@ -1385,8 +1380,9 @@ fn decimal_digits(mut n: u64, digits: &mut [u8; 20]) -> &[u8] {
     &digits[start..]
 }
 
-fn looks_like_key(prefix: &str, value: &[u8]) -> bool {
-    (1..=20).contains(&value.len().wrapping_sub(prefix.len()))
+fn looks_like_key((prefix, width): &KeyFmt, value: &[u8]) -> bool {
+    let lengths = if *width == 0 { 1..=20 } else { *width..=*width };
+    lengths.contains(&value.len().wrapping_sub(prefix.len()))
         && value
             .strip_prefix(prefix.as_bytes())
             .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
@@ -1395,7 +1391,7 @@ fn looks_like_key(prefix: &str, value: &[u8]) -> bool {
 /// A complete single-column GET or REPLACE response using mtd's compact
 /// integer encodings. The general parser handles any unrecognized prefix.
 /// Probe only bytes: on a miss all streaming and verification state is intact.
-fn compact_reply(conn: usize, data: &[u8], prefix: &str) -> Option<Parsed<'static, (usize, u16)>> {
+fn compact_reply(conn: usize, data: &[u8], fmt: &KeyFmt) -> Option<Parsed<'static, (usize, u16)>> {
     let (seq, body) = match data {
         [0x93, seq @ 0..=0x7f, body @ ..] => (u16::from(*seq), body),
         [0x93, 0xcc, seq, body @ ..] => (u16::from(*seq), body),
@@ -1412,7 +1408,7 @@ fn compact_reply(conn: usize, data: &[u8], prefix: &str) -> Option<Parsed<'stati
     let value = body.get(header..body_len)?;
     Some(Parsed::Complete {
         consumed: data.len() - body.len() + body_len,
-        miss: looks_like_key(prefix, value),
+        miss: looks_like_key(fmt, value),
         id: (conn, seq),
         error,
     })
@@ -2208,7 +2204,7 @@ mod tests {
     #[test]
     fn only_one_key_shaped_column_counts_as_a_get_miss() {
         let mut proto = MasstreeProtocol {
-            key_prefix: "u:".into(),
+            key_prefix: ("u:".into(), 0),
             ..Default::default()
         };
         for (wire, miss) in [

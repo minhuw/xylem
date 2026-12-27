@@ -133,6 +133,7 @@ pub struct MemcachedBinaryProtocol {
     /// Per-connection sequence numbers for receive
     conn_recv_seq: HashMap<usize, u64>,
     key_prefix: String,
+    pub(super) key_width: usize,
     /// Insert phase state (None = no insert phase, go straight to measurement)
     pub insert_phase: Option<InsertPhaseState>,
     /// UDP framing and reassembly; `None` over byte streams
@@ -159,6 +160,7 @@ impl MemcachedBinaryProtocol {
             conn_send_seq: HashMap::new(),
             conn_recv_seq: HashMap::new(),
             key_prefix: "key:".to_string(),
+            key_width: 0,
             insert_phase: None,
             udp: None,
         }
@@ -224,7 +226,11 @@ impl MemcachedBinaryProtocol {
         key: Option<u64>,
         value_size: usize,
     ) {
-        let key = key.map(|key| format!("{}{key}", self.key_prefix)).unwrap_or_default();
+        let key = match (key, self.key_width) {
+            (None, _) => String::new(),
+            (Some(key), 0) => [self.key_prefix.as_str(), &key.to_string()].concat(),
+            (Some(key), width) => format!("{}{key:0width$}", self.key_prefix),
+        };
         let key_len = key.len() as u16;
         let body_len = (extras.len() + key.len() + value_size) as u32;
         let header = BmcHeader::new_request(opcode, key_len, extras.len() as u8, body_len);

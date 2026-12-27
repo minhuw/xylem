@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use xylem_core::stats::SamplingPolicy;
 use xylem_core::traffic_group::{PolicyConfig, TimestampSourceConfig};
+use xylem_protocols::{configs::key_width, MemcachedConfig};
 
 mod keys;
 pub mod ntcp;
@@ -1200,10 +1201,14 @@ fn parse_protocol_config(
         }
         ProtocolKind::MemcachedBinary => {
             let config = parse_typed_config(pc, "Memcached", group_idx, group_name)?;
+            let c: &MemcachedConfig = &config;
+            key_width(c.key_size, &c.keys, &c.operations, &c.insert_phase)?;
             Ok(ProtocolConfig::MemcachedBinary(config))
         }
         ProtocolKind::MemcachedAscii => {
             let config = parse_typed_config(pc, "Memcached", group_idx, group_name)?;
+            let c: &MemcachedConfig = &config;
+            key_width(c.key_size, &c.keys, &c.operations, &c.insert_phase)?;
             Ok(ProtocolConfig::MemcachedAscii(config))
         }
         ProtocolKind::Http => {
@@ -1251,6 +1256,7 @@ fn parse_protocol_config(
                     group_idx, group_name
                 )
             })?;
+            key_width(config.key_size, &config.keys, &config.operations, &config.insert_phase)?;
             Ok(ProtocolConfig::Masstree(config))
         }
         ProtocolKind::Dns => {
@@ -2099,6 +2105,29 @@ file = "results/test.json"
         let mut config: ProfileConfig = toml::from_str(&profile)?;
         config.validate()?;
         Ok(config)
+    }
+
+    #[test]
+    fn fixed_key_size_checks_every_range_at_profile_load() {
+        use serde_json::json;
+        for protocol in ["memcached-ascii", "memcached-binary", "masstree"] {
+            let mut p = udp_profile(protocol, "tcp", "").unwrap();
+            let mut pc = json!({"key_size": 10,
+                "keys": {"strategy": "random", "max": 1000000, "value_size": 64}});
+            let mut check = |pc: &serde_json::Value| {
+                p.traffic_groups[0].protocol_config = Some(pc.clone());
+                p.validate().map_err(|e| e.to_string())
+            };
+            check(&pc).unwrap();
+            pc["keys"]["max"] = json!(1000001);
+            let error = "key_size 10 with prefix \"key:\" needs 11 bytes";
+            assert_eq!(check(&pc).unwrap_err(), error);
+            pc["keys"]["max"] = json!(1);
+            pc["insert_phase"] = json!({"key_count": 1000001});
+            assert_eq!(check(&pc).unwrap_err(), error);
+            pc["keys"] = json!({"strategy": "sequential", "value_size": 64});
+            assert!(check(&pc).unwrap_err().contains("sequential"));
+        }
     }
 
     #[test]

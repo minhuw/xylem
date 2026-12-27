@@ -53,8 +53,49 @@ fn binary_set(key: &str, value_len: usize) -> Vec<u8> {
     .concat()
 }
 
+#[test]
+fn fixed_key_size_matches_across_fill_get_and_set() {
+    use xylem_protocols::workload::{self, CommandSelector, WeightedCommandSelector as Selector};
+    fn select<T: Clone + Send + 'static>(op: T, current: u64) -> Box<dyn CommandSelector<T>> {
+        let keys = KeyGeneration::RoundRobin { max: 1_000_000, current };
+        let keys = vec![Box::new(keys) as Box<dyn xylem_protocols::KeyGenerator>];
+        Box::new(Selector::with_per_command_keys(vec![(op, 1.0)], keys, Some(1)).unwrap())
+    }
+    let cfg = serde_json::json!({"key_size": 10, "insert_phase": {},
+        "keys": {"strategy": "round-robin", "max": 1000000, "value_size": 1}});
+    let mc = serde_json::from_value(cfg.clone()).unwrap();
+    let mt = serde_json::from_value(cfg).unwrap();
+    for (n, key) in [(0, "key:000000"), (7, "key:000007"), (999999, "key:999999")] {
+        let mut ascii = MemcachedAsciiProtocol::from_config(&mc, None).unwrap();
+        let mut binary = MemcachedBinaryProtocol::from_config(&mc, None).unwrap();
+        let mut tree = MasstreeProtocol::from_config(&mt, None).unwrap();
+        tree.mark_handshake_done(0);
+        workload::InsertPhaseState::partition(&mut ascii.insert_phase, n, 1000000);
+        workload::InsertPhaseState::partition(&mut binary.insert_phase, n, 1000000);
+        workload::InsertPhaseState::partition(&mut tree.insert_phase, n, 1000000);
+        let set = format!("set {key} 0 0 1\r\nx\r\n");
+        assert_eq!(ascii.next_request(0).data, set.as_bytes());
+        assert_eq!(binary.next_request(0).data, binary_set(key, 1));
+        assert_eq!(tree.next_request(0).data, masstree_set(0, key, b"x"));
+        let n = n as u64;
+        ascii = ascii.with_operations(select(AsciiOp::Get, n));
+        binary = binary.with_operations(select(BinaryOp::Get, n));
+        tree = tree.with_operations(select(MasstreeOp::Get, n));
+        assert_eq!(ascii.next_request(0).data, format!("get {key}\r\n").as_bytes());
+        assert_eq!(binary.next_request(0).data, binary_get(key));
+        assert_eq!(tree.next_request(0).data, masstree_get(1, key));
+        ascii = ascii.with_operations(select(AsciiOp::Set, n));
+        binary = binary.with_operations(select(BinaryOp::Set, n));
+        tree = tree.with_operations(select(MasstreeOp::Set, n));
+        assert_eq!(ascii.next_request(0).data, set.as_bytes());
+        assert_eq!(binary.next_request(0).data, binary_set(key, 1));
+        assert_eq!(tree.next_request(0).data, masstree_set(2, key, b"x"));
+    }
+}
+
 fn seeded_random_get_config() -> MemcachedConfig {
     MemcachedConfig {
+        key_size: None,
         keys: KeysConfig::Random {
             max: 1000,
             value_size: 8,
@@ -72,6 +113,7 @@ fn seeded_random_get_config() -> MemcachedConfig {
 
 fn seeded_zipfian_set_config() -> MemcachedConfig {
     MemcachedConfig {
+        key_size: None,
         keys: KeysConfig::Zipfian {
             n: 50,
             theta: 0.99,
@@ -92,6 +134,7 @@ fn seeded_zipfian_set_config() -> MemcachedConfig {
 /// size and the keys value size.
 fn round_robin_empty_insert_phase_config() -> MemcachedConfig {
     MemcachedConfig {
+        key_size: None,
         keys: KeysConfig::RoundRobin {
             max: 3,
             value_size: 2,

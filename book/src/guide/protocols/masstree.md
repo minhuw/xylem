@@ -52,7 +52,7 @@ Every Masstree message is a MessagePack array. The structure depends on the comm
 **GET response**: `[seq, 3, column...]`
 - A hit carries every column of the row (one for a value stored by SET); a
   miss echoes the request, `[seq, 3, key_string]`
-- With verification off, a single column that looks like a key (the configured prefix followed by 1 to 20 decimal digits) counts in `requests.misses`, even if it is a stored value.
+- With verification off, a single column that looks like a key (the prefix followed by decimal digits that fill `key_size`, or 1 to 20 digits when omitted) counts in `requests.misses`, even if it is a stored value.
 
 **SET (REPLACE) request**: `[seq, 8, key_string, value_string]`
 - Four elements: sequence, command 8, key, value
@@ -176,6 +176,9 @@ protocol_config = { operation = "checkpoint" }
 Now you're testing a realistic mix: mostly reads, some writes, occasional range scans, and periodic checkpoints.
 
 ### Key Distributions
+
+`key_size` in `protocol_config` sets the total key length in bytes, including the prefix. With `key_size = 10`, key 7 is `key:000007` during fill and measurement.
+The largest key must fit. Group and command keys must use bounded distributions.
 
 Uniform random keys rarely reflect production workloads. Real systems exhibit skew—some records are hot, others are cold.
 

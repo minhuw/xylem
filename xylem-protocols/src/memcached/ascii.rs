@@ -23,6 +23,7 @@ pub struct MemcachedAsciiProtocol {
     /// Per-connection sequence numbers for receive
     conn_recv_seq: HashMap<usize, u64>,
     key_prefix: String,
+    pub(super) key_width: usize,
     /// Insert phase state
     pub insert_phase: Option<InsertPhaseState>,
     /// UDP framing and reassembly; `None` over byte streams
@@ -49,6 +50,7 @@ impl MemcachedAsciiProtocol {
             conn_send_seq: HashMap::new(),
             conn_recv_seq: HashMap::new(),
             key_prefix: "key:".to_string(),
+            key_width: 0,
             insert_phase: None,
             udp: None,
         }
@@ -106,7 +108,9 @@ impl MemcachedAsciiProtocol {
 
     fn push_key(&self, buf: &mut Vec<u8>, key: u64) {
         buf.extend_from_slice(self.key_prefix.as_bytes());
-        buf.extend_from_slice(key.to_string().as_bytes());
+        let digits = key.to_string();
+        buf.resize(buf.len() + self.key_width.saturating_sub(digits.len()), b'0');
+        buf.extend_from_slice(digits.as_bytes());
     }
 
     /// Encode a storage command for a specific key and value size

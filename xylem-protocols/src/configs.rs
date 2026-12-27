@@ -621,6 +621,28 @@ impl<P> OperationsConfig<P> {
     }
 }
 
+/// Decimal width for all commands and the insert phase, or zero for unpadded keys.
+pub fn key_width<P>(
+    size: Option<usize>,
+    keys: &KeysConfig,
+    ops: &Option<OperationsConfig<P>>,
+    insert: &Option<InsertPhaseConfig>,
+) -> anyhow::Result<usize> {
+    let Some(size) = size else { return Ok(0) };
+    let error = || anyhow::anyhow!("key_size cannot be used with sequential keys");
+    let mut count = keys.keyspace_size().ok_or_else(error)?;
+    if let Some(OperationsConfig::Weighted { commands }) = ops {
+        for k in commands.iter().filter_map(|c| c.keys.as_ref()) {
+            count = count.max(k.keyspace_size().ok_or_else(error)?);
+        }
+    }
+    count = count.max(insert.as_ref().and_then(|i| i.key_count).unwrap_or(0));
+    let prefix = keys.prefix();
+    let need = prefix.len() + count.saturating_sub(1).to_string().len();
+    anyhow::ensure!(size >= need, "key_size {size} with prefix {prefix:?} needs {need} bytes");
+    Ok(size - prefix.len())
+}
+
 /// Memcached operation mix
 pub type MemcachedOperationsConfig = OperationsConfig<MemcachedCommandParams>;
 
@@ -649,6 +671,9 @@ pub struct MemcachedConfig {
     /// Key generation strategy
     #[serde(default)]
     pub keys: KeysConfig,
+    /// Length of every key in bytes, prefix included: the number is padded with
+    /// leading zeros. When omitted, keys are not padded.
+    pub key_size: Option<usize>,
     /// Operation every request executes (default: GET): get, set, add,
     /// replace, delete, incr, decr, touch or mget. Set this or `operations`.
     #[serde(default)]
@@ -753,6 +778,9 @@ pub struct MasstreeConfig {
     /// Key generation configuration
     #[serde(default)]
     pub keys: KeysConfig,
+    /// Length of every key in bytes, prefix included: the number is padded with
+    /// leading zeros. When omitted, keys are not padded.
+    pub key_size: Option<usize>,
     /// Operation every request performs (default: get): get, set, put,
     /// remove, scan or checkpoint. Set this or `operations`.
     #[serde(default)]

@@ -343,6 +343,7 @@ fn redis_standalone_rejects_unsupported_configs() {
 /// its own count and value size.
 fn memcached_set_config() -> MemcachedConfig {
     MemcachedConfig {
+        key_size: None,
         keys: KeysConfig::Random {
             max: 100,
             value_size: 5,
@@ -361,6 +362,7 @@ fn memcached_set_config() -> MemcachedConfig {
 /// GET over zipfian keys; the insert phase takes its count and size from the keys.
 fn memcached_get_config() -> MemcachedConfig {
     MemcachedConfig {
+        key_size: None,
         keys: KeysConfig::Zipfian {
             n: 3,
             theta: 0.99,

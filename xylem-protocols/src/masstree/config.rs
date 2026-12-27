@@ -1,4 +1,5 @@
 //! Config-aware Masstree construction.
+use crate::configs::key_width;
 use crate::configs::{MasstreeCommandParams, MasstreeConfig, OperationsConfig, ValueSizeConfig};
 use crate::masstree::{MasstreeOp, MasstreeProtocol};
 use crate::workload::CommandSelector;
@@ -20,6 +21,8 @@ impl MasstreeProtocol {
         )
         .with_operations(config.operation_selector(seed)?);
         protocol.global_keys_only = !protocol.selector.has_per_command_keys();
+        protocol.key_prefix.1 =
+            key_width(config.key_size, &config.keys, &config.operations, &config.insert_phase)?;
         if let Some(sizes) = &config.value_size {
             protocol = protocol.with_value_size_generator(sizes.to_generator(seed)?);
         }

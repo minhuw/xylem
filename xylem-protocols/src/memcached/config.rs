@@ -1,5 +1,6 @@
 //! Config-aware Memcached construction.
 
+use crate::configs::key_width;
 use crate::configs::{MemcachedCommandParams, MemcachedConfig, OperationsConfig};
 use crate::memcached::{MemcachedAsciiProtocol, MemcachedBinaryProtocol, MemcachedOp};
 use crate::workload::{CommandSelector, ValueSizeGenerator};
@@ -103,6 +104,8 @@ macro_rules! from_config {
         )
         .with_operations(config.operation_selector(seed)?)
         .with_key_prefix(config.keys.prefix().to_string());
+        protocol.key_width =
+            key_width(config.key_size, &config.keys, &config.operations, &config.insert_phase)?;
         if let Some(sizes) = config.value_size_generator(seed)? {
             protocol = protocol.with_value_size_generator(sizes);
         }

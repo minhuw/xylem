@@ -261,6 +261,7 @@ fn redis_constructor_uses_command_parameters_and_rejects_invalid_settings() {
 #[test]
 fn normal_set_sizes_and_round_robin_keys_reach_both_memcached_formats() {
     let config = MemcachedConfig {
+        key_size: None,
         keys: KeysConfig::RoundRobin {
             max: 2,
             value_size: 3,
