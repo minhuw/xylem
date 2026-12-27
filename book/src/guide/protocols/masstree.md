@@ -445,9 +445,9 @@ An external or synthetic responder can reproduce the exact byte sequence for `(s
 
 #### Verification Errors and Run Verdict
 
-Any `GET` mismatch is counted as a named error in `requests.errors` / `requests.errors_by_kind`, recorded in `traffic_groups[].verification` (including `verified`, `failures`, and `first_mismatch` with `kind`, `key`, `offset`, `expected`, `actual`, `expected_len`, `actual_len`, `detail`), and fails the `verification` validity check (`verdict = "invalid_run"`, exit code `3`):
+Any mismatch is counted as a named error in `requests.errors` / `requests.errors_by_kind`, recorded in `traffic_groups[].verification` (including `verified`, `failures`, and `first_mismatch` with `kind`, `key`, `offset`, `expected`, `actual`, `expected_len`, `actual_len`, `detail`), and fails the `verification` validity check (`verdict = "invalid_run"`, exit code `3`):
 
-- `ValueMismatch` — a byte differs from the expected pattern, the column is longer than `value_size`, or the first GET column is not a MessagePack string/binary value.
+- `ValueMismatch` — a byte differs from the expected pattern, the column is longer than `value_size`, or the first GET column is not a MessagePack string/binary value. Also a `GET` response to another command (`first_mismatch` then names no key), or another command's response to a `GET`.
 - `ShortValue` — the returned value is shorter than `value_size`.
 - `UnexpectedMiss` — the server echoed `[seq, 3, key]` (Masstree `mtd` miss response).
 

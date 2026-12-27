@@ -216,7 +216,7 @@ impl Protocol for MemcachedAsciiProtocol {
         };
         let seq = next_conn_seq(&mut self.conn_recv_seq, conn_id);
         if let Some(verify) = &mut self.workload.verify {
-            return Ok(verify.check((conn_id, seq), (len, miss, error), hit(&data[..len])));
+            return Ok(verify.check((conn_id, seq), (len, miss, error), &data[..len]));
         }
         Ok(Parsed::Complete {
             consumed: len,
@@ -294,7 +294,7 @@ fn response_end(data: &[u8]) -> Result<Option<ResponseEnd<'_>>> {
 }
 
 /// The key and value of the complete reply to a get that found its key
-fn hit(reply: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(super) fn hit(reply: &[u8]) -> Option<(&[u8], &[u8])> {
     let line_end = reply.windows(2).position(|w| w == b"\r\n")?;
     let mut fields = reply[..line_end].split(u8::is_ascii_whitespace);
     fields.next().filter(|&word| word == b"VALUE")?;

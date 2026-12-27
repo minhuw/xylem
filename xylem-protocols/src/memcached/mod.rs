@@ -120,22 +120,25 @@ struct VerifyState {
 }
 
 impl VerifyState {
-    /// The outcome of a complete reply; `hit` is the key and value it holds,
-    /// if it is that of a GET that found its key
+    /// The outcome of the complete reply `reply`: that of the GET due, or else
+    /// a SET's, which only `STORED` answers
     fn check<'a>(
         &mut self,
         id: (usize, u64),
         (consumed, miss, error): ResponseEnd<'a>,
-        hit: Option<(&[u8], &[u8])>,
+        reply: &[u8],
     ) -> Parsed<'a, (usize, u64)> {
         let due = self.due.get_mut(&id.0).and_then(|due| due.pop_front_if(|get| get.0 == id.1));
         let error = match (error, due) {
-            (None, Some((_, key))) => self.check_get(&key, miss, hit),
+            (None, Some((_, key))) => self.check_get(&key, miss, ascii::hit(reply)),
+            (None, None) if reply != b"STORED\r\n" => self.check_get(b"", miss, None),
             (error, _) => error.map(error_reply),
         };
         Parsed::Complete { consumed, id, error, miss: false }
     }
 
+    /// `hit` is the key and value the reply holds, if it is that of a GET that
+    /// found its key; `key` is empty if no GET is due but a SET
     fn check_get(
         &mut self,
         key: &[u8],
@@ -144,6 +147,7 @@ impl VerifyState {
     ) -> Option<ErrorReply<'static>> {
         let size = self.value_size;
         let (kind, detail, offset, expected, actual) = match hit {
+            None if key.is_empty() => ("ValueMismatch", "SET reply is not STORED", 0, None, None),
             None if miss => ("UnexpectedMiss", "GET key not found (miss)", 0, None, None),
             None => ("ValueMismatch", "GET reply holds no value", 0, None, None),
             Some((other, _)) if other != key => {
@@ -170,7 +174,7 @@ impl VerifyState {
         self.report.failures += 1;
         self.report.first_mismatch.get_or_insert_with(|| VerificationMismatch {
             kind: kind.to_string(),
-            key: Some(String::from_utf8_lossy(key).into_owned()),
+            key: (!key.is_empty()).then(|| String::from_utf8_lossy(key).into_owned()),
             offset,
             expected,
             actual,

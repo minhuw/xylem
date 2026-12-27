@@ -648,4 +648,40 @@ mod tests {
             assert_eq!(first, failure.map(|(_, offset)| (own.to_string(), offset)));
         }
     }
+
+    /// Where a SET or an insert is due, only `STORED` is right
+    #[test]
+    fn verify_takes_only_stored_for_a_set() {
+        let set = serde_json::json!({ "strategy": "weighted", "commands": [
+            { "name": "set", "weight": 1.0 }
+        ] });
+        let config = config(serde_json::json!({
+            "keys": { "strategy": "round-robin", "max": 9, "value_size": 2 },
+            "insert_phase": { "key_count": 1 }, "verify": true, "operations": set
+        }));
+        for (reply, kind) in [
+            ("STORED\r\n", None),
+            ("SERVER_ERROR busy\r\n", Some("SERVER_ERROR")),
+            ("NOT_STORED\r\n", Some("ValueMismatch")),
+            ("END\r\n", Some("ValueMismatch")),
+            ("VALUE key:0 0 2\r\nxx\r\nEND\r\n", Some("ValueMismatch")),
+        ] {
+            let mut protocol = MemcachedAsciiProtocol::from_config(&config, None).unwrap();
+            // The insert, then the SET
+            for seq in 0..2 {
+                protocol.next_request(3);
+                match protocol.parse_response(3, reply.as_bytes()).unwrap() {
+                    Parsed::Complete { consumed, id, error, miss: false } => {
+                        assert_eq!((consumed, id), (reply.len(), (3, seq)));
+                        assert_eq!(error.map(|error| error.kind), kind, "{reply}");
+                    }
+                    parsed => panic!("{parsed:?}"),
+                }
+            }
+            let report = protocol.verification_report().unwrap();
+            let failures = 2 * u64::from(kind == Some("ValueMismatch"));
+            assert_eq!((report.verified, report.failures), (0, failures));
+            assert_eq!(report.first_mismatch.and_then(|first| first.key), None);
+        }
+    }
 }

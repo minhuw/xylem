@@ -311,7 +311,7 @@ impl VerifyState {
         if self.report.first_mismatch.is_none() {
             self.report.first_mismatch = Some(VerificationMismatch {
                 kind: kind.to_string(),
-                key: Some(key.to_string()),
+                key: (!key.is_empty()).then(|| key.to_string()),
                 offset,
                 expected,
                 actual,
@@ -323,6 +323,14 @@ impl VerifyState {
         ErrorReply::new(kind, detail)
     }
 
+    /// The failure of an answer to another command than the one it completes;
+    /// `key` is that of the GET due, empty if none is
+    #[cold]
+    fn wrong_kind(&mut self, key: &str) -> ErrorReply<'static> {
+        let detail = "answer to another command";
+        self.record_failure("ValueMismatch", key, 0, None, None, None, None, detail)
+    }
+
     fn verify_get(
         &mut self,
         conn_id: usize,
@@ -332,7 +340,10 @@ impl VerifyState {
         first_col: Option<&[u8]>,
         col_count: u32,
     ) -> Option<ErrorReply<'static>> {
-        let key_num = self.pending_gets.get_mut(&conn_id)?.remove(&seq)?;
+        let gets = self.pending_gets.get_mut(&conn_id);
+        let Some(key_num) = gets.and_then(|gets| gets.remove(&seq)) else {
+            return Some(self.wrong_kind(""));
+        };
         let key_str = format_key_into(key_prefix, key_num, key_buf);
         let key_bytes = key_str.as_bytes();
         let expected_size = self.expected_size;
@@ -991,6 +1002,11 @@ impl MasstreeProtocol {
         response: Response,
     ) -> Result<Parsed<'a, (usize, u16)>> {
         let id = (conn_id, response.seq as u16);
+        // The GET that an answer of another kind completes; `verify_get` takes its own
+        let due = match (&response.body, &mut self.verify) {
+            (Body::Get { .. }, _) | (_, None) => None,
+            (_, Some(v)) => v.pending_gets.get_mut(&conn_id).and_then(|gets| gets.remove(&id.1)),
+        };
         let mut miss = false;
         let error = match response.body {
             Body::Get { first_col, col_count: 1 } if self.verify.is_none() => {
@@ -1007,16 +1023,12 @@ impl MasstreeProtocol {
                     col_count,
                 )
             }),
+            Body::Unsupported => Some(ErrorReply::new("Unsupported", "Unsupported command")),
+            _ if due.is_some() => self.verify.as_mut().zip(due).map(|(v, key)| {
+                v.wrong_kind(format_key_into(&self.key_prefix, key, &mut self.key_buf))
+            }),
             Body::Done => None,
             Body::Result(code) => result_error(code),
-            Body::Unsupported => {
-                if let Some(ref mut v) = self.verify {
-                    if let Some(m) = v.pending_gets.get_mut(&conn_id) {
-                        m.remove(&(response.seq as u16));
-                    }
-                }
-                Some(ErrorReply::new("Unsupported", "Unsupported command"))
-            }
             Body::Handshake(Ok(())) => {
                 self.mark_handshake_done(conn_id);
                 None
@@ -1029,8 +1041,10 @@ impl MasstreeProtocol {
     }
 
     fn finalize_streaming_rx(&mut self, rx: MasstreeRxState) -> Option<ErrorReply<'static>> {
-        let sv = rx.verify?;
         let v = self.verify.as_mut()?;
+        let Some(sv) = rx.verify else {
+            return Some(v.wrong_kind(""));
+        };
         v.finalize_stream(&self.key_prefix, &mut self.key_buf, rx.col0_len, sv)
     }
 
@@ -2764,6 +2778,52 @@ mod tests {
             proto.reset();
             assert_eq!(proto.verification_report(), Some(VerificationReport::default()));
         }
+    }
+
+    /// A GET's answer completes no SET and a SET's no GET, whichever of the
+    /// two the sequence number belongs to
+    #[test]
+    fn verify_notices_an_answer_to_another_command() {
+        use crate::workload::KeyGeneration;
+        const SIZE: usize = 64;
+        let get = |seq: u16, size: usize| build_get_response_str(seq.into(), &vec![7; size]);
+        let set = |seq: u16| vec![0x93, u8::try_from(seq).unwrap(), 9, ResultCode::Updated as u8];
+        let wrong = Some("answer to another command".to_string());
+        let answer = |op: MasstreeOp, insert: bool, reply: &dyn Fn(u16) -> Vec<u8>| {
+            let keys = KeyGeneration::sequential(5);
+            let mut proto = MasstreeProtocol::with_workload(op, keys, SIZE).with_verify(11, SIZE);
+            if insert {
+                proto = proto.with_insert_phase(1, SIZE);
+            }
+            proto.mark_handshake_done(0);
+            let id = proto.next_request(0).request_id;
+            let (reply, mut at) = (reply(id.1), 0);
+            let error = loop {
+                match proto.parse_response(0, &reply[at..]).unwrap() {
+                    Parsed::Absorbed(n) => at += n,
+                    Parsed::Complete {
+                        consumed,
+                        id: answered,
+                        error,
+                        miss: false,
+                    } => {
+                        assert_eq!((at + consumed, answered), (reply.len(), id));
+                        break error.map(|error| error.message.to_string());
+                    }
+                    parsed => panic!("{parsed:?}"),
+                }
+            };
+            let report = proto.verification_report().unwrap();
+            (error, report.failures, report.first_mismatch.and_then(|first| first.key))
+        };
+        for insert in [false, true] {
+            assert_eq!(answer(MasstreeOp::Set, insert, &set), (None, 0, None));
+            for size in [SIZE, 2 * MAX_STREAM_STEP] {
+                let reply = |seq| get(seq, size);
+                assert_eq!(answer(MasstreeOp::Set, insert, &reply), (wrong.clone(), 1, None));
+            }
+        }
+        assert_eq!(answer(MasstreeOp::Get, false, &set), (wrong, 1, Some("key:5".to_string())));
     }
 
     /// Naive reference implementation of the documented Masstree verify formula.

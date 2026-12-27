@@ -114,12 +114,13 @@ A failed check has the consequences it has
 error names:
 
 - `ValueMismatch`: the reply is for another key, holds no value, a byte differs
-  from the pattern, or the value is longer than `value_size`.
+  from the pattern, or the value is longer than `value_size`. Also any reply but
+  `STORED` to a SET or an insert; `first_mismatch` then names no key.
 - `ShortValue`: the value is shorter than `value_size`.
 - `UnexpectedMiss`: `END` without a value. Every key must have been stored, so
   it does not count in `requests.misses`.
 
-Only replies to GETs are checked. Error lines keep their own names.
+`verified` counts replies to GETs only. Error lines keep their own names.
 
 ## Error Replies
 
