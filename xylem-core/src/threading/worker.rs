@@ -1576,7 +1576,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     }
 
     /// Anchor every connection's schedule at `start_ns` and reschedule the
-    /// connections that can send
+    /// connections that can send, as of `start_ns`
     fn anchor_schedules(&mut self, start_ns: u64) {
         self.pool.anchor_schedules(start_ns);
         for connection_id in self.pool.connection_ids().to_vec() {
@@ -1585,7 +1585,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             };
             let protocol =
                 self.protocols.get(&state.group_id()).expect("Protocol not found for group_id");
-            self.pool.try_schedule_connection(connection_id, protocol);
+            self.pool
+                .try_schedule_connection_with_time(connection_id, protocol, Some(start_ns));
         }
     }
 
@@ -6078,6 +6079,56 @@ mod tests {
         let factory = FakeFactory::default();
         let worker = group_worker(&factory, 1, 1000, Box::new(FixedRatePolicy::new(1000.0)));
         assert_arrivals_from_the_end_on_are_not_sent(worker);
+    }
+
+    fn assert_late_anchor(mut w: Worker<FakeGroup, FakeProtocol>, start: u64, first: u64, n: u64) {
+        w.anchor_schedules(start);
+        assert_eq!(w.pool.peek_next_ready_time(), Some(first));
+        let end = start + 20_000_000;
+        while w.send_requests_before(timing::time_ns(), end).unwrap() > 0 {}
+        w.record_unsent(end);
+        let c = w.stats.request_counts_global();
+        assert!(c.sent > 0 && c.sent + c.unsent == n, "{c:?}");
+    }
+
+    #[test]
+    fn late_anchor_fixed_rate_counts_all_arrivals() {
+        let _clock = timing::test_clock::TestClock::start();
+        let start = timing::time_ns();
+        timing::test_clock::advance(Duration::from_millis(12));
+        let f = FakeFactory::default();
+        let s = UniformPolicyScheduler::fixed_rate(1000.0);
+        assert_late_anchor(fake_worker(&f, 1000, Box::new(s)), start, start, 20);
+    }
+
+    #[test]
+    fn late_anchor_group_dispatch_counts_all_arrivals() {
+        let _clock = timing::test_clock::TestClock::start();
+        let start = timing::time_ns();
+        timing::test_clock::advance(Duration::from_millis(12));
+        let f = FakeFactory::default();
+        let p = Box::new(crate::scheduler::FixedRatePolicy::new(1000.0));
+        assert_late_anchor(group_worker(&f, 1, 1000, p), start, start, 20);
+    }
+
+    #[test]
+    fn late_anchor_poisson_matches_on_time_start() {
+        let _clock = timing::test_clock::TestClock::start();
+        let start = timing::time_ns() + 1_000_000;
+        let make = |f| {
+            let s = UniformPolicyScheduler::new(|| {
+                Box::new(crate::scheduler::PoissonPolicy::with_seed(1000.0, Some(7)).unwrap())
+            });
+            fake_worker(f, 1000, Box::new(s))
+        };
+        let (f0, f1) = (FakeFactory::default(), FakeFactory::default());
+        let mut on_time = make(&f0);
+        on_time.anchor_schedules(start);
+        let first = on_time.pool.peek_next_ready_time().unwrap();
+        on_time.record_unsent(start + 20_000_000);
+        let total = on_time.stats.request_counts_global().unsent;
+        timing::test_clock::advance(Duration::from_millis(13));
+        assert_late_anchor(make(&f1), start, first, total);
     }
 
     #[test]
