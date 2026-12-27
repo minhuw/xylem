@@ -83,11 +83,22 @@ pub fn interval(blocks: &[Block]) -> Option<[f64; 3]> {
 pub struct Look {
     pub p99: Option<[f64; 3]>,
     pub over: bool,
+    pub below: bool,
     pub reached: bool,
     pub decisions: Vec<serde_json::Value>,
 }
 
 impl Look {
+    pub fn next_reason(&self, role: &str) -> &'static str {
+        if self.over {
+            "Over"
+        } else if role == "confirm" && !self.below {
+            "Undecided"
+        } else {
+            "Held"
+        }
+    }
+
     pub fn decide(
         &mut self,
         bins: &[(f64, f64)],
@@ -104,10 +115,10 @@ impl Look {
         self.p99 = interval(blocks);
         let within = |[q, l, u]: [f64; 3]| l >= (1.0 - accuracy) * q && u <= (1.0 + accuracy) * q;
         self.reached = !probe && !self.over && blocks.len() >= 4 && self.p99.is_some_and(within);
-        let below = s + h < limit;
-        let holds = probe && below;
+        self.below = s + h < limit;
+        let holds = probe && self.below;
         // The limit's own load also has to show that the backlog doesn't grow
-        let accurate = self.reached && (below || !confirm);
+        let accurate = self.reached && (self.below || !confirm);
         let text = match () {
             _ if self.over => "Backlog growth above limit",
             _ if cap && self.reached => "Duration cap, accuracy reached",
@@ -159,6 +170,10 @@ impl Search {
         }
         if self.share.is_none() {
             // First or second confirmation of high
+            if !over && !look.below {
+                self.high = rate * 1.03;
+                return Some(self.high);
+            }
             if !over {
                 *self = Self::new(true);
                 self.low = rate;
@@ -176,8 +191,10 @@ impl Search {
             self.order.insert(self.order.iter().position(|&s| s == 0.1).unwrap(), 0.5);
         } else {
             let share = self.share.unwrap();
-            if share == 1.0 && over {
-                self.high = rate;
+            if share == 1.0 && (over || !look.below) {
+                if over {
+                    self.high = rate;
+                }
                 self.low *= 0.97;
                 return Some(self.low);
             }
@@ -290,10 +307,46 @@ mod tests {
     fn probe(plan: &mut Search, rate: f64, over: bool, q: f64) -> Option<f64> {
         let look = Look {
             over,
+            below: !over,
             p99: Some([q, q * 0.98, q * 1.02]),
             ..Look::default()
         };
         plan.advance(rate, &look, 7, false)
+    }
+
+    #[test]
+    fn undecided_low_retreats_without_replacing_high() {
+        let mut p = Search { low: 100.0, ..Search::new(true) };
+        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
+        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
+        assert_eq!(p.advance(100.0, &Look::default(), 7, false), Some(97.0));
+        assert_eq!((p.role, p.share, p.limit_found), ("confirm", Some(1.0), false));
+        assert_eq!(probe(&mut p, 97.0, false, 1.0), Some(48.5));
+        assert_eq!(probe(&mut p, 48.5, false, 1.0), Some(102.0));
+        probe(&mut p, 102.0, true, 1.0);
+        assert_eq!((p.limit_found, p.low), (true, 97.0));
+    }
+
+    #[test]
+    fn undecided_high_retries_above_the_same_low_on_either_check() {
+        for second in [false, true] {
+            let mut p = Search { low: 100.0, ..Search::new(true) };
+            assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
+            if second {
+                assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
+                assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(50.0));
+                assert_eq!(probe(&mut p, 50.0, false, 1.0), Some(102.0));
+            }
+            let higher = 102.0 * 1.03;
+            assert_eq!(p.advance(102.0, &Look::default(), 7, false), Some(higher));
+            assert_eq!((p.role, p.share, p.low, p.limit_found), ("confirm", None, 100.0, false));
+            let next = probe(&mut p, higher, true, 1.0);
+            assert_eq!(p.limit_found, second);
+            if !second {
+                assert_eq!(next, Some(100.0));
+                assert_eq!(p.high, higher);
+            }
+        }
     }
 
     #[test]

@@ -365,7 +365,7 @@ fn run_scan(
         let next = next_load(config, number, previous, exhausted, &mut plan, elapsed);
         let reason = match next {
             Ok((r, ..)) if config.scan.as_ref().unwrap().search_from.is_some() => {
-                let why = if look.over { "Over" } else { "Held" };
+                let why = look.next_reason(role);
                 format!("{why}. Next {} load at {r}.", plan.role)
             }
             Ok((r, ..)) => format!("The next listed rate is {r}."),
