@@ -6107,7 +6107,9 @@ mod tests {
         let io = factory.0.clone();
         io.lock().unwrap().capacity = Some(4);
         let start_ns = worker.pool.get_state(0).unwrap().intended_send_time().unwrap();
-        worker.send_requests().unwrap();
+        // As the run loop does: the arrival at the end isn't the window's, however
+        // late this runs
+        worker.send_requests_before(timing::time_ns(), start_ns + 1).unwrap();
         assert!(worker.pool.get_state(0).unwrap().is_write_blocked());
         worker.record_unsent(start_ns + 1);
         let counts = worker.stats.request_counts_global();
