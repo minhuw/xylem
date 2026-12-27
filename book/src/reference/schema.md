@@ -465,6 +465,28 @@ edges in Unix microseconds, outcomes and reasons to continue or stop. Completing
 the list exits 0 even with `over` or `invalid`. A `fault` or expired drain stops
 the scan with status 3. Program errors exit 1.
 
+Use either `rates` or a positive starting rate `search_from`. The latter refuses
+`warmup_ramp` and requires `accuracy`, a fraction strictly between 0 and 1. With `rates`, omit `accuracy`
+for fixed lengths. With accuracy, use user or `nic` timestamps and divide the
+maximum duration into 48 equal blocks of whole `stats.bucket_duration` buckets.
+
+A curve load checks the 99% p99 interval at 6, 12, 24 and 48 blocks. A search
+probe checks growth at 3, 6 and 12 blocks. Confirmations use all five looks.
+The live growth interval uses 99% and `outcome.max_backlog_growth`. The finished
+outcome still uses 95%. An early decision closes the window at the first bucket
+edge at least 100 ms ahead, subject to the cap. The index records each load's
+role, share as a fraction, decisions, and p99 estimate and bounds at the deciding
+look. `accuracy_reached` reports whether the deciding interval fits the requested
+accuracy, even at the cap, and stays false for probes, overload or fewer than
+four blocks. If either upper check or any load at share 1.0 is `invalid`, Xylem
+still writes the `limit` it finds with `limit_confirmed` set to false.
+Disjoint half-load intervals set `loads_affect_each_other`.
+
+Optional `max_duration` stops before a load whose warm-up, maximum window and
+full drain timeout would not fit. An invalid outcome due to `client idle time`
+or `client idle time not measured` ends a `search_from` scan with status 3,
+while a fixed `rates` list continues.
+
 ### Sampling Policy
 
 **`[traffic_groups.sampling_policy]`** - Latency storage. If the section is

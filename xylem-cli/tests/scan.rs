@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use xylem_cli::config::ProfileConfig;
 
 fn profile() -> Value {
@@ -68,11 +68,22 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
         }
         let mut frame = [0; 16];
         let mut count = 0;
+        socket.set_nodelay(mode == "paced").unwrap();
+        let mut due = Instant::now();
         while socket.read_exact(&mut frame).is_ok() {
             assert_eq!(u32::from_le_bytes(frame[..4].try_into().unwrap()), count);
             count += 1;
             if mode == "close" {
                 break;
+            }
+            if mode == "paced" {
+                // One reply every 500 us while the queue is nonempty.
+                let now = Instant::now();
+                if now > due + Duration::from_millis(5) {
+                    due = now;
+                }
+                due += Duration::from_micros(500);
+                thread::sleep(due.saturating_duration_since(now));
             }
             if mode != "stall" {
                 socket.write_all(&frame).unwrap();
@@ -229,4 +240,114 @@ fn a_fault_or_exhausted_drain_stops_before_the_next_load() {
         assert_eq!(index["ended"], reason);
         assert_eq!(results.len(), 1);
     }
+}
+
+#[test]
+fn missing_idle_time_stops_only_a_search() {
+    let mut v = profile();
+    v["outcome"]["min_idle_ratio"] = json!(0.05);
+    assert_eq!(scan(v.clone(), "echo", 0).1.len(), 3);
+    v["experiment"]["duration"] = json!("1920ms");
+    v["scan"] = json!({"search_from":1000,"accuracy":0.05,"max_duration":"2s"});
+    let (_, results) = scan(v, "echo", 3);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["outcome"]["reason"], "client idle time not measured");
+}
+
+#[test]
+fn empty_buckets_from_an_idle_worker_reach_every_look() {
+    let mut v = profile();
+    v["scan"] = json!({"rates":[1], "accuracy":0.05});
+    v["experiment"]["duration"] = json!("480ms");
+    v["experiment"]["warmup"] = json!("0s");
+    v["stats"]["bucket_duration"] = json!("10ms");
+    let (index, results) = scan(v, "echo", 0);
+    let load = &index["loads"][0];
+    assert_eq!(load["accuracy_reached"], false);
+    assert!(load["p99_high_us"].is_null());
+    assert_eq!(load["decisions"].as_array().unwrap().len(), 4);
+    assert_eq!(results[0]["experiment"]["duration_secs"], 0.48);
+}
+
+#[test]
+fn search_measures_a_paced_echo_server() {
+    let mut v = profile();
+    let cpus = xylem_core::threading::get_available_core_ids().unwrap();
+    v["traffic_groups"][0]["threads"] = json!([cpus.last().unwrap()]);
+    v["traffic_groups"][0]["max_pending_per_connection"] = json!(64);
+    v["experiment"]["duration"] = json!("960ms");
+    v["experiment"]["warmup"] = json!("0s");
+    v["experiment"]["drain_timeout"] = json!("1s");
+    v["stats"]["bucket_duration"] = json!("20ms");
+    v["outcome"] =
+        json!({"max_backlog_growth":0.01,"max_request_window_ratio":1.0,"max_cpu_wait_ratio":1.0});
+    v["scan"] = json!({"search_from":1300,"accuracy":0.5,"max_duration":"25s"});
+    let (index, results) = scan(v, "paced", 0);
+    let loads = index["loads"].as_array().unwrap();
+    let checks = loads.iter().rev().take_while(|e| e["role"] != "search");
+    let valid = checks.filter(|e| e["role"] == "confirm").all(|e| e["outcome"] != "invalid");
+    assert_eq!(index["limit_confirmed"], valid, "{index}");
+    let limit = index["limit"].as_f64().unwrap();
+    assert!((1800.0..=2160.0).contains(&limit), "{index}");
+    for (entry, result) in loads.iter().zip(results) {
+        let t = result["experiment"]["duration_secs"].as_f64().unwrap();
+        let q = &result["global"]["requests"];
+        let count = q["sent"].as_u64().unwrap() + q["unsent"].as_u64().unwrap();
+        assert!((count as f64 - t * entry["rate"].as_f64().unwrap()).abs() <= 1.0);
+        if entry["role"] == "search" {
+            assert!(t <= 0.24);
+        }
+        if entry["role"] == "search" || entry["outcome"] == "over" {
+            assert_eq!(entry["accuracy_reached"], false);
+        }
+    }
+}
+
+#[test]
+fn accuracy_requires_whole_blocks_and_immediate_timestamps() {
+    for scan in [
+        json!({"search_from":10}),
+        json!({"rates":[10],"search_from":10,"accuracy":0.05}),
+        json!({"rates":[10],"accuracy":0.05}),
+    ] {
+        let mut v = profile();
+        v["scan"] = scan;
+        let mut config: ProfileConfig = serde_json::from_value(v).unwrap();
+        assert!(config.validate().unwrap_err().to_string().contains("[scan]"));
+    }
+    let mut v = profile();
+    v["scan"]["accuracy"] = json!(0.05);
+    v["experiment"]["duration"] = json!("1920ms");
+    v["traffic_groups"][0]["timestamps"] = json!("kernel");
+    let mut config: ProfileConfig = serde_json::from_value(v).unwrap();
+    assert!(config.validate().unwrap_err().to_string().contains("timestamps"));
+}
+
+#[test]
+fn max_duration_reserves_warmup_and_drain_before_starting() {
+    let mut v = profile();
+    v["scan"]["max_duration"] = json!("699ms");
+    let (index, results) = scan(v, "echo", 0);
+    assert!(results.is_empty());
+    assert!(index["ended"].as_str().unwrap().contains("max_duration"));
+}
+
+#[test]
+fn accurate_p99_counts_at_the_cap_but_confirmation_waits_for_growth() {
+    use xylem_cli::scan::{Block, Look};
+    let mut v = profile();
+    v["scan"]["accuracy"] = json!(0.05);
+    v["experiment"]["duration"] = json!("1920ms");
+    let mut config: ProfileConfig = serde_json::from_value(v).unwrap();
+    config.validate().unwrap();
+    let mut look = Look::default();
+    let mut bins: Vec<_> = (0..6).map(|i| (i as f64, 1.0)).collect();
+    let blocks = vec![Block::from([(0, 100)]); 6];
+    for cap in [false, true] {
+        assert!(look.decide(&bins, &blocks, &config, false, false, cap));
+        assert!(look.reached);
+    }
+    bins[0].1 = 1.5; // Growth now straddles the limit despite the exact p99.
+    assert!(!look.decide(&bins, &blocks, &config, false, true, false));
+    assert!(look.reached && !look.over);
 }

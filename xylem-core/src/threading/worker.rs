@@ -33,6 +33,22 @@ use xylem_transport::{
     Closer, ConnectionGroup, NicCount, NicRxDrops, NtcpCounters, RdmaCounters, TransportFactory,
 };
 
+/// One completed bucket of a scan. HDR with two significant digits uses
+/// integer indexing and at most 7424 counters for the full nanosecond range.
+pub struct ScanBucket {
+    pub histogram: hdrhistogram::Histogram<u64>,
+    pub sum_ns: u64,
+}
+
+impl Default for ScanBucket {
+    fn default() -> Self {
+        let histogram = hdrhistogram::Histogram::new_with_max(u64::MAX, 2).unwrap();
+        Self { histogram, sum_ns: 0 }
+    }
+}
+
+type Publish = Box<dyn Fn(u64, usize, ScanBucket) -> bool + Send>;
+
 fn unix_time_us() -> Option<u64> {
     SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_micros().try_into().ok()
 }
@@ -483,6 +499,9 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     /// Leave the pool open until the controller ends the scan.
     pub scanning: bool,
     pub drain_exhausted: bool,
+    publish: Option<(u64, Publish)>,
+    live: Option<ScanBucket>,
+    next_bucket: u64,
 }
 
 impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
@@ -621,6 +640,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             deadline: Arc::default(),
             scanning: false,
             drain_exhausted: false,
+            publish: None,
+            live: None,
+            next_bucket: u64::MAX,
         }
     }
 
@@ -974,6 +996,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let ntcp_start = self.pool.ntcp_counters();
         let rdma_start = self.pool.rdma_counters();
         self.stats.start_measurement(measure_start_ns);
+        if let Some((width, _)) = &self.publish {
+            self.next_bucket = measure_start_ns + width;
+        }
         let t0 = timing::time_ns();
         let actual_start_us = wall_clock_us();
         let t1 = timing::time_ns();
@@ -1040,7 +1065,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             // Derive sleep duration from the ready heap (when next connection will be ready)
             let now_ns = timing::time_ns();
 
-            let poll_timeout = self.poll_timeout(now_ns, end_ns);
+            let poll_timeout = self.poll_timeout(now_ns, end_ns.min(self.next_bucket));
             let poll_timeout = self.busy_poll_timeout(poll_timeout, now_ns);
             if let Err(error) = self.process_responses(poll_timeout) {
                 break Err(error);
@@ -1093,6 +1118,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.send_lag.set_measure_window_end(actual_end_ns);
         self.window_closed_ns = Some(now_closed_ns);
         self.stats.end_measurement(actual_end_ns);
+        self.publish_until(actual_end_ns)?;
+        self.live = None;
+        self.next_bucket = u64::MAX;
         self.ntcp_window = ntcp_start.zip(self.pool.ntcp_counters());
         self.rdma_window =
             rdma_start.zip(self.pool.rdma_counters()).map(|(start, end)| RdmaCounters {
@@ -1127,6 +1155,25 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         }
 
         self.nic_rx_failure.take().map_or(Ok(()), Err)
+    }
+
+    pub fn stream_buckets(&mut self, width: Duration, cap: Duration, publish: Publish) {
+        self.config.duration = cap;
+        self.publish = Some((width.as_nanos() as u64, publish));
+        self.live = Some(ScanBucket::default());
+    }
+
+    fn publish_until(&mut self, now: u64) -> Result<()> {
+        while now >= self.next_bucket {
+            let (width, send) = self.publish.as_ref().unwrap();
+            let epoch = self.send_lag.measure_start_ns;
+            let bucket = std::mem::take(self.live.as_mut().unwrap());
+            if !send(epoch, ((self.next_bucket - epoch) / width) as usize, bucket) {
+                return Err(crate::Error::Other("Scan controller stopped".into()));
+            }
+            self.next_bucket += width;
+        }
+        Ok(())
     }
 
     /// Poll the transport without generating traffic while the controller writes results.
@@ -1944,6 +1991,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         // Samples of responses that came before their TX timestamps: those
         // whose stamps just arrived, and those that waited long enough
         let now_ns = timing::time_ns();
+        self.publish_until(now_ns)?;
         self.pool.expire_deferred_at(now_ns);
         self.record_deferred();
         self.finish_draining_for_reconnect()?;
@@ -2213,6 +2261,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 self.warmup_responses +=
                     i64::from(self.in_warmup && response.is_warmup && response.error.is_none());
                 continue;
+            }
+            if let Some(bucket) = self.live.as_mut().filter(|_| response.error.is_none()) {
+                let ns = response.latency.as_nanos() as u64;
+                bucket.histogram.record(ns).unwrap();
+                bucket.sum_ns += ns;
             }
             match response.error {
                 // An error reply's latency stays out of the latency

@@ -241,6 +241,17 @@ Each load warms up, measures for `experiment.duration`, then drains outstanding
 requests. Then Xylem writes the results and sends nothing for the whole pause.
 See the [scan reference](../../reference/schema.md#scan) for limits and files.
 
+To find the limit and measure a curve, replace `rates` with `search_from = 1000`
+and `accuracy = 0.05`. Set `experiment.duration = "240s"` for one-second buckets.
+Xylem doubles the rate until the outcome is `over` or `failed`, then bisects to within 3%.
+It checks the upper rate twice, with the proposed limit and a half-load between
+checks. If the upper rate holds, the search continues upwards. A limit that
+fails is reduced by 3% and tried again.
+
+After confirmation, Xylem measures the other shares in seed-dependent order.
+It repeats half-load after 10% and at the end. Where neighbouring p99s differ
+by more than a factor of 1.5 it adds midpoints, steepest first, up to 14 rates.
+
 ## Complete Example
 
 Here's a complete traffic group configuration for a session store workload:

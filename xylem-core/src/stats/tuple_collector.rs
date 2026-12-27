@@ -2646,6 +2646,11 @@ impl TupleStatsCollector {
         self.experiment_start_ns
     }
 
+    /// End of the measurement loop, even when the worker sent no requests.
+    pub fn measurement_end_ns(&self) -> Option<u64> {
+        self.measurement_end_ns
+    }
+
     /// Helper to compute aggregated stats
     fn compute_aggregated_stats(
         &self,

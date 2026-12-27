@@ -2,12 +2,17 @@ use anyhow::Context;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use schemars::schema_for;
+use serde_json::json;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError::Empty;
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use xylem_cli::scan::{Block, Look, Search};
 use xylem_core::stats::{SamplingPolicy, TupleStatsCollector};
+use xylem_core::threading::worker::ScanBucket;
 use xylem_core::threading::{
     CpuPinning, FailureSource, IdleHoldBarrier, LostConnections, MeasurementHook, StartTicket,
     ThreadingRuntime, Worker, WorkerConfig, WorkerFailure,
@@ -208,46 +213,136 @@ type WorkerReport = (
 );
 
 type WorkerResult = ((TupleStatsCollector, (WorkerReport, Vec<bool>)), output::WorkerThread);
-type ScanWorker<'a> =
-    (&'a mpsc::Sender<LoadReport>, &'a [(usize, TrafficGroup)], &'a SamplingPolicy);
-type Next = (StartTicket, PolicyConfig, Option<u64>);
+type ScanWorker<'a> = (
+    &'a mpsc::Sender<Event>,
+    &'a [(usize, TrafficGroup)],
+    &'a SamplingPolicy,
+    Option<Duration>,
+);
+type Next = (StartTicket, PolicyConfig, Option<u64>, Option<Duration>);
+enum Event {
+    Bucket(u64, usize, Arc<AtomicU64>, ScanBucket),
+    Done(Box<LoadReport>),
+}
 type LoadReport = (WorkerResult, bool, RunAbort, mpsc::Sender<Next>);
 
+type Job = (f64, Option<u64>, Option<Duration>);
 fn next_load(
     config: &mut ProfileConfig,
     completed: usize,
-    previous: Option<&output::DetailedExperimentResults>,
+    previous: Option<(&output::Outcome, &mut Look, f64)>,
     exhausted: bool,
-) -> Result<(f64, Option<u64>), (&'static str, Verdict)> {
+    plan: &mut Search,
+    elapsed: Duration,
+) -> Result<Job, (&'static str, Verdict)> {
     if exhausted {
         return Err(("The drain timed out.", Verdict::InvalidRun));
     }
-    if previous.is_some_and(|r| r.outcome.as_ref().unwrap().name == "fault") {
-        return Err(("The load reported a fault.", Verdict::InvalidRun));
-    }
-    let Some(&next) = config.scan.as_ref().unwrap().rates.get(completed) else {
-        return Err(("The list is complete.", Verdict::Pass));
+    let scan = config.scan.as_ref().unwrap();
+    let seed = config.experiment.seed;
+    let next = match (previous, &scan.rates) {
+        (Some((o, _, _)), _) if o.name == "fault" => {
+            return Err(("The load reported a fault.", Verdict::InvalidRun))
+        }
+        (Some((o, _, _)), None) if o.name == "invalid" && o.reason == "client idle time" => {
+            return Err(("Client idle time too low.", Verdict::InvalidRun))
+        }
+        (Some((o, _, _)), None)
+            if o.name == "invalid" && o.reason == "client idle time not measured" =>
+        {
+            return Err(("Client idle time not measured.", Verdict::InvalidRun))
+        }
+        (_, Some(list)) => *list.get(completed).ok_or(("The list is complete.", Verdict::Pass))?,
+        (None, _) => scan.search_from.unwrap(),
+        (Some((o, look, rate)), _) => {
+            look.over |= matches!(o.name.as_str(), "over" | "failed");
+            plan.advance(rate, look, seed.unwrap_or_default(), o.name == "invalid")
+                .ok_or(("The curve is complete.", Verdict::Pass))?
+        }
     };
+    let e = &config.experiment;
+    let cap = e.duration.unwrap() / if plan.role == "search" { 4 } else { 1 };
+    let reserved = elapsed + e.warmup + cap + e.drain_timeout;
+    if scan.max_duration.is_some_and(|max| reserved > max) {
+        return Err(("The next load would exceed max_duration.", Verdict::Pass));
+    }
     match &mut config.traffic_groups[0].traffic_policy {
         PolicyConfig::FixedRate { rate, .. } | PolicyConfig::Poisson { rate, .. } => *rate = next,
         _ => unreachable!(),
     }
-    let seed = config.experiment.seed;
     let seed = seed.map(|s| xylem_core::seed::derive_seed(s, &format!("scan/{completed}")));
-    Ok((next, seed))
+    Ok((next, seed, scan.accuracy.map(|_| cap)))
 }
 
 fn run_scan(
     config: &mut ProfileConfig,
     mut rate: f64,
+    mut plan: Search,
     count: usize,
     accounts: &Mutex<Vec<ThreadAccount>>,
-    rx: mpsc::Receiver<LoadReport>,
+    rx: mpsc::Receiver<Event>,
 ) -> anyhow::Result<Verdict> {
+    let start = std::time::Instant::now();
     let mut loads = Vec::new();
     let path = config.output.file.clone();
     loop {
-        let mut reports = (0..count).map(|_| rx.recv()).collect::<Result<Vec<_>, _>>()?;
+        let width = config.stats.bucket_duration;
+        let tick = width.as_nanos() as u64;
+        let total = (config.experiment.duration.unwrap().as_nanos() / width.as_nanos()) as usize;
+        let end = total / if plan.role == "search" { 4 } else { 1 };
+        let probe = plan.role == "search" || plan.role == "confirm" && plan.share.is_none();
+        let mut reports = Vec::new();
+        let mut look = Look::default();
+        let mut bins = vec![(0.0, 0.0); total];
+        let mut seen = vec![0; total];
+        let mut blocks = vec![Block::new(); 48];
+        let mut chosen = None;
+        while reports.len() < count {
+            let event = rx.recv()?;
+            let (epoch, k, deadline, bucket) = match event {
+                Event::Done(r) => {
+                    reports.push(*r);
+                    continue;
+                }
+                Event::Bucket(epoch, k, d, b) => (epoch, k, d, b),
+            };
+            if chosen.is_some() || k > end {
+                continue;
+            }
+            let b = (k - 1) / (total / 48);
+            for h in bucket.histogram.iter_recorded() {
+                let us = h.value_iterated_to().max(1) as f64 / 1000.0;
+                *blocks[b].entry(us.log(1.01).ceil() as i32).or_default() += h.count_at_value();
+            }
+            let seconds = width.as_secs_f64();
+            bins[k - 1].0 = k as f64 * seconds;
+            bins[k - 1].1 += bucket.sum_ns as f64 / (tick as f64 * rate);
+            seen[k - 1] += 1;
+            let first = probe || plan.role == "confirm";
+            let due =
+                [total / 8, total / 4, total / 2, total].contains(&k) || first && k == total / 16;
+            if seen[k - 1] == count
+                && due
+                && look.decide(&bins[..k], &blocks[..=b], config, probe, first, k == end)
+            {
+                let stop = (xylem_core::timing::time_ns() + 100_000_000 - epoch).div_ceil(tick);
+                let buckets = stop.min(end as u64);
+                chosen = Some(Duration::from_nanos(buckets * tick));
+                deadline.fetch_min(epoch + buckets * tick, Ordering::Relaxed);
+            }
+        }
+        let number = loads.len() + 1;
+        if let Some(chosen) = chosen {
+            for (((stats, _), thread), ..) in &reports {
+                let end = stats.measurement_end_ns().unwrap();
+                let measured = Duration::from_nanos(end - stats.experiment_start_ns());
+                anyhow::ensure!(
+                    measured == chosen,
+                    "Load {number}, worker {} measured {measured:?} instead of {chosen:?}",
+                    thread.thread_id
+                );
+            }
+        }
         reports.sort_by_key(|((_, thread), ..)| thread.thread_id);
         let exhausted = reports.iter().any(|(_, exhausted, ..)| *exhausted);
         let abort = reports[0].2.clone();
@@ -257,35 +352,68 @@ fn run_scan(
         let accounts =
             std::mem::take(&mut *accounts.lock().unwrap_or_else(PoisonError::into_inner));
         let target = (group.target.clone(), group.protocol.clone());
-        let number = loads.len() + 1;
         let file = path.with_extension(format!("load-{number:02}.json"));
+        let duration = config.experiment.duration;
+        config.experiment.duration = chosen.or(duration);
         let result = finish_load(config, results, accounts, target, &file)?;
-        let next = next_load(config, number, Some(&result), exhausted);
+        config.experiment.duration = duration;
+        let (role, share) = (plan.role, plan.share);
+        let elapsed = start.elapsed() + config.scan.as_ref().unwrap().pause;
+        let outcome = result.outcome.unwrap();
+        look.reached &= outcome.name != "over";
+        let previous = Some((&outcome, &mut look, rate));
+        let next = next_load(config, number, previous, exhausted, &mut plan, elapsed);
         let reason = match next {
-            Ok((r, _)) => format!("The next listed rate is {r}."),
+            Ok((r, ..)) if config.scan.as_ref().unwrap().search_from.is_some() => {
+                let why = if look.over { "Over" } else { "Held" };
+                format!("{why}. Next {} load at {r}.", plan.role)
+            }
+            Ok((r, ..)) => format!("The next listed rate is {r}."),
             Err((reason, _)) => reason.to_owned(),
         };
         loads.push(serde_json::json!({"file": file.file_name().unwrap().to_str(), "rate": rate,
             "start_unix_us": result.experiment.actual_load_loop_start_unix_us,
             "end_unix_us": result.experiment.actual_load_loop_end_unix_us,
-            "outcome": result.outcome.unwrap().name, "next": reason}));
-        let index = serde_json::json!({"scan": {"loads": loads, "ended": next.err().map(|e| e.0)}});
-        let temp = path.with_extension("json.tmp");
-        std::fs::write(&temp, serde_json::to_vec_pretty(&index)?)?;
-        std::fs::rename(temp, &path)?;
+            "outcome": outcome.name, "next": reason}));
+        if config.scan.as_ref().unwrap().accuracy.is_some() {
+            let fields = json!({"role":role, "share":share, "p99_us":look.p99.map(|p|p[0]),
+                "p99_low_us":look.p99.map(|p|p[1]), "p99_high_us":look.p99.map(|p|p[2]),
+                "accuracy_reached":look.reached, "decisions":look.decisions});
+            let entry = loads.last_mut().unwrap().as_object_mut().unwrap();
+            entry.extend(fields.as_object().unwrap().clone());
+        }
+        write_index(config, &loads, &plan, next.err().map(|e| e.0))?;
         if let Err((_, status)) = next {
             return Ok(status);
         }
-        let seed;
-        (rate, seed) = next.unwrap();
+        let (seed, cap);
+        (rate, seed, cap) = next.unwrap();
         // The whole pause follows the scan file, so that whoever waits for it can read counters
         std::thread::sleep(config.scan.as_ref().unwrap().pause);
         for (reply, ticket) in replies.into_iter().zip(StartGate::tickets(count, abort)) {
             reply
-                .send((ticket, config.traffic_groups[0].traffic_policy.clone(), seed))
+                .send((ticket, config.traffic_groups[0].traffic_policy.clone(), seed, cap))
                 .map_err(|_| anyhow::anyhow!("Scan worker stopped"))?;
         }
     }
+}
+
+fn write_index(
+    config: &ProfileConfig,
+    loads: &[serde_json::Value],
+    plan: &Search,
+    ended: Option<&str>,
+) -> anyhow::Result<()> {
+    let path = &config.output.file;
+    let mut top = json!({"loads":loads,"ended":ended});
+    if config.scan.as_ref().unwrap().accuracy.is_some() {
+        top["limit"] = plan.limit_found.then_some(plan.low).into();
+        top["limit_confirmed"] = (plan.limit_found && !plan.invalid_confirmation).into();
+        top["loads_affect_each_other"] = plan.affected.into();
+    }
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, serde_json::to_vec_pretty(&json!({"scan":top}))?)?;
+    Ok(std::fs::rename(temp, path)?)
 }
 
 fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict> {
@@ -506,12 +634,20 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         0
     };
 
-    let (reports, scan, arrival_seed) = if config.scan.is_some() {
-        let (rate, seed) = next_load(&mut config, 0, None, false).unwrap();
+    let (reports, scan, arrival_seed, cap) = if let Some(s) = &config.scan {
+        let mut plan = Search::new(s.search_from.is_some());
+        let (rate, seed, cap) =
+            match next_load(&mut config, 0, None, false, &mut plan, Duration::ZERO) {
+                Ok(job) => job,
+                Err((why, status)) => {
+                    write_index(&config, &[], &plan, Some(why))?;
+                    return Ok(status);
+                }
+            };
         let (tx, rx) = mpsc::channel();
-        (Some(tx), Some((rate, rx)), seed)
+        (Some(tx), Some((rate, plan, rx)), seed, cap)
     } else {
-        (None, None, config.experiment.seed)
+        (None, None, config.experiment.seed, None)
     };
     // Clone config for use in worker closure
     let config_for_worker = config.clone();
@@ -772,7 +908,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             .collect();
 
         let groups = groups_for_thread.as_slice();
-        let scan = reports.as_ref().map(|tx| (tx, groups, &global_sampling_policy));
+        let scan = reports.as_ref().map(|tx| (tx, groups, &global_sampling_policy, cap));
         let start = (start, prepared, worker_thread, expects_reply, scan);
 
         // Helper function to wire the request dumper, request timeouts, error
@@ -829,7 +965,15 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             worker.set_warmup_preparation(prepared);
             worker.scanning = scan.is_some();
             let abort = ticket.run_abort();
+            let mut cap = scan.and_then(|s| s.3);
             loop {
+                if let Some(duration) = cap {
+                    let d = ticket.deadline();
+                    let tx = scan.unwrap().0.clone();
+                    let publish = move |t, k, b| tx.send(Event::Bucket(t, k, d.clone(), b)).is_ok();
+                    let width = worker.stats().bucket_duration();
+                    worker.stream_buckets(width, duration, Box::new(publish));
+                }
                 let run = worker.run_with_start(ticket);
                 accounts.lock().unwrap_or_else(PoisonError::into_inner).push(ThreadAccount {
                     thread_id: thread_idx,
@@ -856,7 +1000,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 thread.nic_rx_drops = worker.nic_rx_drops_window().map(Into::into);
                 thread.window_run_ns = worker.window_schedstat().map(|s| s.run_ns);
                 thread.window_wait_ns = worker.window_schedstat().map(|s| s.wait_ns);
-                let Some((reports, groups, global)) = scan else {
+                let Some((reports, groups, global, _)) = scan else {
                     thread.close_linger_timeouts = worker.close_linger_timeouts();
                     return Ok(Some(((worker.into_stats(), (report, expects_reply)), thread)));
                 };
@@ -869,9 +1013,9 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 let (next, rx) = mpsc::channel();
                 let message = (result, worker.drain_exhausted, abort.clone(), next);
                 reports
-                    .send(message)
+                    .send(Event::Done(Box::new(message)))
                     .map_err(|_| xylem_core::Error::Other("Scan controller stopped".into()))?;
-                let (gate, policy, seed) = loop {
+                let (gate, policy, seed, next_cap) = loop {
                     match rx.try_recv() {
                         Ok(load) => break load,
                         Err(Empty) if !abort.is_set() => worker.poll_between_loads()?,
@@ -879,6 +1023,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                     }
                 };
                 worker.next_load(groups, &policy, seed)?;
+                cap = next_cap;
                 ticket = gate;
             }
         }
@@ -1241,10 +1386,10 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     };
     let mut scan_result = None;
     let run = move || runtime.run_workers_with_preparation(warmup_reservation, build_worker);
-    let run_result = if let Some((rate, rx)) = scan {
+    let run_result = if let Some((rate, plan, rx)) = scan {
         std::thread::scope(|scope| {
             let workers = scope.spawn(run);
-            scan_result = Some(run_scan(&mut config, rate, thread_ids.len(), &accounts, rx));
+            scan_result = Some(run_scan(&mut config, rate, plan, thread_ids.len(), &accounts, rx));
             workers.join().unwrap()
         })
     } else {
@@ -1709,6 +1854,31 @@ fn unavailable_cpu_ids<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_rejects_a_worker_that_missed_the_chosen_end() {
+        let mut cfg: ProfileConfig = serde_json::from_value(json!({
+            "experiment":{"name":"scan","duration":"48ms"}, "stats":{"bucket_duration":"1ms"},
+            "scan":{"search_from":1,"accuracy":0.05}, "outcome":{"max_backlog_growth":0.01},
+            "traffic_groups":[], "output":{"file":"unused.json"}
+        }))
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        for k in [1, 1, 2, 2, 3, 3] {
+            tx.send(Event::Bucket(1, k, Arc::default(), ScanBucket::default())).unwrap();
+        }
+        for (id, length) in [(0, 12_000_000), (1, 13_000_000)] {
+            let mut stats = TupleStatsCollector::new(Default::default(), Duration::from_millis(1));
+            stats.start_measurement(1);
+            stats.end_measurement(1 + length);
+            let thread = output::WorkerThread::new(id, xylem_core::threading::MemoryPolicy::none());
+            let result = ((stats, Default::default()), thread);
+            let report = (result, false, RunAbort::default(), mpsc::channel().0);
+            tx.send(Event::Done(Box::new(report))).unwrap();
+        }
+        let err = run_scan(&mut cfg, 1.0, Search::new(true), 2, &Mutex::default(), rx).unwrap_err();
+        assert_eq!(err.to_string(), "Load 1, worker 1 measured 13ms instead of 12ms");
+    }
 
     #[test]
     fn cpu_precheck_uses_actual_available_ids() {

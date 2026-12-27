@@ -6,4 +6,5 @@ pub mod completions;
 pub mod config;
 pub mod multi_protocol;
 pub mod output;
+pub mod scan;
 pub mod thresholds;

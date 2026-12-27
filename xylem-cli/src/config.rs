@@ -67,7 +67,12 @@ pub struct ProfileConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScanConfig {
-    pub rates: Vec<f64>,
+    pub rates: Option<Vec<f64>>,
+    pub search_from: Option<f64>,
+    #[serde(default, with = "xylem_core::duration::option")]
+    #[schemars(with = "Option<String>")]
+    pub max_duration: Option<Duration>,
+    pub accuracy: Option<f64>,
     /// Time without load after a load's results are written
     #[serde(with = "xylem_core::duration", default = "default_pause")]
     #[schemars(with = "String")]
@@ -436,10 +441,26 @@ impl ProfileConfig {
             {
                 bail!("[scan] requires fixed-rate or poisson, persistent tcp, unix or ntcp connections, [outcome], JSON output and no [thresholds]");
             }
+            if let Some(a) = scan.accuracy {
+                let block = self.stats.bucket_duration.as_nanos() * 48;
+                if !(0.0 < a && a < 1.0)
+                    || group.timestamps.is_kernel()
+                    || block == 0
+                    || self.experiment.duration.is_none_or(|d| !d.as_nanos().is_multiple_of(block))
+                {
+                    bail!("[scan] accuracy must be between 0 and 1, with user or nic timestamps and a duration of 48 whole blocks of buckets");
+                }
+            }
             let ramp = group.traffic_policy.warmup_ramp();
             let valid =
                 |&r: &f64| r.is_finite() && r > 0.0 && ramp.is_none_or(|v| v.start_rate <= r);
-            if scan.rates.is_empty() || !scan.rates.iter().all(valid) {
+            if scan.rates.is_some() == scan.search_from.is_some()
+                || scan.search_from.is_some() && (scan.accuracy.is_none() || ramp.is_some())
+            {
+                bail!("[scan] requires either rates or search_from with accuracy and without warmup_ramp");
+            }
+            let rates = scan.rates.as_deref().unwrap_or(scan.search_from.as_slice());
+            if rates.is_empty() || !rates.iter().all(valid) {
                 bail!("[scan] rates must list positive finite rates at least as high as warmup_ramp.start_rate");
             }
         }

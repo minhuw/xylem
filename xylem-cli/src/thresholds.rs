@@ -1323,7 +1323,7 @@ fn check_group_validity(
 }
 
 /// Student's t for a two-sided 95% interval, as (degrees of freedom, t)
-const T95: [(f64, f64); 14] = [
+pub(crate) const T95: [(f64, f64); 14] = [
     (1.0, 12.71),
     (2.0, 4.303),
     (3.0, 3.182),
@@ -1385,34 +1385,7 @@ fn growth(
         return None;
     }
     let span = shortest as f64 / (end - start) as f64;
-    let mut slopes = Vec::new();
-    for (j, &(t, b)) in bins.iter().enumerate() {
-        for &(s, a) in &bins[..j] {
-            slopes.push((b - a) / (t - s));
-        }
-    }
-    slopes.sort_unstable_by(f64::total_cmp);
-    let slope = (slopes[slopes.len() / 2] + slopes[(slopes.len() - 1) / 2]) / 2.0;
-    // Neighbouring buckets depend on each other. Widen a straight line's interval by the
-    // lag-1 autocorrelation of what the slope leaves over, corrected for its bias in short series.
-    let n = bins.len() as f64;
-    let centered = |values: Vec<f64>| {
-        let mean = values.iter().sum::<f64>() / n;
-        values.into_iter().map(|v| v - mean).collect::<Vec<_>>()
-    };
-    let squares = |values: &[f64]| values.iter().map(|v| v * v).sum::<f64>();
-    let times = centered(bins.iter().map(|&(t, _)| t).collect());
-    let rest = centered(bins.iter().map(|&(t, b)| b - slope * t).collect());
-    let left = squares(&rest);
-    let mut lag = 0.0;
-    if left > 0.0 {
-        lag = rest.windows(2).map(|w| w[0] * w[1]).sum::<f64>() / left;
-    }
-    let lag = (lag + (1.0 + 4.0 * lag) / n).clamp(0.0, 0.95);
-    let widen = (1.0 + lag) / (1.0 - lag);
-    let freedom = (n * (1.0 - lag) / (1.0 + lag) - 2.0).max(1.0);
-    let t = T95.iter().rfind(|(df, _)| *df <= freedom)?.1;
-    let half = t * (left / (n - 2.0) * widen / squares(&times)).sqrt();
+    let (slope, half) = crate::scan::growth(&bins, false);
     let share = |v: f64| v / offered;
     let (low, high) = (share(slope - half), share(slope + half));
     Some((
