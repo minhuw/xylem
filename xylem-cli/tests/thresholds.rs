@@ -113,7 +113,7 @@ fn latency_thresholds_require_retained_successful_samples() {
     ] {
         let mut collector = TupleStatsCollector::new(policy.clone(), Duration::from_secs(1));
         collector.register_group_policy(0, policy);
-        collector.record_sent(0, None);
+        collector.record_sent(0, None, false);
         if error_only {
             collector.record_error_reply(0, 0, "error", Duration::ZERO);
         } else {

@@ -170,6 +170,8 @@ requests; warmup requests are excluded:
   [`ShortBody`](protocols/http.md#verification-errors-and-run-verdict)), counts
   in `completed` and `errors` instead.
 - `late_sends`: requests whose send lag exceeded 100 µs.
+- `unblocked_late_sends`: late sends whose own write was never blocked, so the
+  sender itself was late.
 - `unsent`: sends a rate-driven schedule intended before the end of the
   measurement window that never went out, because the sender could not keep
   up. Counting walks each connection's schedule from its next intended time to

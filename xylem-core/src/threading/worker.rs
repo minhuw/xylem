@@ -1866,7 +1866,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let stats = &mut self.stats;
         let flushed = self.pool.flush_reporting(Some(|group, id, bytes| {
             stats.record_tx_bytes(group, id, bytes);
-            stats.record_sent(group, id, None);
+            stats.record_sent(group, id, None, false);
         }));
         self.record_sent();
         flushed?;
@@ -1904,7 +1904,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             if sent.expects_response {
                 if sent.measured {
                     self.stats.record_tx_bytes(sent.group_id, sent.connection_id, sent.bytes);
-                    self.stats.record_sent(sent.group_id, sent.connection_id, sent.lag);
+                    self.stats.record_sent(
+                        sent.group_id,
+                        sent.connection_id,
+                        sent.lag,
+                        sent.write_blocked,
+                    );
                     self.send_lag.record(sent.lag, sent.sent_ns);
                     self.write_blocked_sends += u64::from(sent.write_blocked);
                 }
@@ -3907,8 +3912,8 @@ mod tests {
             self.inner.record_rx_bytes(group, connection, bytes);
         }
 
-        fn record_sent(&mut self, group: usize, connection: usize, lag: Option<Duration>) {
-            StatsRecorder::record_sent(&mut self.inner, group, connection, lag);
+        fn record_sent(&mut self, group: usize, id: usize, lag: Option<Duration>, blocked: bool) {
+            StatsRecorder::record_sent(&mut self.inner, group, id, lag, blocked);
         }
 
         fn prepare_after_warmup(&mut self, responses: u64, elapsed: Duration, duration: Duration) {
@@ -6073,6 +6078,25 @@ mod tests {
         let factory = FakeFactory::default();
         let worker = group_worker(&factory, 1, 1000, Box::new(FixedRatePolicy::new(1000.0)));
         assert_arrivals_from_the_end_on_are_not_sent(worker);
+    }
+
+    #[test]
+    fn only_the_first_of_two_late_sends_avoids_a_blocked_write() {
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().live_timestamps = true;
+        factory.0.lock().unwrap().accept_limit = Some(8);
+        let mut worker =
+            fake_worker(&factory, 2, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
+        let start = worker.pool.get_state(0).unwrap().intended_send_time().unwrap();
+        timing::busy_wait_until(start + 1_500_000);
+        worker.send_requests().unwrap();
+        assert_eq!(worker.stats.request_counts(0).unblocked_late_sends, 1);
+        factory.0.lock().unwrap().writable = true;
+        worker.write_queued(0, 0).unwrap();
+        worker.record_sent();
+        let counts = worker.stats.request_counts(0);
+        assert_eq!((counts.late_sends, counts.unblocked_late_sends), (2, 1));
+        assert_eq!(worker.write_blocked_sends(), 1);
     }
 
     #[test]

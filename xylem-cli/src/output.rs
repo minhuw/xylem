@@ -2842,7 +2842,7 @@ mod raw_record_tests {
         assert_eq!(report(&a), report(&b));
         for ns in [65_536, 65_537] {
             for c in [&mut a, &mut b] {
-                c.record_sent(0, None);
+                c.record_sent(0, None, false);
                 c.record_tx_bytes(0, 1, 17);
                 response(c, ns);
             }

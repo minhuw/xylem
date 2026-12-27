@@ -551,6 +551,7 @@ const MASKED_JSON: &str = r#"{
       "late_responses": 0,
       "failed": #,
       "late_sends": #,
+      "unblocked_late_sends": 0,
       "unsent": #,
       "unsent_capped": false
     },
@@ -639,6 +640,7 @@ const MASKED_JSON: &str = r#"{
           "late_responses": 0,
           "failed": #,
           "late_sends": #,
+          "unblocked_late_sends": 0,
           "unsent": #,
           "unsent_capped": false
         },

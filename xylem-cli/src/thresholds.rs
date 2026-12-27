@@ -440,6 +440,7 @@ fn probe_stats() -> (Value, Value) {
         late_responses: 0,
         failed: 0,
         late_sends: 0,
+        unblocked_late_sends: 0,
         unsent: 0,
         unsent_capped: false,
     };
@@ -1504,15 +1505,16 @@ impl crate::config::OutcomeConfig {
             let sent = q.sent as f64;
             let total = offered(q) as f64;
             let v = &config.validity;
-            let behind = q.late_sends as f64 / sent > v.max_late_send_ratio;
-            if writes > 0 && (behind || q.unsent as f64 / total > v.max_unsent_ratio) {
+            let blocked = q.late_sends - q.unblocked_late_sends;
+            let behind = blocked as f64 / sent > v.max_late_send_ratio;
+            if behind || (writes > 0 && q.unsent as f64 / total > v.max_unsent_ratio) {
                 return hit("failed", "write-blocked sends", writes as f64, 0.0);
             }
             let ratio = g.stats.total_requests as f64 / total;
             if replies(g.id) && ratio < self.min_throughput_ratio {
                 return hit("failed", "throughput", ratio, self.min_throughput_ratio);
             }
-            late = late.max(q.late_sends.saturating_sub(writes) as f64 / sent);
+            late = late.max(q.unblocked_late_sends as f64 / sent);
         }
         if late > self.max_unblocked_late_ratio {
             return hit("invalid", "unblocked late sends", late, self.max_unblocked_late_ratio);
@@ -1765,6 +1767,7 @@ file = "unused"
         r.global.requests.timed_out = 1;
         r.worker_threads[0].cap_blocked_sends = 1;
         r.traffic_groups[0].stats.requests.late_sends = 9;
+        r.traffic_groups[0].stats.requests.unblocked_late_sends = 9;
         assert_eq!(judge(&limits, &r).reason, "error replies");
         r.global.requests.errors = 0;
         let miss = judge(&limits, &r);
@@ -1806,10 +1809,18 @@ file = "unused"
         r.worker_threads[1].write_blocked_sends = 6; // Only the closed loop uses thread 1.
         assert_eq!(judge(&limits, &r).reason, "unblocked late sends");
         r.worker_threads[0].write_blocked_sends = 6;
+        r.traffic_groups[0].stats.requests.unblocked_late_sends = 3;
         assert_eq!(judge(&limits, &r).name, "good");
+        r.worker_threads[0].write_blocked_sends = 100;
         r.traffic_groups[0].stats.requests.late_sends = 10;
+        r.traffic_groups[0].stats.requests.unblocked_late_sends = 10;
         evaluate(&mut r, &c);
-        assert_eq!(judge(&limits, &r).reason, "write-blocked sends");
+        let o = judge(&limits, &r);
+        assert_eq!((o.name.as_str(), o.reason.as_str()), ("invalid", "unblocked late sends"));
+        assert_eq!(o.observed, Some(10.0 / 950.0));
+        r.traffic_groups[0].stats.requests.unblocked_late_sends = 0;
+        let o = judge(&limits, &r);
+        assert_eq!((o.name.as_str(), o.reason.as_str()), ("failed", "write-blocked sends"));
         r.traffic_groups[0].stats.requests.late_sends = 0;
         r.worker_threads[0].write_blocked_sends = 0;
         r.traffic_groups[0].stats.requests.sent = 998;

@@ -630,7 +630,7 @@ Other `[validity]` keys are rejected.
 - `min_idle_ratio` (default 0.05) and `max_cpu_wait_ratio` (default 0.01) bound time in empty polls and time waiting for a CPU.
 - `max_request_window_ratio` (default 0.02) limits the smallest bucket median as a share of the window.
 - `min_throughput_ratio` (default 0.97) sets the minimum share of offered requests answered in the window.
-- `max_unblocked_late_ratio` (default 0.005) limits the estimated share of sends that were late without blocking.
+- `max_unblocked_late_ratio` (default 0.005) limits the share of sends that were late without blocking.
 
 ## Request Dump
 

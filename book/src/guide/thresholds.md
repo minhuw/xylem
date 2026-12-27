@@ -61,8 +61,8 @@ The first match across all groups and threads gives the [outcome](./output-forma
 3. **invalid** — an open loop expecting replies has fewer than three sampled buckets (`backlog not measured`) or its smallest bucket median exceeds `max_request_window_ratio` (0.02) of the window (`window too short`). The 2% default flags long, steady requests before the throughput check can fail because replies in the drain don’t count.
 4. **over** — the whole 95% interval of an open loop's backlog growth lies above `max_backlog_growth`, or a due open-loop send had to wait because its connection was at its cap of pending requests (`cap-blocked sends`; with group dispatch, because every connection was).
 5. **fault** — requests remained after the drain or expired on UDP.
-6. **failed** — an open-loop group saw blocked writes while late or unsent shares exceeded `[validity]` limits, or it expected replies and completed less than `min_throughput_ratio` (0.97) of its offered requests in the window.
-7. **invalid** — an open-loop group’s approximate share of unblocked late sends (subtract its threads’ write-blocked sends from late sends, floor at zero and divide by sends) exceeds `max_unblocked_late_ratio` (0.005), or another validity check failed.
+6. **failed** — an open-loop group’s share of sends that were both late and write-blocked (`(late_sends - unblocked_late_sends) / sent`) exceeds `validity.max_late_send_ratio`, or the group saw blocked writes and its unsent share exceeds `validity.max_unsent_ratio`. A group expecting replies also fails if it completed less than `min_throughput_ratio` (0.97) of its offered requests in the window.
+7. **invalid** — an open-loop group’s `unblocked_late_sends / sent` exceeds `max_unblocked_late_ratio` (0.005), or another validity check failed.
 8. **undecided** — the interval's upper end reaches `max_backlog_growth`. A longer run narrows the interval.
 9. **good** — none of the above.
 

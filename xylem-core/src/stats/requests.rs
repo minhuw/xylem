@@ -113,6 +113,8 @@ pub struct RequestCounts {
     /// Sends whose lag behind their intended send time exceeded
     /// [`LATE_SEND_THRESHOLD`]
     pub late_sends: u64,
+    /// Late sends that never encountered a blocked write
+    pub unblocked_late_sends: u64,
     /// Intended sends scheduled before the end of the measurement window
     /// that were never sent; in a closed loop, requests that the transport
     /// had not taken in full by the drain deadline, or when their connection
@@ -135,6 +137,7 @@ impl RequestCounts {
         self.late_responses += other.late_responses;
         self.failed += other.failed;
         self.late_sends += other.late_sends;
+        self.unblocked_late_sends += other.unblocked_late_sends;
         self.unsent += other.unsent;
         self.unsent_capped |= other.unsent_capped;
     }

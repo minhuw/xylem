@@ -898,12 +898,13 @@ impl TupleStatsCollector {
 
     /// Record a sent measurement request with its send lag (`None` without
     /// an intended send time); lags above [`LATE_SEND_THRESHOLD`] are late.
-    pub fn record_sent(&mut self, group_id: usize, lag: Option<Duration>) {
+    pub fn record_sent(&mut self, group_id: usize, lag: Option<Duration>, write_blocked: bool) {
         let counts = self.request_counts.entry(group_id).or_default();
         counts.sent += 1;
         if let Some(lag) = lag {
             if lag > LATE_SEND_THRESHOLD {
                 counts.late_sends += 1;
+                counts.unblocked_late_sends += u64::from(!write_blocked);
             }
             self.send_lags.entry(group_id).or_default().record(lag);
         }

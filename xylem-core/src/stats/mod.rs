@@ -173,8 +173,8 @@ pub trait StatsRecorder: Send {
     }
 
     /// Record a measurement request that was sent, with its lag behind its
-    /// intended send time (`None` for a closed-loop request)
-    fn record_sent(&mut self, _group_id: usize, _connection_id: usize, _lag: Option<Duration>) {}
+    /// intended time (`None` for a closed loop) and whether its write was blocked
+    fn record_sent(&mut self, _group: usize, _id: usize, _lag: Option<Duration>, _blocked: bool) {}
 
     /// Record a completed lookup that found none of its keys
     fn record_miss(&mut self, _group_id: usize) {}
@@ -316,8 +316,8 @@ impl StatsRecorder for TupleStatsCollector {
         self.prepare_next_bucket(now_ns)
     }
 
-    fn record_sent(&mut self, group_id: usize, _connection_id: usize, lag: Option<Duration>) {
-        TupleStatsCollector::record_sent(self, group_id, lag);
+    fn record_sent(&mut self, group: usize, _id: usize, lag: Option<Duration>, blocked: bool) {
+        TupleStatsCollector::record_sent(self, group, lag, blocked);
     }
 
     fn record_miss(&mut self, group_id: usize) {
