@@ -232,7 +232,7 @@ fn exceptions_are_error_replies_named_by_code() {
     let mut protocol = connected(one_query());
     assert_eq!(query(&mut protocol, UNKNOWN_TABLE, 100).as_deref(), Some("60"));
     let request = protocol.next_request(0);
-    let Parsed::Complete { consumed, id, error: Some(error) } =
+    let Parsed::Complete { consumed, id, error: Some(error), .. } =
         protocol.parse_response(0, UNKNOWN_TABLE).unwrap()
     else {
         panic!("not an error reply");

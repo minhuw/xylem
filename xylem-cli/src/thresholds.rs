@@ -433,6 +433,7 @@ fn probe_stats() -> (Value, Value) {
     let requests = RequestCounts {
         sent: 0,
         completed: 0,
+        misses: 0,
         errors: 0,
         errors_by_kind: ErrorKindCounts::default(),
         timed_out: 0,
@@ -1476,6 +1477,9 @@ impl crate::config::OutcomeConfig {
                 return hit("fault", reason, count as f64, 0.0);
             }
         }
+        if req.misses > 0 {
+            return hit("invalid", "GETs found nothing", req.misses as f64, 0.0);
+        }
         let share = |ns: u64| ns as f64 / 1e9 / duration;
         for w in &r.worker_threads {
             let idle = w.ntcp_counters.as_ref().and_then(|n| n.empty_poll_ns).map(share);
@@ -1780,12 +1784,18 @@ file = "unused"
             limits.classify(r, &c, &stats, &[0, 0])
         };
         r.global.requests.errors = 1;
+        r.global.requests.misses = 7;
         r.worker_threads[1].window_wait_ns = Some(50_000_000);
         r.global.requests.timed_out = 1;
         r.worker_threads[0].cap_blocked_sends = 1;
         r.traffic_groups[0].stats.requests.late_sends = 9;
         assert_eq!(judge(&limits, &r).reason, "error replies");
         r.global.requests.errors = 0;
+        let miss = judge(&limits, &r);
+        assert_eq!(miss.name, "invalid");
+        assert_eq!(miss.reason, "GETs found nothing");
+        assert_eq!((miss.observed, miss.limit), (Some(7.0), Some(0.0)));
+        r.global.requests.misses = 0;
         assert_eq!(judge(&limits, &r).reason, "CPU wait");
         r.worker_threads[1].window_wait_ns = None;
         let counters = xylem_transport::NtcpCounters::default;

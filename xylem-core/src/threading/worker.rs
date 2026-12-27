@@ -2205,6 +2205,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 }
                 continue;
             }
+            if response.miss && !response.is_warmup {
+                self.stats.record_miss(group_id);
+            }
             // A deferred response is recorded once its TX timestamp arrives
             if response.is_warmup || response.deferred {
                 self.warmup_responses +=
@@ -3034,6 +3037,7 @@ mod tests {
         preload: u64,
         /// Responses to these requests are error replies of the given kind
         errors: HashMap<u64, &'static str>,
+        miss: bool,
         /// Bytes each request carries after its 8-byte ID
         padding: usize,
         /// Responses are [`tagged`]: the parser fails on any other tag
@@ -3090,7 +3094,7 @@ mod tests {
                     [0x95, ..] if data.len() < 73 => Ok(Parsed::Incomplete),
                     [0x95, ..] => {
                         let id = u64::from_le_bytes(data[1..9].try_into().unwrap());
-                        Ok(Parsed::Complete { consumed: 73, id, error: None })
+                        Ok(Parsed::ok(73, id))
                     }
                     [tag, ..] => anyhow::bail!("bad tag {tag:#04x}"),
                 };
@@ -3103,7 +3107,7 @@ mod tests {
                 self.setup_pending = false;
             }
             let error = self.errors.get(&id).map(|&kind| ErrorReply::new(kind, "test error"));
-            Ok(Parsed::Complete { consumed: 8, id, error })
+            Ok(Parsed::Complete { consumed: 8, id, error, miss: self.miss })
         }
 
         fn steady_request_response(&self, _: usize) -> bool {
@@ -5142,6 +5146,7 @@ mod tests {
         let factory = FakeFactory::default();
         let mut worker = fake_worker(&factory, 2, Box::new(UniformPolicyScheduler::closed_loop()));
         worker.send_requests().unwrap();
+        worker.protocols.get_mut(&0).unwrap().miss = true;
         // The first response arrives in the window, the second during the drain
         factory.0.lock().unwrap().responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
         worker.process_responses(Duration::ZERO).unwrap();
@@ -5163,6 +5168,7 @@ mod tests {
         let points = worker.stats.time_series_global();
         assert_eq!(points.iter().map(|p| p.request_count).sum::<u64>(), 1);
         let counts = worker.stats.request_counts_global();
+        assert_eq!(counts.misses, 2);
         assert_eq!((counts.sent, counts.completed, counts.timed_out), (2, 2, 0));
     }
 

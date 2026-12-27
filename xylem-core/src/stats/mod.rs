@@ -176,6 +176,9 @@ pub trait StatsRecorder: Send {
     /// intended send time (`None` for a closed-loop request)
     fn record_sent(&mut self, _group_id: usize, _connection_id: usize, _lag: Option<Duration>) {}
 
+    /// Record a completed lookup that found none of its keys
+    fn record_miss(&mut self, _group_id: usize) {}
+
     /// Record measurement requests that timed out: their request timeout
     /// expired, or they were still pending when the drain deadline passed
     fn record_timed_out(&mut self, _group_id: usize, _connection_id: usize, _count: u64) {}
@@ -315,6 +318,10 @@ impl StatsRecorder for TupleStatsCollector {
 
     fn record_sent(&mut self, group_id: usize, _connection_id: usize, lag: Option<Duration>) {
         TupleStatsCollector::record_sent(self, group_id, lag);
+    }
+
+    fn record_miss(&mut self, group_id: usize) {
+        TupleStatsCollector::record_miss(self, group_id);
     }
 
     fn record_timed_out(&mut self, group_id: usize, _connection_id: usize, count: u64) {

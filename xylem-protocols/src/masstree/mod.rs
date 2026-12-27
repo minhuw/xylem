@@ -1012,7 +1012,12 @@ impl MasstreeProtocol {
         response: Response,
     ) -> Result<Parsed<'a, (usize, u16)>> {
         let id = (conn_id, response.seq as u16);
+        let mut miss = false;
         let error = match response.body {
+            Body::Get { first_col, col_count: 1 } if self.verify.is_none() => {
+                miss = first_col.is_some_and(|r| looks_like_key(&self.key_prefix, &data[r]));
+                None
+            }
             Body::Get { first_col, col_count } => self.verify.as_mut().and_then(|v| {
                 v.verify_get(
                     conn_id,
@@ -1041,7 +1046,7 @@ impl MasstreeProtocol {
                 bail!("Masstree handshake failed on connection {conn_id}: {reason}")
             }
         };
-        Ok(Parsed::Complete { consumed: response.len, id, error })
+        Ok(Parsed::Complete { consumed: response.len, id, error, miss })
     }
 
     fn finalize_streaming_rx(&mut self, rx: MasstreeRxState) -> Option<ErrorReply<'static>> {
@@ -1124,8 +1129,9 @@ impl MasstreeProtocol {
             verify: verify_state,
         };
         if rx.remaining_col0 == 0 && rx.remaining_elements == 0 {
+            let id = (conn_id, seq);
             let error = self.finalize_streaming_rx(rx);
-            return Ok(Some(Parsed::Complete { consumed, id: (conn_id, seq), error }));
+            return Ok(Some(Parsed::Complete { consumed, id, error, miss: false }));
         }
         self.conn_rx.insert(conn_id, rx);
         Ok(Some(Parsed::Absorbed(consumed)))
@@ -1154,9 +1160,9 @@ impl MasstreeProtocol {
             rx.col0_offset += n;
             rx.remaining_col0 -= n;
             if rx.remaining_col0 == 0 && rx.remaining_elements == 0 {
-                let seq = rx.seq;
+                let id = (conn_id, rx.seq);
                 let error = self.finalize_streaming_rx(rx);
-                return Ok(Parsed::Complete { consumed: n, id: (conn_id, seq), error });
+                return Ok(Parsed::Complete { consumed: n, id, error, miss: false });
             }
             self.conn_rx.insert(conn_id, rx);
             return Ok(Parsed::Absorbed(n));
@@ -1169,9 +1175,9 @@ impl MasstreeProtocol {
                 rx.remaining_elements -= 1;
             }
             if rx.remaining_skip_bytes == 0 && rx.remaining_elements == 0 {
-                let seq = rx.seq;
+                let id = (conn_id, rx.seq);
                 let error = self.finalize_streaming_rx(rx);
-                return Ok(Parsed::Complete { consumed: n, id: (conn_id, seq), error });
+                return Ok(Parsed::Complete { consumed: n, id, error, miss: false });
             }
             self.conn_rx.insert(conn_id, rx);
             return Ok(Parsed::Absorbed(n));
@@ -1182,9 +1188,9 @@ impl MasstreeProtocol {
             if end <= MAX_STREAM_STEP {
                 rx.remaining_elements -= 1;
                 if rx.remaining_elements == 0 {
-                    let seq = rx.seq;
+                    let id = (conn_id, rx.seq);
                     let error = self.finalize_streaming_rx(rx);
-                    return Ok(Parsed::Complete { consumed: end, id: (conn_id, seq), error });
+                    return Ok(Parsed::Complete { consumed: end, id, error, miss: false });
                 }
                 self.conn_rx.insert(conn_id, rx);
                 return Ok(Parsed::Absorbed(end));
@@ -1204,9 +1210,9 @@ impl MasstreeProtocol {
                     rx.remaining_elements -= 1;
                 }
                 if rx.remaining_skip_bytes == 0 && rx.remaining_elements == 0 {
-                    let seq = rx.seq;
+                    let id = (conn_id, rx.seq);
                     let error = self.finalize_streaming_rx(rx);
-                    return Ok(Parsed::Complete { consumed, id: (conn_id, seq), error });
+                    return Ok(Parsed::Complete { consumed, id, error, miss: false });
                 }
                 self.conn_rx.insert(conn_id, rx);
                 return Ok(Parsed::Absorbed(consumed));
@@ -1273,7 +1279,7 @@ impl Protocol for MasstreeProtocol {
         }
 
         if self.verify.is_none() {
-            if let Some(frame) = compact_reply(conn_id, data) {
+            if let Some(frame) = compact_reply(conn_id, data, &self.key_prefix) {
                 return Ok(frame);
             }
         }
@@ -1402,28 +1408,35 @@ fn decimal_digits(mut n: u64, digits: &mut [u8; 20]) -> &[u8] {
     &digits[start..]
 }
 
+fn looks_like_key(prefix: &str, value: &[u8]) -> bool {
+    (1..=20).contains(&value.len().wrapping_sub(prefix.len()))
+        && value
+            .strip_prefix(prefix.as_bytes())
+            .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+}
+
 /// A complete single-column GET or REPLACE response using mtd's compact
 /// integer encodings. The general parser handles any unrecognized prefix.
 /// Probe only bytes: on a miss all streaming and verification state is intact.
-fn compact_reply(conn_id: usize, data: &[u8]) -> Option<Parsed<'static, (usize, u16)>> {
+fn compact_reply(conn: usize, data: &[u8], prefix: &str) -> Option<Parsed<'static, (usize, u16)>> {
     let (seq, body) = match data {
         [0x93, seq @ 0..=0x7f, body @ ..] => (u16::from(*seq), body),
         [0x93, 0xcc, seq, body @ ..] => (u16::from(*seq), body),
         [0x93, 0xcd, hi, lo, body @ ..] => (u16::from_be_bytes([*hi, *lo]), body),
         _ => return None,
     };
-    let (body_len, error) = match body {
-        [3, 0xd9, len, ..] => (3 + usize::from(*len), None),
-        [3, marker @ 0xa0..=0xbf, ..] => (2 + usize::from(marker & 31), None),
-        [9, status @ (0..=0x7f | 0xe0..=0xff), ..] => (2, result_error(i64::from(*status as i8))),
+    let (header, len, error) = match body {
+        [3, 0xd9, len, ..] => (3, usize::from(*len), None),
+        [3, marker @ 0xa0..=0xbf, ..] => (2, usize::from(marker & 31), None),
+        [9, code @ (0..=0x7f | 0xe0..=0xff), ..] => (2, 0, result_error(i64::from(*code as i8))),
         _ => return None,
     };
-    if body.len() < body_len {
-        return None;
-    }
+    let body_len = header + len;
+    let value = body.get(header..body_len)?;
     Some(Parsed::Complete {
         consumed: data.len() - body.len() + body_len,
-        id: (conn_id, seq),
+        miss: looks_like_key(prefix, value),
+        id: (conn, seq),
         error,
     })
 }
@@ -2216,6 +2229,31 @@ mod tests {
     }
 
     #[test]
+    fn only_one_key_shaped_column_counts_as_a_get_miss() {
+        let mut proto = MasstreeProtocol {
+            key_prefix: "u:".into(),
+            ..Default::default()
+        };
+        for (wire, miss) in [
+            (&b"\x93\x01\x03\xa3u:0"[..], true),
+            (b"\x93\x01\x03\xd9\x16u:12345678901234567890", true),
+            (b"\x93\x01\x03\xc4\x04u:42", true),
+            (b"\x93\x01\x03\xa2u:", false),
+            (b"\x93\x01\x03\xa3u:x", false),
+            (b"\x93\x01\x03\xa3x:1", false),
+            (b"\x93\x01\x03\xb7u:123456789012345678901", false),
+            (b"\x94\x01\x03\xa3u:1\xa3u:2", false),
+        ] {
+            for cut in 0..wire.len() {
+                assert_eq!(proto.parse_response(0, &wire[..cut]).unwrap(), Parsed::Incomplete);
+            }
+            let consumed = wire.len();
+            let expected = Parsed::Complete { consumed, id: (0, 1), error: None, miss };
+            assert_eq!(proto.parse_response(0, wire).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn compact_replies_match_the_general_parser_at_peer_integer_boundaries() {
         let mut proto = MasstreeProtocol::default();
         for (seq, encoded) in [
@@ -2248,7 +2286,7 @@ mod tests {
                 assert!(
                     matches!(expected, Parsed::Complete { consumed, id: (7, n), .. } if consumed == end && n == seq)
                 );
-                assert_eq!(compact_reply(7, &wire), Some(expected));
+                assert_eq!(compact_reply(7, &wire, &proto.key_prefix), Some(expected));
                 assert_eq!(proto.parse_response(7, &wire).unwrap(), expected);
                 assert!(proto.parse_response(7, &wire[end..]).is_err());
             }
@@ -2263,7 +2301,7 @@ mod tests {
             (b"\x93\xd2\x00\x00\xff\xff\xd0\x09\xd3\xff\xff\xff\xff\xff\xff\xff\xff", 65535),
             (b"\xdc\x00\x03\xcf\x00\x00\x00\x00\x00\x00\x01\x00\xcd\x00\x09\xff", 256),
         ] {
-            assert!(compact_reply(8, wire).is_none());
+            assert!(compact_reply(8, wire, &proto.key_prefix).is_none());
             for cut in 0..wire.len() {
                 assert_eq!(proto.parse_response(8, &wire[..cut]).unwrap(), Parsed::Incomplete);
             }

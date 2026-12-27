@@ -149,6 +149,8 @@ requests; warmup requests are excluded:
   successful or an [error reply](#error-replies). `completed - errors` equals
   the latency `sample_count` unless the sampling policy is `none` or a
   `limited` rate drops latencies.
+- `misses` counts measured memcached and Masstree GETs that found nothing, including replies in the drain.
+  These successes contribute to latency and throughput like hits. Other protocols report zero.
 - `errors`: completed requests whose response was an error reply. The console
   prints a warning when this is nonzero.
 - `errors_by_kind`: `errors` by kind, such as `{"WRONGTYPE": 12, "OOM": 3}`.
@@ -245,6 +247,7 @@ between its own entry and `other`.
 "requests": {
   "sent": 52000,
   "completed": 52000,
+  "misses": 0,
   "errors": 13000,
   "errors_by_kind": { "WRONGTYPE": 13000 },
   "timed_out": 0,

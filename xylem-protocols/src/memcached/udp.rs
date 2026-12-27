@@ -324,7 +324,10 @@ mod tests {
             }
             // Response 2 overtakes 1, which spans three datagrams sent out of order
             let r2 = datagram(2, 0, 1, b"END\r\n");
-            assert_eq!(protocol.parse_response(0, &r2).unwrap(), Parsed::ok(r2.len(), (0, 2)));
+            let consumed = r2.len();
+            let id = (0, 2);
+            let miss = Parsed::Complete { consumed, id, error: None, miss: true };
+            assert_eq!(protocol.parse_response(0, &r2).unwrap(), miss);
             let value = b"VALUE key:1 0 4\r\nxxxx\r\nEND\r\n";
             let parts = [&value[..6], &value[6..20], &value[20..]];
             for number in [1, 2] {

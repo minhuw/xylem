@@ -50,8 +50,9 @@ pub trait Protocol: Send {
   own workload state (command selection, keys, value sizes, insert phase). The
   returned `Request` carries the bytes, the request ID, and metadata that marks
   warm-up requests, whose latency is not recorded.
-- `parse_response` returns `Parsed::Complete { consumed, id, error }` for a
-  complete response, or `Parsed::Incomplete`. `error` is set for an error
+- `parse_response` returns `Parsed::Complete { consumed, id, error, miss }` for a
+  complete response, or `Parsed::Incomplete`. `miss` marks a lookup that
+  found none of its keys. `error` is set for an error
   reply (a Redis error, an HTTP 4xx or 5xx, ...): an `ErrorReply` with a
   `kind` by which it is counted and a `message`, both borrowed from `data` or
   static, so reporting one allocates nothing. An error reply completes its

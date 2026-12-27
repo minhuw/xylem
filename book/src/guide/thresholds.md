@@ -56,7 +56,8 @@ Set `max_backlog_growth` in `[outcome]` (required, e.g. `0.01` for 1%), `[stats]
 The first match across all groups and threads gives the [outcome](./output-formats.md#run-outcome). The verdict and exit status stay independent.
 
 1. **fault** — an error reply, verification mismatch, lost connection, failed request, stall or load connection that expected replies but received no bytes in the window when its group offered at least ten requests per load connection on average.
-2. **invalid** — a thread spent less than `min_idle_ratio` (0.05) of the window in empty polls where measured, or more than `max_cpu_wait_ratio` (0.01) waiting for a CPU. On ntcp’s TUN backend empty poll time says nothing about saturation. Set `min_idle_ratio = 0` to disable that check. If the profile sets a value above 0, a run without this measurement (kernel transports) is invalid too, `client idle time not measured`.
+2. **invalid** — any `requests.misses` gives `GETs found nothing`, with the total across groups as `observed` and zero as `limit`.
+   Next, xylem checks whether a thread spent less than `min_idle_ratio` (0.05) of the window in empty polls where measured, or more than `max_cpu_wait_ratio` (0.01) waiting for a CPU. On ntcp’s TUN backend empty poll time says nothing about saturation. Set `min_idle_ratio = 0` to disable that check. If the profile sets a value above 0, a run without this measurement (kernel transports) is invalid too, `client idle time not measured`.
 3. **invalid** — an open loop expecting replies has fewer than three sampled buckets (`backlog not measured`) or its smallest bucket median exceeds `max_request_window_ratio` (0.02) of the window (`window too short`). The 2% default flags long, steady requests before the throughput check can fail because replies in the drain don’t count.
 4. **over** — the whole 95% interval of an open loop's backlog growth lies above `max_backlog_growth`.
 5. **fault** — requests remained after the drain or expired on UDP.
@@ -155,7 +156,7 @@ fields added in later versions:
   aggregation, which picks one of its `_us` fields.
 - **Single values** are the other numbers: `total_requests`,
   `throughput_rps` (also written `throughput`), `throughput_mbps`,
-  `requests.sent`, `requests.completed`, `requests.errors`,
+  `requests.sent`, `requests.completed`, `requests.misses`, `requests.errors`,
   `requests.timed_out`, `requests.failed`, `requests.late_responses`,
   `requests.late_sends`, `requests.unsent`, `latency.sample_count`,
   `latency.percentile_sample_count`, `error_latency.sample_count`,

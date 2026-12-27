@@ -596,7 +596,7 @@ Other `[validity]` keys are rejected.
 
 ## Run outcome
 
-`[outcome]` enables the [run outcome](../guide/thresholds.md#run-outcome). All six values are finite fractions from 0 to 1 inclusive.
+`[outcome]` enables the [run outcome](../guide/thresholds.md#run-outcome). All six values are finite fractions from 0 to 1 inclusive. The limit for GET misses is always zero.
 
 - `max_backlog_growth` (required) limits backlog growth relative to the offered rate.
 - `min_idle_ratio` (default 0.05) and `max_cpu_wait_ratio` (default 0.01) bound time in empty polls and time waiting for a CPU.

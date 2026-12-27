@@ -314,12 +314,13 @@ fn memcached_ascii_reset_restarts_ids_and_keys_but_not_insert_phase() {
 #[test]
 fn memcached_ascii_response_ids_count_per_connection() {
     let mut protocol = MemcachedAsciiProtocol::new(AsciiOp::Get);
-    assert_eq!(protocol.parse_response(0, b"END\r\n").unwrap(), Parsed::ok(5, (0, 0)));
+    let miss = |id| Parsed::Complete { consumed: 5, id, error: None, miss: true };
+    assert_eq!(protocol.parse_response(0, b"END\r\n").unwrap(), miss((0, 0)));
     assert_eq!(protocol.parse_response(1, b"STORED\r\n").unwrap(), Parsed::ok(8, (1, 0)));
     assert_eq!(protocol.parse_response(0, b"STORED\r\n").unwrap(), Parsed::ok(8, (0, 1)));
-    assert_eq!(protocol.parse_response(1, b"END\r\n").unwrap(), Parsed::ok(5, (1, 1)));
+    assert_eq!(protocol.parse_response(1, b"END\r\n").unwrap(), miss((1, 1)));
     protocol.reset();
-    assert_eq!(protocol.parse_response(1, b"END\r\n").unwrap(), Parsed::ok(5, (1, 0)));
+    assert_eq!(protocol.parse_response(1, b"END\r\n").unwrap(), miss((1, 0)));
 }
 
 #[test]

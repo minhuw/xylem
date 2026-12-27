@@ -21,18 +21,21 @@ pub enum Parsed<'a, Id> {
         /// Set when the response is an error reply: the server answered,
         /// but the request failed
         error: Option<ErrorReply<'a>>,
+        /// True when a lookup found none of its keys
+        miss: bool,
     },
 }
 
 impl<'a, Id> Parsed<'a, Id> {
     /// A complete successful response of `consumed` bytes to request `id`
     pub fn ok(consumed: usize, id: Id) -> Self {
-        Self::Complete { consumed, id, error: None }
+        Self::Complete { consumed, id, error: None, miss: false }
     }
 
     /// A complete error reply of `consumed` bytes to request `id`
     pub fn error(consumed: usize, id: Id, error: ErrorReply<'a>) -> Self {
-        Self::Complete { consumed, id, error: Some(error) }
+        let error = Some(error);
+        Self::Complete { consumed, id, error, miss: false }
     }
 
     /// Bytes consumed; zero when incomplete
@@ -48,8 +51,8 @@ impl<'a, Id> Parsed<'a, Id> {
         match self {
             Self::Incomplete => Parsed::Incomplete,
             Self::Absorbed(consumed) => Parsed::Absorbed(consumed),
-            Self::Complete { consumed, id, error } => {
-                Parsed::Complete { consumed, id: f(id), error }
+            Self::Complete { consumed, id, error, miss } => {
+                Parsed::Complete { consumed, id: f(id), error, miss }
             }
         }
     }

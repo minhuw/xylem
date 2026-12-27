@@ -97,6 +97,7 @@ its latency in `error_latency` rather than the latency distribution (see
 A miss or a failed condition is a successful reply, not an error: a GET's
 `END` without a value, `NOT_FOUND`, `NOT_STORED` and `EXISTS`, and the binary
 statuses `KEY_ENOENT`, `NOT_STORED` and `KEY_EEXISTS`.
+A multi-get counts once in `requests.misses` if it finds no keys and zero times if it finds even one.
 
 Error replies are classified the same way over UDP. Set `on_error = "abort"`
 on the traffic group to stop the run at the first error reply instead. A

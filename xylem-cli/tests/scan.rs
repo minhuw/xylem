@@ -58,6 +58,14 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let serve = move |mut socket: std::net::TcpStream| {
+        if mode == "miss" {
+            use std::io::{BufRead, BufReader};
+            for request in BufReader::new(socket.try_clone().unwrap()).lines() {
+                assert!(request.unwrap().starts_with("get "));
+                socket.write_all(b"END\r\n").unwrap();
+            }
+            return 0;
+        }
         let mut frame = [0; 16];
         let mut count = 0;
         while socket.read_exact(&mut frame).is_ok() {
@@ -166,6 +174,33 @@ fn each_window_accounts_for_its_own_requests() {
         assert_eq!(records[0]["time_secs"], 0.0);
         let total: u64 = records.iter().map(|b| b["request_count"].as_u64().unwrap()).sum();
         assert_eq!(global["total_requests"], total);
+    }
+}
+
+#[test]
+fn get_misses_count_only_this_loads_measured_replies() {
+    let mut v = profile();
+    let group = &mut v["traffic_groups"][0];
+    group["protocol"] = json!("memcached-ascii");
+    group["protocol_config"] =
+        json!({"keys":{"strategy":"round-robin", "max":10, "value_size":64}});
+    v["scan"]["rates"] = json!([1000, 2000]);
+    v["validity"] = json!({"max_late_send_ratio":1.0, "max_unsent_ratio":1.0});
+    let (_, results) = scan(v, "miss", 0);
+    assert_eq!(results.len(), 2);
+    for r in results {
+        let q = &r["traffic_groups"][0]["stats"]["requests"];
+        let n = q["completed"].as_u64().unwrap();
+        assert!(n > 0);
+        assert_eq!(q["misses"], n);
+        assert_eq!(q["errors"], 0);
+        assert_eq!(r["global"]["requests"], *q);
+        assert_eq!(r["global"]["latency"]["sample_count"], n);
+        assert_eq!(r["outcome"]["name"], "invalid");
+        assert_eq!(r["outcome"]["reason"], "GETs found nothing");
+        assert_eq!(r["outcome"]["observed"], n as f64);
+        assert_eq!(r["outcome"]["limit"], 0.0);
+        assert_eq!(r["verdict"], "pass");
     }
 }
 

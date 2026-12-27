@@ -72,7 +72,9 @@ fn memcached_malformed_lengths_do_not_succeed() {
     ] {
         let mut protocol = MemcachedAsciiProtocol::default();
         assert!(protocol.parse_response(0, response).is_err());
-        assert_eq!(protocol.parse_response(0, b"END\r\n").unwrap(), Parsed::ok(5, (0, 0)));
+        let id = (0, 0);
+        let miss = Parsed::Complete { consumed: 5, id, error: None, miss: true };
+        assert_eq!(protocol.parse_response(0, b"END\r\n").unwrap(), miss);
     }
 }
 

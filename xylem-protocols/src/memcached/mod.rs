@@ -256,9 +256,8 @@ fn frame_udp_request(seq: u64, body: Vec<u8>, framing: Option<&udp::UdpFraming>)
     }
 }
 
-/// The end of a complete response: its length and, for an error reply, its
-/// kind and its text
-type ResponseEnd<'r> = (usize, Option<(&'static str, &'r [u8])>);
+/// Length, whether the lookup missed, and any error kind and text
+type ResponseEnd<'r> = (usize, bool, Option<(&'static str, &'r [u8])>);
 
 /// The error reply of an error with `kind` and text `text`
 fn error_reply<'r>((kind, text): (&'static str, &'r [u8])) -> ErrorReply<'r> {
@@ -282,18 +281,19 @@ fn parse_udp_response<'a>(
     let Some((seq, response)) = framing.receive(conn_id, sent, datagram)? else {
         return Ok(Parsed::Absorbed(datagram.len()));
     };
-    let (end, error) = match &response {
+    let (end, miss, error) = match &response {
         Cow::Borrowed(payload) => {
             let end = response_end(payload)?;
-            (end.map(|(len, _)| len), end.and_then(|(_, error)| error).map(error_reply))
+            let error = end.and_then(|(_, _, error)| error).map(error_reply);
+            (end.map(|e| e.0), end.is_some_and(|e| e.1), error)
         }
         // A reassembled response is gone after this call, so only its
         // static kind is kept
         Cow::Owned(payload) => {
             let end = response_end(payload)?;
             let error =
-                end.and_then(|(_, error)| error).map(|(kind, _)| ErrorReply::new(kind, kind));
-            (end.map(|(len, _)| len), error)
+                end.and_then(|(_, _, error)| error).map(|(kind, _)| ErrorReply::new(kind, kind));
+            (end.map(|e| e.0), end.is_some_and(|e| e.1), error)
         }
     };
     anyhow::ensure!(
@@ -305,5 +305,6 @@ fn parse_udp_response<'a>(
         consumed: datagram.len(),
         id: (conn_id, seq),
         error,
+        miss,
     })
 }

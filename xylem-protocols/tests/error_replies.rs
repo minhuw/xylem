@@ -16,7 +16,7 @@ type Reply<'a> = (&'a [u8], Option<(&'a str, &'a str)>);
 
 /// Parse `replies` sent back to back on connection 0, checking that each one
 /// completes the next request with its error reply.
-fn assert_pipelined<P>(protocol: &mut P, replies: &[Reply<'_>])
+fn assert_pipelined<P>(protocol: &mut P, miss_at: Option<usize>, replies: &[Reply<'_>])
 where
     P: Protocol<RequestId = (usize, u64)>,
 {
@@ -26,6 +26,7 @@ where
         let expected = Parsed::Complete {
             consumed: reply.len(),
             id: (0, seq as u64),
+            miss: miss_at == Some(seq),
             error: error.map(|(kind, message)| ErrorReply::new(kind, message)),
         };
         let parsed = protocol.parse_response(0, &wire[offset..]).unwrap();
@@ -45,6 +46,7 @@ fn redis_top_level_errors_are_named_by_their_code() {
     let oom = "OOM command not allowed when used memory > 'maxmemory'.";
     assert_pipelined(
         &mut redis(),
+        None,
         &[
             (b"+OK\r\n", None),
             (format!("-{wrongtype}\r\n").as_bytes(), Some(("WRONGTYPE", wrongtype))),
@@ -122,7 +124,7 @@ fn http_statuses_from_400_are_error_replies() {
         None,
     ];
     let pipelined: Vec<_> = replies.iter().map(Vec::as_slice).zip(errors).collect();
-    assert_pipelined(&mut HttpProtocol::default(), &pipelined);
+    assert_pipelined(&mut HttpProtocol::default(), None, &pipelined);
 }
 
 #[test]
@@ -130,6 +132,7 @@ fn memcached_ascii_error_lines_are_error_replies() {
     let protocol = || MemcachedAsciiProtocol::new(MemcachedOp::Get);
     assert_pipelined(
         &mut protocol(),
+        Some(1),
         &[
             (b"VALUE key:0 0 2\r\nab\r\nEND\r\n", None),
             // A miss and a stored value are successful
@@ -242,7 +245,7 @@ fn memcached_binary_statuses_are_error_replies_except_misses_and_conditions() {
         Some(("UNKNOWN_STATUS", "?")),
     ];
     let pipelined: Vec<_> = replies.iter().map(Vec::as_slice).zip(errors).collect();
-    assert_pipelined(&mut MemcachedBinaryProtocol::new(MemcachedOp::Get), &pipelined);
+    assert_pipelined(&mut MemcachedBinaryProtocol::new(MemcachedOp::Get), Some(1), &pipelined);
 
     // Over UDP, too
     let mut protocol =
@@ -274,13 +277,14 @@ fn masstree_result_codes_name_error_replies() {
         (masstree_reply(3, 5, 7, &[0x00]), Some("OutOfDate")),
         (masstree_reply(3, 6, 9, &[0x10]), Some("UnknownResult")),
         // A GET miss echoes the key: a successful reply
-        (masstree_reply(3, 7, 3, &[0xa3, b'k', b':', b'1']), None),
+        (masstree_reply(3, 7, 3, b"\xa5key:1"), None),
         (masstree_reply(3, 8, 11, &[0xc2]), None), // REMOVE of a missing key
     ] {
         let seq = u16::from(reply[1]);
         let expected = Parsed::Complete {
             consumed: reply.len(),
             id: (0, seq),
+            miss: seq == 7,
             error: error.map(|kind| ErrorReply::new(kind, kind)),
         };
         assert_eq!(protocol.parse_response(0, &reply).unwrap(), expected);

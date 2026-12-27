@@ -38,6 +38,7 @@ fn split(word: u64, tagged: bool) -> (usize, u64) {
 pub(super) struct OrderedTotal {
     pub group: usize,
     pub sent: u64,
+    pub misses: u64,
     pub tx_bytes: u64,
     pub rx_bytes: u64,
     pub drained: u64,
@@ -203,6 +204,7 @@ impl OrderedTotal {
         self.previous_len += other.previous_len;
         self.previous.extend(other.previous);
         self.sent += other.sent;
+        self.misses += other.misses;
         self.drained += other.drained;
         for (mine, theirs) in self.drained_by_operation.iter_mut().zip(other.drained_by_operation) {
             *mine += theirs;
@@ -416,6 +418,7 @@ impl OrderedTotal {
     pub fn counts(&self) -> RequestCounts {
         RequestCounts {
             sent: self.sent,
+            misses: self.misses,
             completed: self.len() as u64,
             ..Default::default()
         }

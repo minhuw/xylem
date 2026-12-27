@@ -544,6 +544,7 @@ const MASKED_JSON: &str = r#"{
     "requests": {
       "sent": #,
       "completed": #,
+      "misses": 0,
       "errors": 0,
       "errors_by_kind": {},
       "timed_out": #,
@@ -631,6 +632,7 @@ const MASKED_JSON: &str = r#"{
         "requests": {
           "sent": #,
           "completed": #,
+          "misses": 0,
           "errors": 0,
           "errors_by_kind": {},
           "timed_out": #,

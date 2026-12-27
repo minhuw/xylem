@@ -1809,6 +1809,14 @@ impl TupleStatsCollector {
         self.breakdowns.entry(group_id).or_default().record(breakdown);
     }
 
+    pub(super) fn record_miss(&mut self, group_id: usize) {
+        if let Some(log) = self.ordered.as_mut().filter(|log| log.group == group_id) {
+            log.misses += 1;
+        } else {
+            self.request_counts_mut(group_id).misses += 1;
+        }
+    }
+
     /// Request counts of a group, to add to
     pub fn request_counts_mut(&mut self, group_id: usize) -> &mut RequestCounts {
         if self.ordered.is_some() {
@@ -5149,13 +5157,18 @@ mod tests {
         for ns in [40, 23] {
             push(&mut b, ns);
         }
+        a.record_miss(4);
+        b.record_miss(4);
         let c = TupleStatsCollector::merge(vec![a, b]);
+        assert_eq!(c.request_counts(4).misses, 2);
         let expected = [100, 1, 0, 80, 40, 23];
         c.aggregate_by_group(BUCKET);
         assert!(c.ordered.as_ref().unwrap().samples().eq(expected));
         let mut other = worker(7, 0);
         other.record_latency(7, 1, Duration::from_nanos(19));
         let merged = TupleStatsCollector::merge(vec![c, other]);
+        assert_eq!(merged.request_counts_global().misses, 2);
+        assert_eq!(merged.request_counts(7).misses, 0);
         let raw = |entry: &StatsEntry| match &entry.latency.quantiles {
             Quantiles::Samples(reservoir) => reservoir.samples.clone(),
             _ => unreachable!(),

@@ -194,7 +194,7 @@ impl Protocol for MemcachedAsciiProtocol {
         if let Some(framing) = &mut self.udp {
             return parse_udp_response(framing, &self.conn_send_seq, conn_id, data, response_end);
         }
-        let Some((len, error)) = response_end(data)? else {
+        let Some((len, miss, error)) = response_end(data)? else {
             return Ok(Parsed::Incomplete);
         };
         let seq = next_conn_seq(&mut self.conn_recv_seq, conn_id);
@@ -202,6 +202,7 @@ impl Protocol for MemcachedAsciiProtocol {
             consumed: len,
             id: (conn_id, seq),
             error: error.map(error_reply),
+            miss,
         })
     }
 
@@ -239,11 +240,11 @@ fn response_end(data: &[u8]) -> Result<Option<ResponseEnd<'_>>> {
         let first = pos == 0;
         pos += line_end + 2;
         if line == b"END" || (first && is_single_line_reply(line)) {
-            return Ok(Some((pos, None)));
+            return Ok(Some((pos, first && line == b"END", None)));
         }
         // An error line ends the response, after any values before it
         if let Some(kind) = error_kind(line) {
-            return Ok(Some((pos, Some((kind, line)))));
+            return Ok(Some((pos, false, Some((kind, line)))));
         }
         let header = std::str::from_utf8(line)?;
         let fields: Vec<_> = header.split_whitespace().collect();
@@ -339,11 +340,14 @@ mod tests {
         ] {
             let mut protocol = protocol(MemcachedOp::Get);
             let data = reply.as_bytes();
-            assert_eq!(protocol.parse_response(0, data).unwrap(), Parsed::ok(data.len(), (0, 0)));
+            let consumed = data.len();
+            let miss = reply == "END\r\n";
+            let expected = |id| Parsed::Complete { consumed, id, error: None, miss };
+            assert_eq!(protocol.parse_response(0, data).unwrap(), expected((0, 0)));
             // A reply followed by the next one ends at its own end
             let mut two = data.to_vec();
             two.extend_from_slice(b"END\r\n");
-            assert_eq!(protocol.parse_response(0, &two).unwrap(), Parsed::ok(data.len(), (0, 1)));
+            assert_eq!(protocol.parse_response(0, &two).unwrap(), expected((0, 1)));
             // Every proper prefix is incomplete
             for len in 0..data.len() {
                 assert_eq!(protocol.parse_response(0, &data[..len]).unwrap(), Parsed::Incomplete);

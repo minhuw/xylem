@@ -191,6 +191,8 @@ pub struct Completion<ReqId> {
     pub bytes_consumed: usize,
     /// Set for an error reply; see [`ConnectionPool::error_kind`]
     pub error: Option<ErrorKindId>,
+    /// Whether this lookup found none of its keys
+    pub miss: bool,
     /// Where the latency went. The worker records it only for a successful
     /// response, as it records only those latencies in the latency
     /// distribution.
@@ -1466,6 +1468,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         datagram: bool,
         accepts_unsolicited: bool,
         error: Option<ErrorKindId>,
+        miss: bool,
     ) -> Result<Option<Completion<ReqId>>> {
         let Some(pending) = self.requests.remove(&req_id) else {
             if let Some(is_warmup) = self.timed_out_ids.remove(&req_id) {
@@ -1481,6 +1484,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                     is_warmup: false,
                     bytes_consumed: std::mem::take(&mut self.absorbed_bytes),
                     error,
+                    miss: false,
                     breakdown: LatencyBreakdown::between(&recv_ts, &recv_ts),
                     deferred: false,
                     unsolicited: true,
@@ -1546,6 +1550,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             is_warmup: pending.is_warmup,
             bytes_consumed: std::mem::take(&mut self.absorbed_bytes),
             error,
+            miss,
             breakdown,
             deferred,
             unsolicited: false,
@@ -1650,13 +1655,13 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             }
             cursor += consumed;
             self.absorbed_bytes += consumed;
-            let Parsed::Complete { id: req_id, error, .. } = parsed else {
+            let Parsed::Complete { id: req_id, error, miss, .. } = parsed else {
                 continue;
             };
             let error = error
                 .map(|error| self.error_replies.report(self.group_id, self.connection_id, &error))
                 .transpose()?;
-            match self.complete(req_id, recv_ts, false, accepts_unsolicited, error) {
+            match self.complete(req_id, recv_ts, false, accepts_unsolicited, error, miss) {
                 Ok(Some(completion)) => responses.push(completion),
                 Ok(None) => {}
                 Err(error) => return Err(self.fail_parse(cursor - consumed, self.recv_len, error)),
@@ -1752,13 +1757,13 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             }
             cursor += consumed;
             self.absorbed_bytes += consumed;
-            let Parsed::Complete { id: req_id, error, .. } = parsed else {
+            let Parsed::Complete { id: req_id, error, miss, .. } = parsed else {
                 continue;
             };
             let error = error
                 .map(|error| self.error_replies.report(self.group_id, self.connection_id, &error))
                 .transpose()?;
-            match self.complete(req_id, recv_ts, true, accepts_unsolicited, error) {
+            match self.complete(req_id, recv_ts, true, accepts_unsolicited, error, miss) {
                 Ok(Some(completion)) => responses.push(completion),
                 Ok(None) => {}
                 Err(error) => return Err(self.fail_parse(cursor - consumed, len, error)),
@@ -4285,6 +4290,7 @@ mod tests {
                 is_warmup: true,
                 bytes_consumed: 1,
                 error: None,
+                miss: false,
                 breakdown,
                 deferred: false,
                 unsolicited: false,
@@ -5096,7 +5102,8 @@ mod tests {
             assert!(state.requests.remove(&Tag(5, seq)).is_none());
             assert!(state.requests.remove(&Tag(4, seq.wrapping_add(1))).is_none());
             let rx = Timestamp::now();
-            let response = state.complete(Tag(4, seq), rx, false, false, None).unwrap().unwrap();
+            let response =
+                state.complete(Tag(4, seq), rx, false, false, None, false).unwrap().unwrap();
             assert_eq!(response.latency, rx.duration_since(&stamp));
             assert_eq!(recorded[0].bytes, 3);
             assert_eq!(state.pending_count(), 0);

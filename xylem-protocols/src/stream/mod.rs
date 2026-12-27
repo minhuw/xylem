@@ -325,6 +325,7 @@ impl Protocol for StreamProtocol {
             consumed: data.len(),
             id: (conn_id, seq),
             error,
+            miss: false,
         })
     }
 

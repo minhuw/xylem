@@ -15,6 +15,7 @@ use std::collections::HashMap;
 pub use super::MemcachedOp;
 
 // Command opcodes
+const CMD_GET: u8 = 0x00;
 const CMD_SET: u8 = 0x01;
 const CMD_ADD: u8 = 0x02;
 const CMD_REPLACE: u8 = 0x03;
@@ -317,7 +318,7 @@ impl Protocol for MemcachedBinaryProtocol {
         if let Some(framing) = &mut self.udp {
             return parse_udp_response(framing, &self.conn_send_seq, conn_id, data, response_end);
         }
-        let Some((total_len, error)) = response_end(data)? else {
+        let Some((total_len, miss, error)) = response_end(data)? else {
             return Ok(Parsed::Incomplete);
         };
 
@@ -327,6 +328,7 @@ impl Protocol for MemcachedBinaryProtocol {
             consumed: total_len,
             id: (conn_id, seq),
             error: error.map(error_reply),
+            miss,
         })
     }
 
@@ -361,6 +363,7 @@ impl Protocol for MemcachedBinaryProtocol {
 fn response_end(data: &[u8]) -> Result<Option<ResponseEnd<'_>>> {
     let mut pos = 0;
     let mut first_error = None;
+    let mut hit = false;
     loop {
         // Need at least the header
         let Some(header) = BmcHeader::from_bytes(&data[pos..]) else {
@@ -395,8 +398,14 @@ fn response_end(data: &[u8]) -> Result<Option<ResponseEnd<'_>>> {
         }
         // A quiet get's hit is followed by the rest of its multi-get
         if !matches!(header.opcode, CMD_GETQ | CMD_GETKQ) {
-            return Ok(Some((pos, first_error)));
+            let miss = match header.opcode {
+                CMD_GET | CMD_GETK => status == STATUS_KEY_ENOENT,
+                CMD_NOOP => !hit && status == 0 && first_error.is_none(),
+                _ => false,
+            };
+            return Ok(Some((pos, miss, first_error)));
         }
+        hit |= status == 0;
     }
 }
 
@@ -486,6 +495,9 @@ mod tests {
             response(CMD_REPLACE, STATUS_KEY_ENOENT, &[], b"", b"Not found"),
             response(CMD_DELETE, 0, &[], b"", b""),
             miss(CMD_DELETE),
+            miss(CMD_TOUCH),
+            miss(CMD_INCREMENT),
+            miss(CMD_ADD),
             response(CMD_INCREMENT, 0, &[], b"", &6u64.to_be_bytes()),
             miss(CMD_DECREMENT),
             response(CMD_TOUCH, 0, &[], b"", b""),
@@ -495,13 +507,13 @@ mod tests {
             [hit(CMD_GETKQ), hit(CMD_GETKQ), noop.clone()].concat(),
         ] {
             let mut protocol = protocol(MemcachedOp::Get);
-            assert_eq!(
-                protocol.parse_response(0, &reply).unwrap(),
-                Parsed::ok(reply.len(), (0, 0))
-            );
+            let consumed = reply.len();
+            let miss = reply == miss(CMD_GETK) || reply == miss(0x00) || reply == noop;
+            let expected = |id| Parsed::Complete { consumed, id, error: None, miss };
+            assert_eq!(protocol.parse_response(0, &reply).unwrap(), expected((0, 0)));
             let mut two = reply.clone();
             two.extend_from_slice(&noop);
-            assert_eq!(protocol.parse_response(0, &two).unwrap(), Parsed::ok(reply.len(), (0, 1)));
+            assert_eq!(protocol.parse_response(0, &two).unwrap(), expected((0, 1)));
             for len in 0..reply.len() {
                 assert_eq!(protocol.parse_response(0, &reply[..len]).unwrap(), Parsed::Incomplete);
             }

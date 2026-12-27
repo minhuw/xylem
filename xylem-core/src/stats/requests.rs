@@ -90,6 +90,9 @@ pub struct RequestCounts {
     /// Requests whose response arrived, in the measurement window or the
     /// drain, successful or an error reply
     pub completed: u64,
+    /// Completed lookups that found none of their keys
+    #[serde(default)]
+    pub misses: u64,
     /// Completed requests whose response was an error reply (a Redis error,
     /// an HTTP 4xx or 5xx, ...). Their latencies are kept apart, in the
     /// error latency summary.
@@ -125,6 +128,7 @@ impl RequestCounts {
     pub fn merge(&mut self, other: &Self) {
         self.sent += other.sent;
         self.completed += other.completed;
+        self.misses += other.misses;
         self.errors += other.errors;
         self.errors_by_kind.merge(&other.errors_by_kind);
         self.timed_out += other.timed_out;

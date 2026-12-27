@@ -52,6 +52,7 @@ Every Masstree message is a MessagePack array. The structure depends on the comm
 **GET response**: `[seq, 3, column...]`
 - A hit carries every column of the row (one for a value stored by SET); a
   miss echoes the request, `[seq, 3, key_string]`
+- With verification off, a single column that looks like a key (the configured prefix followed by 1 to 20 decimal digits) counts in `requests.misses`, even if it is a stored value.
 
 **SET (REPLACE) request**: `[seq, 8, key_string, value_string]`
 - Four elements: sequence, command 8, key, value
@@ -105,17 +106,14 @@ Each operation serves specific benchmarking purposes.
 
 ### Result Codes
 
-Masstree responses include result codes that tell you what happened:
+Only PUT and REPLACE carry an integer result code.
 
-- **NotFound (-2)**: GET couldn't find the key
+- **NotFound (-2)** is accepted as a successful write result.
 - **Retry (-1)**: Transient error, try again
 - **OutOfDate (0)**: Version conflict (rare in basic workloads)
 - **Inserted (1)**: SET created a new key
 - **Updated (2)**: SET replaced an existing value
-- **Found (3)**: GET succeeded
-- **ScanDone (4)**: SCAN completed
-
-These codes matter for correctness testing. If you're doing a read-your-writes test, you want to verify that SET returns Inserted or Updated, then GET returns Found with the same value.
+- **Found (3)** and **ScanDone (4)** are also accepted as successful results.
 
 Xylem counts a PUT or REPLACE response with result code Retry or OutOfDate, or a code outside the list above, as an error reply named by the code (`Retry`, `OutOfDate`, `UnknownResult`): it completes its request, counts in `requests.errors`, and its latency goes to `error_latency` (see [Output Formats](../output-formats.md#error-replies)). A missing key is not an error: the server answers a GET miss with the key itself in place of a value, NotFound is a successful result, and so is a REMOVE that removed nothing. Set `on_error = "abort"` on the traffic group to stop the run at the first error reply instead. A failed handshake always stops the run.
 

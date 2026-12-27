@@ -711,8 +711,8 @@ impl Protocol for HttpProtocol {
                 state.first_body_mismatch,
                 None,
             );
-            let seq = self.next_response_seq(conn_id);
-            return Ok(Parsed::Complete { consumed: n, id: (conn_id, seq), error });
+            let id = (conn_id, self.next_response_seq(conn_id));
+            return Ok(Parsed::Complete { consumed: n, id, error, miss: false });
         }
 
         let mut offset = 0;
@@ -777,6 +777,7 @@ impl Protocol for HttpProtocol {
                     consumed: total_len,
                     id: (conn_id, seq),
                     error,
+                    miss: false,
                 });
             }
             if transfer_encoding {
@@ -806,6 +807,7 @@ impl Protocol for HttpProtocol {
                     consumed: total_len,
                     id: (conn_id, seq),
                     error,
+                    miss: false,
                 });
             }
 
@@ -844,6 +846,7 @@ impl Protocol for HttpProtocol {
                     consumed: total_len,
                     id: (conn_id, seq),
                     error,
+                    miss: false,
                 });
             }
 
