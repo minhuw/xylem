@@ -1440,8 +1440,9 @@ impl crate::config::OutcomeConfig {
         let lost = groups.iter().filter_map(|g| g.lost_connections.as_ref());
         let conns = groups.iter().flat_map(|g| &g.connection_addrs);
         for (reason, count) in [
+            // Each also counts as an error reply, which says less
+            ("wrong answers", verified.map(|v| v.failures).sum()),
             ("error replies", req.errors),
-            ("verification failures", verified.map(|v| v.failures).sum()),
             ("lost connections", lost.map(|l| l.count).sum()),
             ("failed requests", req.failed),
             ("stalled connections", conns.filter(|c| c.stalled).count() as u64),
@@ -1768,6 +1769,14 @@ file = "unused"
         r.worker_threads[0].cap_blocked_sends = 1;
         r.traffic_groups[0].stats.requests.late_sends = 9;
         r.traffic_groups[0].stats.requests.unblocked_late_sends = 9;
+        r.traffic_groups[1].verification = Some(VerificationStats {
+            verified: 9,
+            failures: 1,
+            first_mismatch: None,
+        });
+        let wrong = judge(&limits, &r);
+        assert_eq!((wrong.name.as_str(), wrong.reason.as_str()), ("fault", "wrong answers"));
+        r.traffic_groups[1].verification = None;
         assert_eq!(judge(&limits, &r).reason, "error replies");
         r.global.requests.errors = 0;
         let miss = judge(&limits, &r);

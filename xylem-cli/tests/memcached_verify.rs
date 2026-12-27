@@ -62,6 +62,8 @@ fn verify_finds_an_answer_to_another_get() {
                     ] }
                 }
             }],
+            "stats": { "include_records": true, "bucket_duration": "50ms" },
+            "outcome": { "max_backlog_growth": 0.01 },
             "output": { "format": "json", "file": dir.path().join("results") }
         });
         std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
@@ -83,6 +85,11 @@ fn verify_finds_an_answer_to_another_get() {
         assert_eq!(check["failures"], u64::from(misroute));
         assert_eq!(group["stats"]["requests"]["errors"], u64::from(misroute));
         if misroute {
+            let outcome = &json["outcome"];
+            assert_eq!(
+                (&outcome["name"], &outcome["reason"]),
+                (&"fault".into(), &"wrong answers".into())
+            );
             assert_eq!(check["first_mismatch"]["kind"], "ValueMismatch");
             assert_eq!(check["first_mismatch"]["detail"], "GET reply is for another key");
         }
