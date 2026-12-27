@@ -342,6 +342,7 @@ impl Protocol for MultiProtocol {
         match self {
             Self::Http(p) => p.reset_verification(),
             Self::Masstree(p) => p.reset_verification(),
+            Self::MemcachedAscii(p) => p.reset_verification(),
             _ => {}
         }
     }

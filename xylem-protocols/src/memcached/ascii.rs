@@ -8,16 +8,18 @@ use super::{
     error_reply, frame_udp_request, next_conn_seq, parse_udp_response, InsertPhaseState, NextOp,
     ResponseEnd, Workload,
 };
+use crate::masstree::fill_verify_pattern;
 use crate::workload::{CommandSelector, ValueSizeGenerator};
 use crate::{Parsed, Protocol};
 use anyhow::Result;
 use std::collections::HashMap;
+use xylem_common::VerificationReport;
 
 pub use super::MemcachedOp;
 
 pub struct MemcachedAsciiProtocol {
     /// Operations, keys and value sizes of the measurement phase
-    workload: Workload,
+    pub(super) workload: Workload,
     /// Per-connection sequence numbers for send
     conn_send_seq: HashMap<usize, u64>,
     /// Per-connection sequence numbers for receive
@@ -120,11 +122,18 @@ impl MemcachedAsciiProtocol {
         let mut buf = Vec::with_capacity(256 + value_size);
         buf.extend_from_slice(command);
         buf.push(b' ');
+        let key_start = buf.len();
         self.push_key(&mut buf, key);
+        let key = key_start..buf.len();
         buf.extend_from_slice(b" 0 0 ");
         buf.extend_from_slice(value_size.to_string().as_bytes());
         buf.extend_from_slice(b"\r\n");
-        buf.resize(buf.len() + value_size, b'x');
+        let value_start = buf.len();
+        buf.resize(value_start + value_size, b'x');
+        if let Some(verify) = &self.workload.verify {
+            let (head, value) = buf.split_at_mut(value_start);
+            fill_verify_pattern(verify.seed, &head[key], value_size, 0, value);
+        }
         buf.extend_from_slice(b"\r\n");
         buf
     }
@@ -186,6 +195,10 @@ impl Protocol for MemcachedAsciiProtocol {
         let next = self.workload.next();
         let seq = next_conn_seq(&mut self.conn_send_seq, conn_id);
         let request_data = self.encode(&next);
+        if let (MemcachedOp::Get, Some(verify)) = (next.op, &mut self.workload.verify) {
+            let key = request_data[b"get ".len()..request_data.len() - 2].to_vec();
+            verify.due.entry(conn_id).or_default().push_back((seq, key));
+        }
         let request_data = frame_udp_request(seq, request_data, self.udp.as_ref());
         crate::Request::measurement(request_data, (conn_id, seq))
     }
@@ -202,12 +215,25 @@ impl Protocol for MemcachedAsciiProtocol {
             return Ok(Parsed::Incomplete);
         };
         let seq = next_conn_seq(&mut self.conn_recv_seq, conn_id);
+        if let Some(verify) = &mut self.workload.verify {
+            return Ok(verify.check((conn_id, seq), (len, miss, error), hit(&data[..len])));
+        }
         Ok(Parsed::Complete {
             consumed: len,
             id: (conn_id, seq),
             error: error.map(error_reply),
             miss,
         })
+    }
+
+    fn reset_verification(&mut self) {
+        if let Some(verify) = &mut self.workload.verify {
+            verify.report = VerificationReport::default();
+        }
+    }
+
+    fn verification_report(&self) -> Option<VerificationReport> {
+        self.workload.verify.as_ref().map(|verify| verify.report.clone())
     }
 
     fn preload_pending(&self, _conn_id: usize) -> bool {
@@ -265,6 +291,14 @@ fn response_end(data: &[u8]) -> Result<Option<ResponseEnd<'_>>> {
         anyhow::ensure!(&data[end - 2..end] == b"\r\n", "Missing Memcached value terminator");
         pos = end;
     }
+}
+
+/// The key and value of the complete reply to a get that found its key
+fn hit(reply: &[u8]) -> Option<(&[u8], &[u8])> {
+    let line_end = reply.windows(2).position(|w| w == b"\r\n")?;
+    let mut fields = reply[..line_end].split(u8::is_ascii_whitespace);
+    fields.next().filter(|&word| word == b"VALUE")?;
+    Some((fields.next()?, reply[line_end + 2..].strip_suffix(b"\r\nEND\r\n")?))
 }
 
 /// Whether `line` is a whole reply on its own: the result of a storage

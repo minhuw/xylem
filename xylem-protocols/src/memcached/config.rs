@@ -1,10 +1,11 @@
 //! Config-aware Memcached construction.
 
 use crate::configs::key_width;
+use crate::configs::{InsertValueSizeConfig, ValueSizeConfig};
 use crate::configs::{MemcachedCommandParams, MemcachedConfig, OperationsConfig};
-use crate::memcached::{MemcachedAsciiProtocol, MemcachedBinaryProtocol, MemcachedOp};
+use crate::memcached::{MemcachedAsciiProtocol, MemcachedBinaryProtocol, MemcachedOp, VerifyState};
 use crate::workload::{CommandSelector, ValueSizeGenerator};
-use anyhow::Result;
+use anyhow::{bail, ensure, Result};
 
 /// Supported operation names, for errors
 const OPERATIONS: &str = "GET, SET, ADD, REPLACE, DELETE, INCR, DECR, TOUCH, MGET";
@@ -60,6 +61,32 @@ fn validate_keys(config: &MemcachedConfig) -> Result<()> {
 }
 
 impl MemcachedConfig {
+    /// Validate `verify` and `verify_seed`, returning `Some((seed, value_size))`
+    /// when opt-in value verification is enabled, which `binary` does not support.
+    pub fn validate_verify(&self, binary: bool) -> Result<Option<(u64, usize)>> {
+        if !self.verify {
+            ensure!(self.verify_seed.is_none(), "Memcached verify_seed requires verify = true");
+            return Ok(None);
+        }
+        ensure!(!binary, "Memcached verify mode supports only memcached-ascii");
+        let operations = self.operations_used()?;
+        ensure!(
+            operations.iter().all(|op| matches!(op, MemcachedOp::Get | MemcachedOp::Set)),
+            "Memcached verify mode supports only the operations get and set"
+        );
+        let size = match &self.value_size {
+            Some(ValueSizeConfig::Fixed { size }) => *size,
+            Some(_) => bail!("Memcached verify mode requires a fixed value_size"),
+            None => self.keys.value_size(),
+        };
+        let insert_size = self.insert_phase.as_ref().and_then(|insert| insert.value_size.as_ref());
+        ensure!(
+            insert_size.is_none_or(|v| matches!(v, InsertValueSizeConfig::Fixed(n) if *n == size)),
+            "Memcached verify mode requires insert_phase.value_size to match expected value_size ({size})"
+        );
+        Ok(Some((self.verify_seed.unwrap_or(0), size)))
+    }
+
     /// The selector of the measurement operations: `operation`, or the
     /// `operations` mix (default GET)
     pub fn operation_selector(
@@ -122,22 +149,28 @@ impl MemcachedBinaryProtocol {
     /// Construct a workload with configured keys, prefix, operations, value
     /// sizes and insertion phase.
     pub fn from_config(config: &MemcachedConfig, seed: Option<u64>) -> Result<Self> {
+        config.validate_verify(true)?;
         from_config!(Self, config, seed)
     }
 }
 
 impl MemcachedAsciiProtocol {
     /// Construct a workload with configured keys, prefix, operations, value
-    /// sizes and insertion phase.
+    /// sizes, insertion phase and verification.
     pub fn from_config(config: &MemcachedConfig, seed: Option<u64>) -> Result<Self> {
-        from_config!(Self, config, seed)
+        let verify = config.validate_verify(false)?;
+        let protocol: Result<Self> = from_config!(Self, config, seed);
+        let mut protocol = protocol?;
+        protocol.workload.verify =
+            verify.map(|(seed, value_size)| VerifyState { seed, value_size, ..Default::default() });
+        Ok(protocol)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Protocol;
+    use crate::{Parsed, Protocol};
 
     #[test]
     fn test_binary_from_config_default() {
@@ -510,5 +543,109 @@ mod tests {
         let masstree_err =
             MasstreeProtocol::from_config(&masstree_cfg, Some(1)).err().unwrap().to_string();
         assert!(masstree_err.contains("Memcached"), "unexpected Masstree error: {masstree_err}");
+    }
+
+    #[test]
+    fn verify_config_validation() {
+        use serde_json::json;
+        let fixed = |size: usize| json!({ "strategy": "fixed", "size": size });
+        let uniform = json!({ "strategy": "uniform", "min": 1, "max": 9 });
+        for (json, expected) in [
+            (json!({}), Ok(None)),
+            (json!({ "verify": true }), Ok(Some((0, 64)))),
+            (
+                json!({ "verify": true, "verify_seed": 7, "value_size": fixed(9),
+                    "insert_phase": { "key_count": 1, "value_size": 9 } }),
+                Ok(Some((7, 9))),
+            ),
+            (json!({ "verify_seed": 7 }), Err("verify_seed requires verify = true")),
+            (
+                json!({ "verify": true, "operation": "mget" }),
+                Err("only the operations get and set"),
+            ),
+            (
+                json!({ "verify": true, "operation": "add" }),
+                Err("only the operations get and set"),
+            ),
+            (json!({ "verify": true, "value_size": uniform }), Err("a fixed value_size")),
+            (
+                json!({ "verify": true, "value_size": fixed(9),
+                    "insert_phase": { "key_count": 1, "value_size": 8 } }),
+                Err("insert_phase.value_size to match expected value_size (9)"),
+            ),
+        ] {
+            let result = config(json.clone()).validate_verify(false);
+            match expected {
+                Ok(verify) => assert_eq!(result.unwrap(), verify, "{json}"),
+                Err(text) => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(text), "{json}: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verify_is_refused_for_the_binary_dialect() {
+        let config = config(serde_json::json!({ "verify": true }));
+        let error = MemcachedBinaryProtocol::from_config(&config, None).err().unwrap();
+        assert!(error.to_string().contains("supports only memcached-ascii"), "{error}");
+        assert!(MemcachedAsciiProtocol::from_config(&config, None).is_ok());
+    }
+
+    /// The reply to an insert is not checked; the one after it must be the
+    /// GET's: its key and every byte of its value
+    #[test]
+    fn verify_checks_the_key_and_every_value_byte() {
+        const SIZE: usize = 21;
+        let config = config(serde_json::json!({
+            "keys": { "strategy": "round-robin", "max": 9, "value_size": SIZE }, "key_size": 10,
+            "insert_phase": { "key_count": 1 }, "verify": true, "verify_seed": 42
+        }));
+        let pattern = |key: &str| {
+            let mut value = vec![0; SIZE];
+            crate::masstree::fill_verify_pattern(42, key.as_bytes(), SIZE, 0, &mut value);
+            value
+        };
+        let found = |key: &str, value: &[u8]| {
+            let head = format!("VALUE {key} 0 {}\r\n", value.len());
+            [head.as_bytes(), value, b"\r\nEND\r\n"].concat()
+        };
+        let stored = b"STORED\r\n";
+        let (own, other) = ("key:000000", "key:000001");
+        let mut flipped = pattern(own);
+        flipped[SIZE - 1] ^= 1;
+        let long = [&pattern(own)[..], b"x"].concat();
+        for (reply, failure) in [
+            (found(own, &pattern(own)), None),
+            (found(other, &pattern(other)), Some(("ValueMismatch", 0))),
+            (found(other, &pattern(own)), Some(("ValueMismatch", 0))),
+            (found(own, &flipped), Some(("ValueMismatch", 20))),
+            (found(own, &long), Some(("ValueMismatch", 21))),
+            (found(own, &flipped[..SIZE - 1]), Some(("ShortValue", 20))),
+            (b"END\r\n".to_vec(), Some(("UnexpectedMiss", 0))),
+            (stored.to_vec(), Some(("ValueMismatch", 0))),
+        ] {
+            let mut protocol = MemcachedAsciiProtocol::from_config(&config, None).unwrap();
+            let insert = protocol.next_request(3).data;
+            assert!(insert.windows(SIZE).any(|bytes| bytes == pattern(own)));
+            assert_eq!(protocol.next_request(3).data, b"get key:000000\r\n");
+            assert_eq!(
+                protocol.parse_response(3, stored).unwrap(),
+                Parsed::ok(stored.len(), (3, 0))
+            );
+            match protocol.parse_response(3, &reply).unwrap() {
+                Parsed::Complete { consumed, id, error, miss: false } => {
+                    assert_eq!((consumed, id), (reply.len(), (3, 1)));
+                    assert_eq!(error.map(|error| error.kind), failure.map(|(kind, _)| kind));
+                }
+                parsed => panic!("{parsed:?}"),
+            }
+            let report = protocol.verification_report().unwrap();
+            let failures = u64::from(failure.is_some());
+            assert_eq!((report.verified, report.failures), (1 - failures, failures));
+            let first = report.first_mismatch.map(|first| (first.key.unwrap(), first.offset));
+            assert_eq!(first, failure.map(|(_, offset)| (own.to_string(), offset)));
+        }
     }
 }

@@ -52,7 +52,7 @@ seed = 42
 - `warmup` (string, default `"0s"`): how long to send load before the
   measurement window starts. Its requests are excluded from every statistic,
   except that the counts of the optional response verification (`http`,
-  `masstree` and `stream`) include them.
+  `masstree`, `memcached-ascii` and `stream`) include them.
   The load runs at its full rate from the start, unless a `poisson` group has
   a [warm-up ramp](#warm-up-ramp). If the only group is `closed-loop` with
   unlimited sampling, `"user"` timestamps and no `max_requests_per_connection`,

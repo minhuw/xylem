@@ -82,6 +82,45 @@ share that work. Even threads with no keys wait for every [preload](../output-fo
 reply before warm-up or measurement. An insert error fails the run.
 `insert_phase.value_size` accepts a fixed size or, for Memcached, a distribution. It defaults to Memcached's `value_size` if set, otherwise `keys.value_size`.
 
+## Value Verification
+
+Set `verify = true` (and optional `verify_seed`, default `0`) to check every GET
+reply against the GET it answers: the returned key must be the key that was
+asked for, in order on that connection, and every byte of the value must match a
+deterministic function of `(verify_seed, key, value_size)`. So a server that
+sends a whole, well-formed answer on the wrong connection is noticed. SET and
+`insert_phase` then write that pattern instead of `x` bytes. It is
+[Masstree's pattern](masstree.md#pattern-formula) with `col_idx = 0`.
+
+```toml
+[traffic_groups.protocol_config]
+keys = { strategy = "round-robin", max = 1000, value_size = 64 }
+insert_phase = {}
+verify = true
+verify_seed = 42
+operations = { strategy = "weighted", commands = [
+  { name = "get", weight = 0.95 },
+  { name = "set", weight = 0.05 },
+] }
+```
+
+Verification needs `memcached-ascii` over `tcp` or another stream transport, a
+fixed value size (also in `insert_phase`, if it sets one) and no operations but
+`get` and `set`. Any other combination, `memcached-binary` and `udp` included, is
+rejected when the profile loads.
+
+A failed check has the consequences it has
+[for Masstree](masstree.md#verification-errors-and-run-verdict), under the same
+error names:
+
+- `ValueMismatch`: the reply is for another key, holds no value, a byte differs
+  from the pattern, or the value is longer than `value_size`.
+- `ShortValue`: the value is shorter than `value_size`.
+- `UnexpectedMiss`: `END` without a value. Every key must have been stored, so
+  it does not count in `requests.misses`.
+
+Only replies to GETs are checked. Error lines keep their own names.
+
 ## Error Replies
 
 An error reply completes its request and counts in `requests.errors`, with
@@ -118,6 +157,7 @@ and later disable UDP, so start it with `-U <port>`, for example
   distribution can draw included, are limited to 64,987 bytes.
 - `mget` is TCP- and Unix-only: memcached answers a multi-get over UDP with a
   datagram per value, each marked as a whole response, so its end is unknown.
+- [`verify`](#value-verification) needs a stream transport.
 - Both ASCII and binary work over UDP; binary was verified against
   memcached 1.6.45.
 - Lost datagrams time out after the group's `request_timeout` (default 1 s)

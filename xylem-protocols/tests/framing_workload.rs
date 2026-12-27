@@ -271,6 +271,7 @@ fn normal_set_sizes_and_round_robin_keys_reach_both_memcached_formats() {
         operations: None,
         value_size: None,
         insert_phase: None,
+        ..Default::default()
     };
     let mut ascii = MemcachedAsciiProtocol::from_config(&config, None).unwrap();
     let mut binary = MemcachedBinaryProtocol::from_config(&config, None).unwrap();

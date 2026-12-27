@@ -20,10 +20,12 @@
 //! `END` without a value, and their binary statuses `KEY_ENOENT`,
 //! `NOT_STORED` and `KEY_EEXISTS`.
 
+use crate::masstree::check_verify_pattern;
 use crate::workload::{CommandSelector, FixedCommandSelector, KeyGeneration, ValueSizeGenerator};
 use crate::{ErrorReply, Parsed};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use xylem_common::{FastHashMap, VerificationMismatch, VerificationReport};
 
 pub mod ascii;
 pub mod binary;
@@ -102,6 +104,82 @@ pub(crate) struct Workload {
     /// Value size without a size generator
     value_size: usize,
     value_sizes: Option<Box<dyn ValueSizeGenerator>>,
+    /// Opt-in check of every GET's reply, for the ASCII codec (`None` when disabled)
+    verify: Option<VerifyState>,
+}
+
+/// Opt-in check of the replies to GETs over a byte stream, with Masstree's
+/// value pattern and error names
+#[derive(Default)]
+struct VerifyState {
+    seed: u64,
+    value_size: usize,
+    /// Sequence number and key of each connection's GETs without a reply yet
+    due: FastHashMap<usize, VecDeque<(u64, Vec<u8>)>>,
+    report: VerificationReport,
+}
+
+impl VerifyState {
+    /// The outcome of a complete reply; `hit` is the key and value it holds,
+    /// if it is that of a GET that found its key
+    fn check<'a>(
+        &mut self,
+        id: (usize, u64),
+        (consumed, miss, error): ResponseEnd<'a>,
+        hit: Option<(&[u8], &[u8])>,
+    ) -> Parsed<'a, (usize, u64)> {
+        let due = self.due.get_mut(&id.0).and_then(|due| due.pop_front_if(|get| get.0 == id.1));
+        let error = match (error, due) {
+            (None, Some((_, key))) => self.check_get(&key, miss, hit),
+            (error, _) => error.map(error_reply),
+        };
+        Parsed::Complete { consumed, id, error, miss: false }
+    }
+
+    fn check_get(
+        &mut self,
+        key: &[u8],
+        miss: bool,
+        hit: Option<(&[u8], &[u8])>,
+    ) -> Option<ErrorReply<'static>> {
+        let size = self.value_size;
+        let (kind, detail, offset, expected, actual) = match hit {
+            None if miss => ("UnexpectedMiss", "GET key not found (miss)", 0, None, None),
+            None => ("ValueMismatch", "GET reply holds no value", 0, None, None),
+            Some((other, _)) if other != key => {
+                ("ValueMismatch", "GET reply is for another key", 0, None, None)
+            }
+            Some((_, value)) if value.len() < size => {
+                ("ShortValue", "GET value shorter than expected", value.len() as u64, None, None)
+            }
+            Some((_, value)) => match check_verify_pattern(self.seed, key, size, 0, &value[..size])
+            {
+                Some((at, want, got)) => {
+                    ("ValueMismatch", "GET value mismatch", at, Some(want), Some(got))
+                }
+                None if value.len() > size => {
+                    let next = Some(value[size]);
+                    ("ValueMismatch", "GET value longer than expected", size as u64, None, next)
+                }
+                None => {
+                    self.report.verified += 1;
+                    return None;
+                }
+            },
+        };
+        self.report.failures += 1;
+        self.report.first_mismatch.get_or_insert_with(|| VerificationMismatch {
+            kind: kind.to_string(),
+            key: Some(String::from_utf8_lossy(key).into_owned()),
+            offset,
+            expected,
+            actual,
+            expected_len: Some(size),
+            actual_len: hit.map(|(_, value)| value.len()),
+            detail: detail.to_string(),
+        });
+        Some(ErrorReply::new(kind, detail))
+    }
 }
 
 /// One measurement request to encode
@@ -119,6 +197,7 @@ impl Workload {
             key_gen,
             value_size,
             value_sizes: None,
+            verify: None,
         }
     }
 
@@ -150,6 +229,10 @@ impl Workload {
         }
         if let Some(sizes) = &mut self.value_sizes {
             sizes.reset();
+        }
+        if let Some(verify) = &mut self.verify {
+            verify.due.clear();
+            verify.report = VerificationReport::default();
         }
     }
 }

@@ -1142,6 +1142,9 @@ fn validate_udp_request_size(config: &ProtocolConfig, index: usize, name: &str) 
             );
         }
     }
+    if config.verify {
+        bail!("Traffic group {index} '{name}': Memcached verify mode is not supported over UDP");
+    }
     // memcached answers a multi-get over UDP with a datagram per value, each
     // marked as a whole response, so where the response ends is unknown
     let operations = config.operations_used().with_context(|| {
@@ -1200,17 +1203,22 @@ fn parse_protocol_config(
             })?;
             Ok(ProtocolConfig::Redis(config))
         }
-        ProtocolKind::MemcachedBinary => {
-            let config = parse_typed_config(pc, "Memcached", group_idx, group_name)?;
-            let c: &MemcachedConfig = &config;
-            key_width(c.key_size, &c.keys, &c.operations, &c.insert_phase)?;
-            Ok(ProtocolConfig::MemcachedBinary(config))
-        }
-        ProtocolKind::MemcachedAscii => {
-            let config = parse_typed_config(pc, "Memcached", group_idx, group_name)?;
-            let c: &MemcachedConfig = &config;
-            key_width(c.key_size, &c.keys, &c.operations, &c.insert_phase)?;
-            Ok(ProtocolConfig::MemcachedAscii(config))
+        ProtocolKind::MemcachedBinary | ProtocolKind::MemcachedAscii => {
+            let config: MemcachedConfig =
+                parse_typed_config(pc, "Memcached", group_idx, group_name)?;
+            let binary = protocol == ProtocolKind::MemcachedBinary;
+            config.validate_verify(binary).with_context(|| {
+                format!(
+                    "Traffic group {} '{}' has invalid Memcached protocol_config",
+                    group_idx, group_name
+                )
+            })?;
+            key_width(config.key_size, &config.keys, &config.operations, &config.insert_phase)?;
+            Ok(if binary {
+                ProtocolConfig::MemcachedBinary(config)
+            } else {
+                ProtocolConfig::MemcachedAscii(config)
+            })
         }
         ProtocolKind::Http => {
             let config: xylem_protocols::HttpConfig =
@@ -2774,6 +2782,21 @@ protocol_config = {{ method = "GET", path = "/"{extra_proto} }}
         with(mix("delete")).unwrap();
         let error = with(mix("mget")).unwrap_err().to_string();
         assert!(error.contains("mget is not supported over UDP"), "{error}");
+    }
+
+    #[test]
+    fn memcached_verify_needs_the_ascii_dialect_over_a_stream() {
+        let check = |protocol, transport| {
+            udp_profile(protocol, transport, "protocol_config.verify = true")
+                .map_err(|error| format!("{error:#}"))
+        };
+        check("memcached-ascii", "tcp").unwrap();
+        let error = check("memcached-binary", "tcp").unwrap_err();
+        assert!(error.contains("'main'"), "{error}");
+        assert!(error.contains("verify mode supports only memcached-ascii"), "{error}");
+        let error = check("memcached-ascii", "udp").unwrap_err();
+        assert!(error.contains("'main'"), "{error}");
+        assert!(error.contains("verify mode is not supported over UDP"), "{error}");
     }
 
     #[test]

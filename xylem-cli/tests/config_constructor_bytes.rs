@@ -356,6 +356,7 @@ fn memcached_set_config() -> MemcachedConfig {
             key_count: Some(2),
             value_size: Some(3.into()),
         }),
+        ..Default::default()
     }
 }
 
@@ -373,6 +374,7 @@ fn memcached_get_config() -> MemcachedConfig {
         operations: None,
         value_size: None,
         insert_phase: Some(InsertPhaseConfig { key_count: None, value_size: None }),
+        ..Default::default()
     }
 }
 

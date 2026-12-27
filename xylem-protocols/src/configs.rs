@@ -693,6 +693,15 @@ pub struct MemcachedConfig {
     /// that need pre-populated data (e.g., GET workloads).
     #[serde(default)]
     pub insert_phase: Option<InsertPhaseConfig>,
+    /// Verify the key and every value byte of GET replies against a
+    /// deterministic function of (verify_seed, key, value_size);
+    /// SET/insert_phase write that exact pattern. Requires memcached-ascii, a
+    /// stream transport, a fixed value size and no operations but get and set.
+    #[serde(default)]
+    pub verify: bool,
+    /// Seed for deterministic value verification (default 0 when `verify = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_seed: Option<u64>,
 }
 
 /// HTTP protocol configuration

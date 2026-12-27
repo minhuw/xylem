@@ -108,6 +108,7 @@ fn seeded_random_get_config() -> MemcachedConfig {
             key_count: Some(3),
             value_size: Some(5.into()),
         }),
+        ..Default::default()
     }
 }
 
@@ -127,6 +128,7 @@ fn seeded_zipfian_set_config() -> MemcachedConfig {
             key_count: Some(2),
             value_size: Some(2.into()),
         }),
+        ..Default::default()
     }
 }
 
@@ -144,6 +146,7 @@ fn round_robin_empty_insert_phase_config() -> MemcachedConfig {
         operations: None,
         value_size: None,
         insert_phase: Some(InsertPhaseConfig::default()),
+        ..Default::default()
     }
 }
 
