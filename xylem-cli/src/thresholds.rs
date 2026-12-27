@@ -1486,16 +1486,19 @@ impl crate::config::OutcomeConfig {
         if low > self.max_backlog_growth {
             return hit("over", "backlog growth, lower end", low, self.max_backlog_growth);
         }
+        for g in open.clone() {
+            let workers = r.worker_threads.iter().filter(|w| g.threads.contains(&w.thread_id));
+            let cap: u64 = workers.map(|w| w.cap_blocked_sends).sum();
+            if cap > 0 {
+                return hit("over", "cap-blocked sends", cap as f64, 0.0);
+            }
+        }
         if req.timed_out > 0 {
             return hit("fault", "timed out requests", req.timed_out as f64, 0.0);
         }
         let mut late = 0.0_f64;
         for g in open {
             let workers = r.worker_threads.iter().filter(|w| g.threads.contains(&w.thread_id));
-            let cap: u64 = workers.clone().map(|w| w.cap_blocked_sends).sum();
-            if cap > 0 {
-                return hit("failed", "cap-blocked sends", cap as f64, 0.0);
-            }
             let writes: u64 = workers.map(|w| w.write_blocked_sends).sum();
             let q = &g.stats.requests;
             let sent = q.sent as f64;
@@ -1789,10 +1792,16 @@ file = "unused"
         assert!((over.backlog_growth[0].growth - 0.004).abs() < 1e-12);
         assert_eq!(over.limit, Some(0.001));
         limits.max_backlog_growth = 0.03;
+        for timed_out in [1, 0] {
+            r.global.requests.timed_out = timed_out;
+            let cap = judge(&limits, &r);
+            assert_eq!((cap.name.as_str(), cap.reason.as_str()), ("over", "cap-blocked sends"));
+            assert_eq!((cap.observed, cap.limit), (Some(1.0), Some(0.0)));
+        }
+        r.global.requests.timed_out = 1;
+        r.worker_threads[0].cap_blocked_sends = 0;
         assert_eq!(judge(&limits, &r).reason, "timed out requests");
         r.global.requests.timed_out = 0;
-        assert_eq!(judge(&limits, &r).reason, "cap-blocked sends");
-        r.worker_threads[0].cap_blocked_sends = 0;
         assert_eq!(judge(&limits, &r).reason, "unblocked late sends");
         r.worker_threads[1].write_blocked_sends = 6; // Only the closed loop uses thread 1.
         assert_eq!(judge(&limits, &r).reason, "unblocked late sends");

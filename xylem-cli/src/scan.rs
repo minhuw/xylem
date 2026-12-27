@@ -117,8 +117,8 @@ impl Look {
         self.reached = !probe && !self.over && blocks.len() >= 4 && self.p99.is_some_and(within);
         self.below = s + h < limit;
         let holds = probe && self.below;
-        // The limit's own load also has to show that the backlog doesn't grow
-        let accurate = self.reached && (self.below || !confirm);
+        // Measure the proposed limit for the full window unless it overloads.
+        let accurate = self.reached && !confirm;
         let text = match () {
             _ if self.over => "Backlog growth above limit",
             _ if cap && self.reached => "Duration cap, accuracy reached",
@@ -146,6 +146,7 @@ pub struct Search {
     order: Vec<f64>,
     points: Vec<(f64, Option<f64>)>,
     halves: Vec<Option<[f64; 3]>>,
+    over_rates: Vec<f64>,
 }
 
 impl Search {
@@ -154,9 +155,19 @@ impl Search {
         Self { role, ..Self::default() }
     }
 
+    fn propose_limit(&mut self) -> f64 {
+        while self.over_rates.contains(&self.low) {
+            self.low *= 0.97;
+        }
+        self.low
+    }
+
     pub fn advance(&mut self, rate: f64, look: &Look, seed: u64, invalid: bool) -> Option<f64> {
         self.invalid_confirmation |= self.role == "confirm" && invalid;
         let (q, over) = (look.p99, look.over);
+        if over {
+            self.over_rates.push(rate);
+        }
         if self.role == "search" {
             *(if over { &mut self.high } else { &mut self.low }) = rate;
             if self.high == 0.0 {
@@ -175,14 +186,15 @@ impl Search {
                 return Some(self.high);
             }
             if !over {
-                *self = Self::new(true);
+                let over_rates = std::mem::take(&mut self.over_rates);
+                *self = Self { over_rates, ..Self::new(true) };
                 self.low = rate;
                 self.upwards = true;
                 return Some(rate * 1.1);
             }
             if self.points.is_empty() {
                 self.share = Some(1.0);
-                return Some(self.low);
+                return Some(self.propose_limit());
             }
             self.limit_found = true;
             self.order = vec![0.1, 0.2, 0.3, 0.4, 0.6, 0.7, 0.8, 0.9, 0.95];
@@ -196,7 +208,7 @@ impl Search {
                     self.high = rate;
                 }
                 self.low *= 0.97;
-                return Some(self.low);
+                return Some(self.propose_limit());
             }
             if share == 0.5 {
                 self.halves.push(q);
@@ -370,6 +382,41 @@ mod tests {
             assert_eq!((p.role, p.low), ("search", high));
             assert!(p.points.is_empty() && p.halves.is_empty());
         }
+    }
+
+    #[test]
+    fn previously_over_proposed_rate_is_skipped_after_search_restart() {
+        let mut p = Search::new(true);
+        probe(&mut p, 1_040_000.0, false, 1.0);
+        probe(&mut p, 1_060_000.0, false, 1.0);
+        assert_eq!(probe(&mut p, 1_080_000.0, true, 1.0), Some(1_080_000.0));
+        assert_eq!(probe(&mut p, 1_080_000.0, true, 1.0), Some(1_060_000.0));
+        assert_eq!(probe(&mut p, 1_060_000.0, true, 1.0), Some(1_028_200.0));
+        assert_eq!(probe(&mut p, 1_028_200.0, false, 1.0), Some(514_100.0));
+        assert_eq!(probe(&mut p, 514_100.0, false, 1.0), Some(1_060_000.0));
+        assert_eq!(probe(&mut p, 1_060_000.0, false, 1.0), Some(1_166_000.0));
+        assert_eq!(probe(&mut p, 1_166_000.0, true, 1.0), Some(1_113_000.0));
+        assert_eq!(probe(&mut p, 1_113_000.0, true, 1.0), Some(1_086_500.0));
+        assert_eq!(probe(&mut p, 1_086_500.0, true, 1.0), Some(1_086_500.0));
+        assert_eq!(probe(&mut p, 1_086_500.0, true, 1.0), Some(1_028_200.0));
+        assert_eq!((p.role, p.share), ("confirm", Some(1.0)));
+        assert_eq!(probe(&mut p, 1_028_200.0, false, 1.0), Some(514_100.0));
+        assert_eq!(probe(&mut p, 514_100.0, false, 1.0), Some(1_086_500.0));
+        probe(&mut p, 1_086_500.0, true, 1.0);
+        assert_eq!((p.limit_found, p.low), (true, 1_028_200.0));
+    }
+
+    #[test]
+    fn a_low_rate_hiccup_does_not_bound_the_search() {
+        let mut p = Search::new(true);
+        let hiccup = probe(&mut p, 50.0, false, 1.0).unwrap();
+        assert_eq!(hiccup, 100.0);
+        let mut rate = probe(&mut p, hiccup, true, 1.0).unwrap();
+        while !p.limit_found {
+            rate = probe(&mut p, rate, rate > 1_000.0, 1.0).unwrap();
+        }
+        assert_ne!(p.low, hiccup);
+        assert!(p.low <= 1_000.0 && p.low * 1.03 >= 1_000.0);
     }
 
     #[test]

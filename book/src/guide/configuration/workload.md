@@ -245,9 +245,12 @@ To find the limit and measure a curve, replace `rates` with `search_from = 1000`
 and `accuracy = 0.05`. Set `experiment.duration = "240s"` for one-second buckets.
 Xylem doubles the rate until the outcome is `over` or `failed`, then bisects to within 3%.
 It checks the upper rate twice, with the proposed limit and a half-load between
-checks. If the upper rate holds, the search continues upwards. The proposed
-limit holds only if the entire 99% growth interval lies below `max_backlog_growth`.
+checks. If the upper rate holds, the search continues upwards. Xylem measures
+at the proposed limit for the full duration unless it detects overload.
+The limit holds only if the entire 99% growth interval lies below `max_backlog_growth`.
 An overload lowers the proposed limit by 3% and sets the upper rate to the failed rate.
+When proposing a limit, Xylem skips any rate that ever showed overload in the
+scan (`over` or `failed`), stepping down by 3% each time.
 If a confirmation stays undecided at the cap, Xylem tries that rate again 3% lower
 for the proposed limit or 3% higher for the upper rate, leaving the other rate unchanged.
 

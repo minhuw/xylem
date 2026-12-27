@@ -361,6 +361,9 @@ fn accurate_p99_counts_at_the_cap_but_confirmation_waits_for_growth() {
         assert!(look.decide(&bins, &blocks, &config, false, false, cap));
         assert!(look.reached);
     }
+    assert!(!look.decide(&bins, &blocks, &config, false, true, false));
+    assert!(look.reached && look.below);
+    assert!(look.decide(&bins, &blocks, &config, false, true, true));
     bins[0].1 = 1.5; // Growth now straddles the limit despite the exact p99.
     assert!(!look.decide(&bins, &blocks, &config, false, true, false));
     assert!(look.reached && !look.over);
