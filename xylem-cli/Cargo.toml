@@ -47,9 +47,9 @@ toml.workspace = true
 evalsync = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "eec9028ce02b954d531b7f99f09ef87d4ec21861", optional = true }
-ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "eec9028ce02b954d531b7f99f09ef87d4ec21861", optional = true }
-ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "eec9028ce02b954d531b7f99f09ef87d4ec21861", optional = true }
+ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "c9835253afc7dec9a90dd939a665a2811a14d840", optional = true }
+ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "c9835253afc7dec9a90dd939a665a2811a14d840", optional = true }
+ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "c9835253afc7dec9a90dd939a665a2811a14d840", optional = true }
 
 [features]
 evalsync = ["dep:evalsync"]
