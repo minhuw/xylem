@@ -3608,9 +3608,9 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
 
     /// Anchor every connection's intended schedule at `start_ns`, the start
     /// time all connections of all threads share (see [`Policy::anchor`]), and
-    /// take every connection off the ready heap. Reschedule them with
-    /// [`Self::try_schedule_connection`]; a schedule then starts at its first
-    /// intended time at or after both `start_ns` and that call.
+    /// take every connection off the ready heap. Reschedule them as of
+    /// `start_ns` (`try_schedule_connection_with_time`): a thread that gets
+    /// there late then still owes every request since `start_ns`.
     pub fn anchor_schedules(&mut self, start_ns: u64) {
         self.leave_steady();
         self.ready_heap.clear();
