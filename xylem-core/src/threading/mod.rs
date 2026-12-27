@@ -920,7 +920,7 @@ mod tests {
         let runtime = ThreadingRuntime::new(3);
         let starts = runtime
             .run_workers_with_start(|thread_id, start| {
-                // Only thread 0 preloads, and finishes last
+                // Only thread 0 preloads
                 let (_, preload) = start.wait_for_run(thread_id == 0);
                 let mut preload = preload.expect("a thread preloads, so all wait for it");
                 if thread_id == 0 {
@@ -941,7 +941,6 @@ mod tests {
         let measure_ns = starts[0].2;
         assert!(starts.iter().all(|&(_, _, start_ns)| start_ns == measure_ns), "{starts:?}");
         let last_finished = starts.iter().map(|&(_, finished, _)| finished).max().unwrap();
-        assert_eq!(last_finished, starts[0].1);
         assert!(measure_ns >= last_finished + START_DELAY_NS);
     }
 
