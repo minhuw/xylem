@@ -43,9 +43,12 @@ seed = 42
   group's protocol on each thread draws its keys, values and sizes from its
   own seed derived from this one, so threads do not repeat each other's keys,
   and each connection of a `poisson` group draws its arrivals from its own
-  derived seed. Without a seed, both come from OS entropy. Earlier versions
-  gave every thread this seed itself, so a given seed now generates different
-  keys than it did there.
+  derived seed. Without a seed, xylem draws one at the start and uses it as if
+  it had been configured. The log, `experiment.seed` in the results and `seed`
+  in a [failure report](../guide/thresholds.md#failed-runs) name the run's
+  seed either way, so the keys, values, sizes and arrivals of any run can be
+  drawn again. Earlier versions gave every thread this seed itself, so a given
+  seed now generates different keys than it did there.
 - `warmup` (string, default `"0s"`): how long to send load before the
   measurement window starts. Its requests are excluded from every statistic,
   except that the counts of the optional response verification (`http`,

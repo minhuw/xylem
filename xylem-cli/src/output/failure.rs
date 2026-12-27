@@ -49,6 +49,8 @@ pub struct FailureReport {
     pub status: &'static str,
     /// The run's error, as xylem prints it
     pub error: String,
+    /// The run's seed: `experiment.seed`, or the one drawn without it
+    pub seed: u64,
     /// What failed the run: "parse", "peer" (a connection the peer ended
     /// in setup), "local" or "undetermined"
     pub source: FailureSource,
@@ -72,12 +74,13 @@ impl FailureReport {
     ///
     /// The run's error is that of the first thread in `thread_ids`, the
     /// runtime's order, that failed; `group_names` are the traffic groups'
-    /// names by ID.
+    /// names by ID, and `seed` is the run's.
     pub fn new(
         error: &xylem_core::Error,
         mut accounts: Vec<ThreadAccount>,
         thread_ids: &[usize],
         group_names: &[String],
+        seed: u64,
     ) -> Self {
         accounts.sort_by_key(|account| {
             thread_ids.iter().position(|&id| id == account.thread_id).unwrap_or(usize::MAX)
@@ -112,6 +115,7 @@ impl FailureReport {
         Self {
             status: "failed",
             error: error.to_string(),
+            seed,
             source,
             thread_id,
             connection,
@@ -185,6 +189,7 @@ mod tests {
             vec![third, first, second],
             &[5, 3, 7],
             &["a".into(), "b".into()],
+            7,
         );
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(
@@ -192,6 +197,7 @@ mod tests {
             serde_json::json!({
                 "status": "failed",
                 "error": "Connection error: aborted",
+                "seed": 7,
                 "source": "local",
                 "thread_id": 5,
                 "connection": {
@@ -223,7 +229,7 @@ mod tests {
             parse_failure: None,
         };
         let report =
-            FailureReport::new(&error, vec![account(2, Some(failure))], &[2], &["web".into()]);
+            FailureReport::new(&error, vec![account(2, Some(failure))], &[2], &["web".into()], 7);
         let dir = tempfile::tempdir().unwrap();
         write_failure_report(&report, &dir.path().join("results.json"));
         let files: Vec<_> =
@@ -243,10 +249,10 @@ mod tests {
     #[test]
     fn a_failure_at_no_worker_takes_its_source_from_the_error() {
         let error = xylem_core::Error::Config("Thread 9: cannot pin it".into());
-        let report = FailureReport::new(&error, Vec::new(), &[9], &[]);
+        let report = FailureReport::new(&error, Vec::new(), &[9], &[], 7);
         assert_eq!((report.source, report.thread_id), (FailureSource::Local, None));
         let error = xylem_core::Error::Protocol("bad".into());
-        let report = FailureReport::new(&error, vec![account(9, None)], &[9], &[]);
+        let report = FailureReport::new(&error, vec![account(9, None)], &[9], &[], 7);
         assert_eq!(report.source, FailureSource::Undetermined);
     }
 
@@ -264,7 +270,7 @@ mod tests {
     fn a_report_that_cannot_be_written_is_only_logged() {
         let dir = tempfile::tempdir().unwrap();
         let error = xylem_core::Error::Other("failed".into());
-        let report = FailureReport::new(&error, Vec::new(), &[], &[]);
+        let report = FailureReport::new(&error, Vec::new(), &[], &[], 7);
         // Its directory does not exist
         write_failure_report(&report, &dir.path().join("missing/results.json"));
         write_failure_report(&report, &dir.path().join("results.json"));

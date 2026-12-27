@@ -902,6 +902,7 @@ fn assert_html_report(path: &Path, target: &str) -> String {
         "            <p><strong>Duration:</strong> 1.00s</p>",
         target_line.as_str(),
         "            <p><strong>Transport:</strong> tcp</p>",
+        "            <p><strong>Seed:</strong> 7</p>",
         "            <p><strong>Description:</strong> Output format characterization</p>",
         "                <h3 style=\"margin:0\">Traffic Group 0: echo</h3>",
         "                    <td>xylem-echo</td>",
@@ -1357,4 +1358,71 @@ fn requests_sent_counts_what_the_server_got_from_the_fill_to_the_drain() {
         let reported: u64 = connections.iter().map(|c| count(c, "requests_sent")).sum();
         assert_eq!(reported, sets + gets, "{policy}");
     }
+}
+
+/// The first 20 keys of a run of random GETs on one connection, and what it
+/// wrote: its results or, if the server's next answer is `broken`, its
+/// failure report
+fn random_gets(seed: Option<u64>, broken: bool) -> (Vec<String>, serde_json::Value) {
+    use std::io::{BufRead, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut keys = Vec::new();
+        for line in BufReader::new(socket.try_clone().unwrap()).lines().map_while(Result::ok) {
+            let answer: &[u8] = if broken && keys.len() == 20 {
+                b"BROKEN\r\n"
+            } else {
+                b"END\r\n"
+            };
+            if keys.len() < 20 {
+                keys.push(line);
+            }
+            if socket.write_all(answer).is_err() {
+                break;
+            }
+        }
+        keys
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile.toml");
+    let mut config = serde_json::json!({
+        "experiment": { "name": "seed", "duration": "300ms" },
+        "traffic_groups": [{
+            "name": "cache", "threads": [common::cpu()], "connections_per_thread": 1,
+            "max_pending_per_connection": 1, "target": target, "protocol": "memcached-ascii",
+            "traffic_policy": { "type": "closed-loop" },
+            "protocol_config": {
+                "keys": { "strategy": "random", "max": 1_000_000, "value_size": 8 }
+            }
+        }],
+        "output": { "format": "json", "file": dir.path().join("results") }
+    });
+    if let Some(seed) = seed {
+        config["experiment"]["seed"] = seed.into();
+    }
+    std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
+    common::cli_output(Command::new(env!("CARGO_BIN_EXE_xylem")).arg("-P").arg(&profile));
+    let keys = common::join_server(server, target, 1).unwrap();
+    let file = if broken {
+        "results.json.failed"
+    } else {
+        "results.json"
+    };
+    let written = std::fs::read(dir.path().join(file)).unwrap();
+    (keys, serde_json::from_slice(&written).unwrap())
+}
+
+#[test]
+fn a_run_without_a_seed_reports_the_one_that_repeats_it() {
+    let (keys, report) = random_gets(None, true);
+    let seed = report["seed"].as_u64().expect("the failure report has the drawn seed");
+    let (repeated, results) = random_gets(Some(seed), false);
+    assert_eq!((repeated.len(), &repeated), (20, &keys));
+    assert_eq!(results["experiment"]["seed"], seed);
+    let (other, results) = random_gets(None, false);
+    assert_ne!(other, keys);
+    let drawn = results["experiment"]["seed"].as_u64().expect("the results have the drawn seed");
+    assert_ne!(drawn, seed);
 }

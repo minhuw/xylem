@@ -101,6 +101,7 @@ with the run's error.
 |---|---|
 | `status` | `"failed"`. There is no `verdict` field |
 | `error` | The run's error, as printed on stderr after `Error: ` |
+| `seed` | The run's seed, configured or [drawn at its start](../reference/schema.md#experiment-section) |
 | `source` | What failed the run: `"parse"` (a response stream), `"local"` (the client: its transport ended a connection, its sockets or memory failed, a thread could not be pinned), `"peer"` (a connection the peer ended during setup or preload), or `"undetermined"` |
 | `thread_id` | The thread whose error is the run's, or `null` when no worker ran |
 | `connection` | The connection that thread failed at, `{ group_id, connection_id, local_addr, peer_addr }`, or `null` |

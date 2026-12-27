@@ -1782,6 +1782,7 @@ dependencies = [
  "ntcp-io",
  "ntcp-io-dpdk",
  "ntcp-native",
+ "rand",
  "schemars",
  "serde",
  "serde_json",

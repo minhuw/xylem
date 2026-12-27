@@ -133,6 +133,7 @@ pub fn generate_html_report(results: &DetailedExperimentResults, path: &str) -> 
             <p><strong>Duration:</strong> {duration:.2}s</p>
             <p><strong>Target:</strong> {address} ({protocol})</p>
             <p><strong>Transport:</strong> {transport}</p>
+            {seed}
             {description}
         </div>
 
@@ -248,6 +249,11 @@ pub fn generate_html_report(results: &DetailedExperimentResults, path: &str) -> 
         address = escape_html(&results.target.address),
         protocol = escape_html(&results.target.protocol),
         transport = escape_html(&results.target.transport),
+        seed = results
+            .experiment
+            .seed
+            .map(|seed| format!("<p><strong>Seed:</strong> {seed}</p>"))
+            .unwrap_or_default(),
         description = results
             .experiment
             .description

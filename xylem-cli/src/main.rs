@@ -441,6 +441,9 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         // Apply --set overrides
         ProfileConfig::from_file_with_overrides(&profile, &set)?
     };
+    // One seed for the whole run, so that a run can be repeated from its
+    // output. 53 bits fit a TOML integer and every JSON reader's numbers.
+    let seed = *config.experiment.seed.get_or_insert_with(|| rand::random::<u64>() >> 11);
 
     // Display experiment configuration
     tracing::info!("=== Experiment Configuration ===");
@@ -448,9 +451,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     if let Some(desc) = &config.experiment.description {
         tracing::info!("Description: {}", desc);
     }
-    if let Some(seed) = config.experiment.seed {
-        tracing::info!("Seed: {} (reproducible mode)", seed);
-    }
+    tracing::info!("Seed: {seed} (set experiment.seed to it to repeat the run's draws)");
     if let Some(duration) = config.experiment.duration {
         tracing::info!("Duration: {:?}", duration);
     } else {
@@ -1423,7 +1424,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             // finds it.
             let group_names: Vec<String> =
                 config.traffic_groups.iter().map(|group| group.name.clone()).collect();
-            let report = FailureReport::new(&e, accounts, &thread_ids, &group_names);
+            let report = FailureReport::new(&e, accounts, &thread_ids, &group_names, seed);
             write_failure_report(&report, &config.output.file);
             #[cfg(feature = "evalsync")]
             if evalsync_enabled {

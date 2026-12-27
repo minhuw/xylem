@@ -121,7 +121,8 @@ pub struct ExperimentConfig {
     /// Optional description
     #[serde(default)]
     pub description: Option<String>,
-    /// Random seed for reproducibility (None = use entropy)
+    /// Random seed for reproducibility. Without it, the run draws one and
+    /// reports it like a configured one.
     #[serde(default)]
     pub seed: Option<u64>,
     /// Experiment duration. Optional when every traffic group is a `"stream"`

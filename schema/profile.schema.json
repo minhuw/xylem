@@ -240,7 +240,7 @@
           "default": true
         },
         "seed": {
-          "description": "Random seed for reproducibility (None = use entropy)",
+          "description": "Random seed for reproducibility. Without it, the run draws one and\nreports it like a configured one.",
           "type": [
             "integer",
             "null"

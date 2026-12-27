@@ -62,6 +62,7 @@ fn a_worker_outside_the_inherited_cpu_mask_fails_the_run_without_results() {
         serde_json::json!({
             "status": "failed",
             "error": error.trim_start_matches("Error: ").trim_end(),
+            "seed": 7,
             "source": "local",
             "thread_id": null,
             "connection": null,
