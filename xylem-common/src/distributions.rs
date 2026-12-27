@@ -70,8 +70,14 @@ impl ZipfianDistribution {
 
     /// Sample and return 0-indexed value (0..n-1)
     pub fn sample_key(&mut self) -> u64 {
-        let sample = self.dist.sample(&mut self.rng);
-        (sample as u64).saturating_sub(1)
+        // rand_distr also draws values above n if theta is within about 1e-15 of 1
+        loop {
+            let sample = self.dist.sample(&mut self.rng);
+            let key = (sample as u64).saturating_sub(1);
+            if key < self.n {
+                return key;
+            }
+        }
     }
 
     /// Get the number of items
@@ -256,6 +262,18 @@ mod tests {
         for _ in 0..1000 {
             let key = dist.sample_key();
             assert!(key < 100, "Key {} out of range [0, 100)", key);
+        }
+    }
+
+    #[test]
+    fn test_zipfian_theta_near_one_stays_in_range() {
+        for theta in [1.0 - 1e-15, 1.0 - f64::EPSILON / 2.0, 1.0 + f64::EPSILON, 1.0 + 1e-15] {
+            let mut dist = ZipfianDistribution::with_seed(10, theta, Some(1))
+                .expect("Failed to create Zipfian");
+            for _ in 0..1000 {
+                let key = dist.sample_key();
+                assert!(key < 10, "theta={theta:e}: key {key} out of range 0..10");
+            }
         }
     }
 
