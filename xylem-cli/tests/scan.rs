@@ -125,6 +125,20 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
         let r = read(&file);
         assert_eq!(entry["start_unix_us"], r["experiment"]["actual_load_loop_start_unix_us"]);
         assert_eq!(entry["end_unix_us"], r["experiment"]["actual_load_loop_end_unix_us"]);
+        let phases = [
+            "warmup_start_unix_us",
+            "start_unix_us",
+            "end_unix_us",
+            "drain_end_unix_us",
+            "sorted_unix_us",
+            "written_unix_us",
+        ]
+        .map(|key| entry[key].as_u64().unwrap());
+        assert!(phases.is_sorted(), "{phases:?}");
+        if i > 0 {
+            let written = index["loads"][i - 1]["written_unix_us"].as_u64().unwrap();
+            assert!(phases[0] >= written + 50_000);
+        }
         assert_eq!(entry["outcome"], r["outcome"]["name"]);
         assert!(r["verdict"].is_string());
         for conn in r["traffic_groups"][0]["connection_addrs"].as_array().unwrap() {

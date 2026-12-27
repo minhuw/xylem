@@ -12,7 +12,7 @@ use std::time::Duration;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use xylem_cli::scan::{Block, Look, Search};
 use xylem_core::stats::{SamplingPolicy, TupleStatsCollector};
-use xylem_core::threading::worker::ScanBucket;
+use xylem_core::threading::worker::{unix_time_us, ScanBucket};
 use xylem_core::threading::{
     CpuPinning, FailureSource, IdleHoldBarrier, LostConnections, MeasurementHook, StartTicket,
     ThreadingRuntime, Worker, WorkerConfig, WorkerFailure,
@@ -224,7 +224,7 @@ enum Event {
     Bucket(u64, usize, Arc<AtomicU64>, ScanBucket),
     Done(Box<LoadReport>),
 }
-type LoadReport = (WorkerResult, bool, RunAbort, mpsc::Sender<Next>);
+type LoadReport = (WorkerResult, bool, RunAbort, mpsc::Sender<Next>, Option<u64>, Option<u64>);
 
 type Job = (f64, Option<u64>, Option<Duration>);
 fn next_load(
@@ -346,8 +346,10 @@ fn run_scan(
         reports.sort_by_key(|((_, thread), ..)| thread.thread_id);
         let exhausted = reports.iter().any(|(_, exhausted, ..)| *exhausted);
         let abort = reports[0].2.clone();
+        let warmup_start = reports.iter().filter_map(|(.., start, _)| *start).min();
+        let drain_end = reports.iter().filter_map(|(.., end)| *end).max();
         let (results, replies): (Vec<_>, Vec<_>) =
-            reports.into_iter().map(|(result, _, _, next)| (result, next)).unzip();
+            reports.into_iter().map(|(result, _, _, next, ..)| (result, next)).unzip();
         let group = &config.traffic_groups[0];
         let accounts =
             std::mem::take(&mut *accounts.lock().unwrap_or_else(PoisonError::into_inner));
@@ -355,7 +357,7 @@ fn run_scan(
         let file = path.with_extension(format!("load-{number:02}.json"));
         let duration = config.experiment.duration;
         config.experiment.duration = chosen.or(duration);
-        let result = finish_load(config, results, accounts, target, &file)?;
+        let (result, sorted, written) = finish_load(config, results, accounts, target, &file)?;
         config.experiment.duration = duration;
         let (role, share) = (plan.role, plan.share);
         let elapsed = start.elapsed() + config.scan.as_ref().unwrap().pause;
@@ -372,8 +374,12 @@ fn run_scan(
             Err((reason, _)) => reason.to_owned(),
         };
         loads.push(serde_json::json!({"file": file.file_name().unwrap().to_str(), "rate": rate,
+            "warmup_start_unix_us": warmup_start,
             "start_unix_us": result.experiment.actual_load_loop_start_unix_us,
             "end_unix_us": result.experiment.actual_load_loop_end_unix_us,
+            "drain_end_unix_us": drain_end,
+            "sorted_unix_us": sorted,
+            "written_unix_us": written,
             "outcome": outcome.name, "next": reason}));
         if config.scan.as_ref().unwrap().accuracy.is_some() {
             let fields = json!({"role":role, "share":share, "p99_us":look.p99.map(|p|p[0]),
@@ -1012,7 +1018,14 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 let stats = worker.replace_stats(fresh);
                 let result = ((stats, (report, expects_reply.clone())), thread.clone());
                 let (next, rx) = mpsc::channel();
-                let message = (result, worker.drain_exhausted, abort.clone(), next);
+                let message = (
+                    result,
+                    worker.drain_exhausted,
+                    abort.clone(),
+                    next,
+                    worker.warmup_start_unix_us,
+                    worker.drain_end_unix_us,
+                );
                 reports
                     .send(Event::Done(Box::new(message)))
                     .map_err(|_| xylem_core::Error::Other("Scan controller stopped".into()))?;
@@ -1447,7 +1460,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     }
     let finalization = ordered.then(xylem_core::stats::PhaseCost::process);
     let results = results.into_iter().flatten().collect();
-    let result = finish_load(&config, results, accounts, target, &config.output.file)?;
+    let (result, ..) = finish_load(&config, results, accounts, target, &config.output.file)?;
 
     #[cfg(all(target_os = "linux", feature = "ntcp-dpdk"))]
     drop(ntcp_dpdk_guard);
@@ -1464,7 +1477,7 @@ fn finish_load(
     accounts: Vec<ThreadAccount>,
     (target_address_string, output_protocol): (String, String),
     file: &Path,
-) -> anyhow::Result<output::DetailedExperimentResults> {
+) -> anyhow::Result<(output::DetailedExperimentResults, Option<u64>, Option<u64>)> {
     let duration = config.experiment.duration;
     let (results, mut worker_threads): (Vec<_>, Vec<_>) = results.into_iter().unzip();
     let (results, reports): (Vec<_>, Vec<_>) = results.into_iter().unzip();
@@ -1560,8 +1573,10 @@ fn finish_load(
     tracing::debug!("Output format: {:?}, path: {}", config.output.format, file.display());
 
     // Print the summary and write output files if configured
+    let sorted = config.scan.as_ref().and_then(|_| unix_time_us());
     output::write_results(&detailed_results, &config.output.format, file)?;
-    Ok(detailed_results)
+    let written = config.scan.as_ref().and_then(|_| unix_time_us());
+    Ok((detailed_results, sorted, written))
 }
 
 /// Limit speculative resident storage to 512 MiB across workers and, on
@@ -1874,7 +1889,7 @@ mod tests {
             stats.end_measurement(1 + length);
             let thread = output::WorkerThread::new(id, xylem_core::threading::MemoryPolicy::none());
             let result = ((stats, Default::default()), thread);
-            let report = (result, false, RunAbort::default(), mpsc::channel().0);
+            let report = (result, false, RunAbort::default(), mpsc::channel().0, None, None);
             tx.send(Event::Done(Box::new(report))).unwrap();
         }
         let err = run_scan(&mut cfg, 1.0, Search::new(true), 2, &Mutex::default(), rx).unwrap_err();

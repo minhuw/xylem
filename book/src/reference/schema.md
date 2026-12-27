@@ -466,6 +466,10 @@ For `output.file = "run.json"`, each load gets a full `run.load-01.json`,
 edges in Unix microseconds, outcomes and reasons to continue or stop. Completing
 the list exits 0 even with `over` or `invalid`. A `fault` or expired drain stops
 the scan with status 3. Program errors exit 1.
+Each load also records `warmup_start_unix_us` when the first worker starts warm-up,
+`drain_end_unix_us` when the last worker finishes draining, `sorted_unix_us` when
+results are ready to write and `written_unix_us` when the load file is written.
+The time to the next warm-up includes writing the index, the pause and the start delay.
 
 Use either `rates` or a positive starting rate `search_from`. The latter refuses
 `warmup_ramp` and requires `accuracy`, a fraction strictly between 0 and 1. With `rates`, omit `accuracy`

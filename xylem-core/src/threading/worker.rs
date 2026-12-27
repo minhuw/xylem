@@ -49,7 +49,7 @@ impl Default for ScanBucket {
 
 type Publish = Box<dyn Fn(u64, usize, ScanBucket) -> bool + Send>;
 
-fn unix_time_us() -> Option<u64> {
+pub fn unix_time_us() -> Option<u64> {
     SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_micros().try_into().ok()
 }
 
@@ -499,6 +499,8 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     /// Leave the pool open until the controller ends the scan.
     pub scanning: bool,
     pub drain_exhausted: bool,
+    pub warmup_start_unix_us: Option<u64>,
+    pub drain_end_unix_us: Option<u64>,
     publish: Option<(u64, Publish)>,
     live: Option<ScanBucket>,
     next_bucket: u64,
@@ -640,6 +642,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             deadline: Arc::default(),
             scanning: false,
             drain_exhausted: false,
+            warmup_start_unix_us: None,
+            drain_end_unix_us: None,
             publish: None,
             live: None,
             next_bucket: u64::MAX,
@@ -920,6 +924,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 measure_ns
             }
         };
+        if self.scanning {
+            self.warmup_start_unix_us = wall_clock_us();
+        }
         let warmup_ns = self.warmup.as_nanos().min(u64::MAX as u128) as u64;
         let measure_start_ns = if warmup_ns > 0 {
             let warmup_end_ns = start_ns.saturating_add(warmup_ns);
@@ -1139,6 +1146,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         // Stop sending and wait for the responses still pending, and for the
         // TX timestamps of those that came first
         self.drain_responses()?;
+        if self.scanning {
+            self.drain_end_unix_us = wall_clock_us();
+        }
         if self.aborted() {
             return self.stop_for_abort();
         }
