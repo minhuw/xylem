@@ -578,36 +578,12 @@ impl MasstreeOp {
 }
 
 /// Insert phase state for data population before measurement
-#[derive(Debug)]
-pub struct InsertPhaseState {
-    /// Total number of keys to insert
-    key_count: u64,
-    /// Next key to insert
-    next_key: u64,
-    /// Value size for inserts
-    value_size: usize,
-}
+pub type InsertPhaseState = crate::workload::InsertPhaseState<usize>;
 
 impl InsertPhaseState {
     /// Create new insert phase state
     pub fn new(key_count: u64, value_size: usize) -> Self {
-        Self { key_count, next_key: 0, value_size }
-    }
-
-    /// Check if every key has been handed out
-    pub fn is_complete(&self) -> bool {
-        self.next_key >= self.key_count
-    }
-
-    /// Get next key to insert, returns None if insert phase is complete
-    pub fn next_key(&mut self) -> Option<u64> {
-        if self.is_complete() {
-            None
-        } else {
-            let key = self.next_key;
-            self.next_key += 1;
-            Some(key)
-        }
+        Self::range(key_count, value_size)
     }
 }
 
@@ -683,7 +659,7 @@ pub struct MasstreeProtocol {
     /// RNG for random data generation (only used when random_data is true)
     rng: Option<rand::rngs::SmallRng>,
     /// Insert phase state (None = no insert phase, go straight to measurement)
-    insert_phase: Option<InsertPhaseState>,
+    pub insert_phase: Option<InsertPhaseState>,
     /// The last formatted key, kept for its allocation
     key_buf: String,
     /// Opt-in deterministic value verification state (`None` when disabled)
@@ -753,12 +729,12 @@ impl MasstreeProtocol {
             selector: Box::new(FixedCommandSelector::new(operation)),
             send_states: SendStates::default(),
             global_keys_only: true,
+            insert_phase: insert_phase.map(|fill| fill.with_keys(Some(&key_gen))),
             key_gen: Some(key_gen),
             value_size,
             value_sizes: None,
             key_prefix,
             rng,
-            insert_phase,
             key_buf: String::new(),
             verify: None,
             conn_rx: FastHashMap::default(),
@@ -782,7 +758,8 @@ impl MasstreeProtocol {
 
     /// Set the insert phase configuration
     pub fn with_insert_phase(mut self, key_count: u64, value_size: usize) -> Self {
-        self.insert_phase = Some(InsertPhaseState::new(key_count, value_size));
+        self.insert_phase =
+            Some(InsertPhaseState::new(key_count, value_size).with_keys(self.key_gen.as_ref()));
         self
     }
 

@@ -257,6 +257,8 @@ type = "unlimited"
 - `std_dev_pct` (float, required for gaussian): Standard deviation as percentage (0.0-1.0)
 - `value_size` (integer, required): Size of values in bytes
 
+For Memcached, Masstree and Redis, [`protocol_config.insert_phase.key_count`](../guide/protocols/memcached.md#insert-phase) counts keys for the whole group.
+
 **`[traffic_groups.protocol_config.operations]`** - Operation configuration:
 
 Fixed operation:

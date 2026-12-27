@@ -225,8 +225,8 @@ fn redis_standalone_weighted_commands_with_value_sizes_and_insert_phase() {
     assert_eq!(
         requests(&mut protocol, &CONNECTIONS),
         vec![
-            Request::warmup(b"*3\r\n$3\r\nSET\r\n$7\r\napp:728\r\n$4\r\nm>}b\r\n".to_vec(), (0, 0)),
-            Request::warmup(b"*3\r\n$3\r\nSET\r\n$7\r\napp:394\r\n$4\r\nkX,Y\r\n".to_vec(), (1, 0)),
+            Request::warmup(b"*3\r\n$3\r\nSET\r\n$5\r\napp:0\r\n$4\r\nm>}b\r\n".to_vec(), (0, 0)),
+            Request::warmup(b"*3\r\n$3\r\nSET\r\n$5\r\napp:1\r\n$4\r\nkX,Y\r\n".to_vec(), (1, 0)),
             Request::measurement(
                 b"*3\r\n$4\r\nMGET\r\n$7\r\napp:728\r\n$7\r\napp:729\r\n".to_vec(),
                 (0, 1),
@@ -425,8 +425,8 @@ fn memcached_ascii_set_with_random_keys_prefix_and_insert_phase() {
     assert_eq!(
         requests(&mut protocol, &CONNECTIONS),
         vec![
-            Request::warmup(b"set mc:72 0 0 3\r\nxxx\r\n".to_vec(), (0, 0)),
-            Request::warmup(b"set mc:39 0 0 3\r\nxxx\r\n".to_vec(), (1, 0)),
+            Request::warmup(b"set mc:0 0 0 3\r\nxxx\r\n".to_vec(), (0, 0)),
+            Request::warmup(b"set mc:1 0 0 3\r\nxxx\r\n".to_vec(), (1, 0)),
             Request::measurement(b"set mc:72 0 0 5\r\nxxxxx\r\n".to_vec(), (0, 1)),
             Request::measurement(b"set mc:39 0 0 5\r\nxxxxx\r\n".to_vec(), (1, 1)),
             Request::measurement(b"set mc:70 0 0 5\r\nxxxxx\r\n".to_vec(), (1, 2)),
@@ -446,7 +446,7 @@ fn memcached_ascii_get_with_zipfian_keys_and_default_insert_phase() {
         requests(&mut protocol, &CONNECTIONS),
         vec![
             Request::warmup(b"set z:0 0 0 4\r\nxxxx\r\n".to_vec(), (0, 0)),
-            Request::warmup(b"set z:0 0 0 4\r\nxxxx\r\n".to_vec(), (1, 0)),
+            Request::warmup(b"set z:1 0 0 4\r\nxxxx\r\n".to_vec(), (1, 0)),
             Request::warmup(b"set z:2 0 0 4\r\nxxxx\r\n".to_vec(), (0, 1)),
             Request::measurement(b"get z:0\r\n".to_vec(), (1, 1)),
             Request::measurement(b"get z:0\r\n".to_vec(), (1, 2)),
@@ -485,11 +485,11 @@ fn memcached_binary_set_with_random_keys_prefix_and_insert_phase() {
         requests(&mut protocol, &CONNECTIONS),
         vec![
             Request::warmup(
-                b"\x80\x01\x00\x05\x08\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00mc:72xxx".to_vec(),
+                b"\x80\x01\x00\x04\x08\x00\x00\x00\x00\x00\x00\x0f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00mc:0xxx".to_vec(),
                 (0, 0),
             ),
             Request::warmup(
-                b"\x80\x01\x00\x05\x08\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00mc:39xxx".to_vec(),
+                b"\x80\x01\x00\x04\x08\x00\x00\x00\x00\x00\x00\x0f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00mc:1xxx".to_vec(),
                 (1, 0),
             ),
             Request::measurement(
@@ -539,7 +539,7 @@ fn memcached_binary_get_with_zipfian_keys_and_default_insert_phase() {
                 (0, 0),
             ),
             Request::warmup(
-                b"\x80\x01\x00\x03\x08\x00\x00\x00\x00\x00\x00\x0f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00z:0xxxx".to_vec(),
+                b"\x80\x01\x00\x03\x08\x00\x00\x00\x00\x00\x00\x0f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00z:1xxxx".to_vec(),
                 (1, 0),
             ),
             Request::warmup(

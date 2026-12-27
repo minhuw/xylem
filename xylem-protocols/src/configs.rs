@@ -848,7 +848,7 @@ impl InsertValueSizeConfig {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct InsertPhaseConfig {
-    /// Number of keys to insert before measurement begins.
+    /// Total keys to insert once across the group, divided among its threads.
     /// Defaults to keyspace size from keys config (n for Zipfian, max for Random, etc.)
     #[serde(default)]
     pub key_count: Option<u64>,

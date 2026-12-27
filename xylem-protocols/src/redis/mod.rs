@@ -19,60 +19,12 @@ mod setup;
 pub use command::RedisOp;
 pub use setup::ConnectionSetup;
 
+use crate::workload::InsertPhaseState;
 use crate::{ErrorReply, Parsed, Protocol};
 use anyhow::{anyhow, Result};
 use command_selector::CommandSelector;
 use resp::ReplyKind;
 use setup::{SetupState, SetupTracker};
-
-/// Insert phase state for data population before measurement
-#[derive(Debug)]
-pub(crate) struct InsertPhaseState {
-    /// Total number of keys to insert
-    key_count: u64,
-    /// Number of keys inserted so far
-    inserted: u64,
-    /// Value size for inserts
-    value_size: usize,
-    /// Key generator for inserts (clone of workload generator to preserve distribution/seed)
-    key_gen: Option<crate::workload::KeyGeneration>,
-}
-
-impl InsertPhaseState {
-    /// Create new insert phase state
-    pub fn new(
-        key_count: u64,
-        value_size: usize,
-        key_gen: Option<crate::workload::KeyGeneration>,
-    ) -> Self {
-        Self {
-            key_count,
-            inserted: 0,
-            value_size,
-            key_gen,
-        }
-    }
-
-    /// Check if every key has been handed out
-    pub fn is_complete(&self) -> bool {
-        self.inserted >= self.key_count
-    }
-
-    /// Get next key to insert, returns None if insert phase is complete
-    pub fn next_key(&mut self) -> Option<u64> {
-        if self.inserted >= self.key_count {
-            None
-        } else {
-            self.inserted += 1;
-            let key = if let Some(ref mut key_gen) = self.key_gen {
-                key_gen.next_key()
-            } else {
-                self.inserted - 1 // Fallback to sequential if no generator is configured
-            };
-            Some(key)
-        }
-    }
-}
 
 pub struct RedisProtocol {
     command_selector: Box<dyn CommandSelector<RedisOp>>,
@@ -92,7 +44,7 @@ pub struct RedisProtocol {
     /// RNG for random data generation (only used when random_data is true)
     rng: Option<rand::rngs::SmallRng>,
     /// Insert phase state (None = no insert phase, go straight to measurement)
-    insert_phase: Option<InsertPhaseState>,
+    pub insert_phase: Option<InsertPhaseState<usize>>,
     /// Commands every connection sends before any other request (boxed,
     /// like the tracker, to keep the protocol enum small)
     setup: Box<ConnectionSetup>,
@@ -177,9 +129,8 @@ impl RedisProtocol {
 
     /// Set up insert phase for data population before measurement
     pub fn with_insert_phase(mut self, key_count: u64, value_size: usize) -> Self {
-        // Clone generator so warmup uses same distribution/seed without consuming measurement generator
-        let insert_key_gen = self.key_gen.clone();
-        self.insert_phase = Some(InsertPhaseState::new(key_count, value_size, insert_key_gen));
+        self.insert_phase =
+            Some(InsertPhaseState::range(key_count, value_size).with_keys(self.key_gen.as_ref()));
         self
     }
 
@@ -434,10 +385,7 @@ impl Protocol for RedisProtocol {
         }
         // Reset insert phase to allow re-running warmup
         if let Some(ref mut insert_state) = self.insert_phase {
-            insert_state.inserted = 0;
-            if let Some(ref mut gen) = insert_state.key_gen {
-                gen.reset();
-            }
+            insert_state.offsets.start %= insert_state.step;
         }
     }
 }

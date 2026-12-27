@@ -409,6 +409,8 @@ For structured data with frequent partial updates, PUT is the right model.
 
 ### Deterministic Value Verification
 
+The group splits [insert_phase](memcached.md#insert-phase) across its threads, starting at `keys.start` for `sequential` and zero otherwise.
+
 Set `verify = true` (and optional `verify_seed`, default `0`) to check every `GET` response byte-for-byte against a deterministic function of `(verify_seed, key_bytes, value_size, col_idx)`. When enabled, `SET` (`REPLACE`), `PUT`, and `insert_phase` write that exact byte pattern, and verification requires a fixed value size (if `insert_phase` is configured, its resolved `value_size` must match):
 
 ```toml

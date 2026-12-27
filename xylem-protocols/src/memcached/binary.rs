@@ -134,7 +134,7 @@ pub struct MemcachedBinaryProtocol {
     conn_recv_seq: HashMap<usize, u64>,
     key_prefix: String,
     /// Insert phase state (None = no insert phase, go straight to measurement)
-    insert_phase: Option<InsertPhaseState>,
+    pub insert_phase: Option<InsertPhaseState>,
     /// UDP framing and reassembly; `None` over byte streams
     udp: Option<UdpFraming>,
 }
