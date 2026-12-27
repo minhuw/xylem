@@ -3,6 +3,7 @@
 use super::command_template::CommandTemplate;
 use super::resp::encode_command;
 use super::RedisProtocol;
+use crate::workload::KeyGeneration;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RedisOp {
@@ -107,9 +108,23 @@ impl RedisProtocol {
                 encode_command(&["INCR", &key_str])
             }
             RedisOp::MGet { count } => {
-                // Use saturating_add to prevent overflow - keys wrap to max value
-                let keys: Vec<String> =
-                    (0..*count).map(|i| self.format_key(key.saturating_add(i as u64))).collect();
+                // After the last key they go on from 0
+                let end = match &self.key_gen {
+                    _ if self.command_selector.has_per_command_keys() => None,
+                    Some(
+                        KeyGeneration::RoundRobin { max, .. }
+                        | KeyGeneration::Random { max, .. }
+                        | KeyGeneration::Gaussian { max, .. },
+                    ) => Some(*max),
+                    Some(KeyGeneration::Zipfian(dist)) => Some(dist.n()),
+                    _ => None,
+                };
+                let keys: Vec<String> = (0..*count)
+                    .map(|i| {
+                        let key = key.saturating_add(i as u64);
+                        self.format_key(end.map_or(key, |end| key % end))
+                    })
+                    .collect();
                 let mut args = vec!["MGET"];
                 args.extend(keys.iter().map(String::as_str));
                 encode_command(&args)
@@ -179,6 +194,51 @@ impl RedisProtocol {
                 let value = self.generate_value(value_size);
                 template.generate_request_with_options(key, value_size, &self.key_prefix, &value)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::redis::command_selector::FixedCommandSelector;
+    use crate::Protocol;
+
+    #[test]
+    fn mget_round_robin_wraps_keys_from_zero() {
+        let mut protocol = RedisProtocol::with_workload_and_options(
+            Box::new(FixedCommandSelector::new(RedisOp::MGet { count: 3 })),
+            KeyGeneration::round_robin(4),
+            8,
+            "key:".to_string(),
+            false,
+            None,
+        );
+        let expected = [
+            b"*4\r\n$4\r\nMGET\r\n$5\r\nkey:0\r\n$5\r\nkey:1\r\n$5\r\nkey:2\r\n".as_slice(),
+            b"*4\r\n$4\r\nMGET\r\n$5\r\nkey:1\r\n$5\r\nkey:2\r\n$5\r\nkey:3\r\n",
+            b"*4\r\n$4\r\nMGET\r\n$5\r\nkey:2\r\n$5\r\nkey:3\r\n$5\r\nkey:0\r\n",
+            b"*4\r\n$4\r\nMGET\r\n$5\r\nkey:3\r\n$5\r\nkey:0\r\n$5\r\nkey:1\r\n",
+            b"*4\r\n$4\r\nMGET\r\n$5\r\nkey:0\r\n$5\r\nkey:1\r\n$5\r\nkey:2\r\n",
+        ];
+        for want in expected {
+            assert_eq!(protocol.next_request(0).data, want);
+        }
+    }
+
+    #[test]
+    fn mget_stays_within_the_keys_of_every_bounded_distribution() {
+        for keys in [
+            KeyGeneration::random_with_seed(1, Some(1)),
+            KeyGeneration::zipfian_with_seed(1, 0.99, Some(1)).unwrap(),
+            KeyGeneration::gaussian_with_seed(0.5, 0.1, 1, Some(1)).unwrap(),
+        ] {
+            let selector = Box::new(FixedCommandSelector::new(RedisOp::MGet { count: 2 }));
+            let prefix = "key:".to_string();
+            let mut protocol =
+                RedisProtocol::with_workload_and_options(selector, keys, 8, prefix, false, None);
+            let want = b"*3\r\n$4\r\nMGET\r\n$5\r\nkey:0\r\n$5\r\nkey:0\r\n";
+            assert_eq!(protocol.next_request(0).data, want);
         }
     }
 }
