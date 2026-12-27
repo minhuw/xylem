@@ -45,6 +45,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -228,12 +229,25 @@ def one_run(transport, sack, loss, depth, seed, cpus, out):
 
         profile(out, transport, depth, seed, client_cpu)
         waited, began = {p: cpu_wait_ns(p.pid) for p in processes}, time.monotonic()
+        if transport == "ntcp":
+            # xylem attaches ntcp0 itself. Hold its first SYN in wire0 until the return path is up.
+            wire.send_signal(signal.SIGSTOP)
+            if not os.WIFSTOPPED(os.waitpid(wire.pid, os.WUNTRACED)[1]):
+                raise RuntimeError("lossy_wire exited before the client started")
         with open(out / "xylem.log", "w") as log:
-            status = subprocess.run(
+            client = subprocess.Popen(
                 ["timeout", "-k", "5", str(WARMUP_S + WINDOW_S + 30), "nsenter", "--net=/run/netns/client",
                  "taskset", "-c", str(client_cpu), sys.argv[1], "-P", out / "profile.toml"],
                 stdout=log, stderr=subprocess.STDOUT,
-                env={**os.environ, "RUST_LOG": "info", "XDG_RUNTIME_DIR": str(out)}).returncode
+                env={**os.environ, "RUST_LOG": "info", "XDG_RUNTIME_DIR": str(out)})
+            with client:
+                if transport == "ntcp":
+                    while client.poll() is None:
+                        link = json.loads(sh("ip", "-j", "-n", "client", "link", "show", "dev", "ntcp0"))[0]
+                        if link["operstate"] == "UP":
+                            break
+                    wire.send_signal(signal.SIGCONT)
+                status = client.wait()
         lasted_ns = (time.monotonic() - began) * 1e9
         wait_pct = {name: 100 * (cpu_wait_ns(p.pid) - waited[p]) / lasted_ns
                     for name, p in zip(("wire", "server"), processes)}
@@ -257,9 +271,8 @@ def one_run(transport, sack, loss, depth, seed, cpus, out):
            "lost": wire_did["lost"], "frames": wire_did["frames_a_to_b"], "stall_ms": wire_did["longest_gap_us"] / 1000}
     if transport == "ntcp":
         lines = [line for line in (out / "xylem.log").read_text().splitlines() if "ntcp_counters " in line]
-        # Counted from the first line, which xylem logs once its connections are open. The kernel sometimes drops the
-        # first frame to a TUN device that was opened a moment ago, without counting it: here the answer to ntcp's SYN,
-        # which ntcp then rightly sends again after 1 s
+        # The first poll counts handshake timeouts. Before we held the wire, the first SYN-ACK sometimes
+        # reached wire0 before ntcp0 was up and never appeared on ntcp0. The SYN timed out after 1 s.
         for key, name in (("timeouts", "timeouts"), ("resends", "retransmitted_segments")):
             first, last = (int(re.search(rf" {name}=(\d+)", line)[1]) for line in (lines[0], lines[-1]))
             run[key] = last - first
