@@ -378,8 +378,10 @@ fn search_measures_a_paced_echo_server() {
     v["scan"] = json!({"search_from":1300,"accuracy":0.5});
     let (index, results) = scan(v, "paced", 0);
     let loads = index["loads"].as_array().unwrap();
-    let checks = loads.iter().rev().take_while(|e| e["role"] != "search");
-    let valid = checks.filter(|e| e["role"] == "confirm").all(|e| e["outcome"] != "invalid");
+    let valid = loads
+        .iter()
+        .filter(|e| e["role"] == "confirm")
+        .all(|e| e["outcome"] != "invalid");
     assert_eq!(index["limit_confirmed"], valid, "{index}");
     let limit = index["limit"].as_f64().unwrap();
     assert!((1800.0..=2160.0).contains(&limit), "{index}");

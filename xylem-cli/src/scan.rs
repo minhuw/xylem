@@ -163,7 +163,14 @@ impl Search {
     }
 
     pub fn advance(&mut self, rate: f64, look: &Look, seed: u64, invalid: bool) -> Option<f64> {
-        self.invalid_confirmation |= self.role == "confirm" && invalid;
+        if self.role == "confirm" && invalid {
+            self.invalid_confirmation = true;
+            // A live overload can still rule a rate out if there's a low to try.
+            // An invalid load can never show that a rate holds.
+            if !look.over || self.low == 0.0 {
+                return None;
+            }
+        }
         let (q, over) = (look.p99, look.over);
         if over {
             self.over_rates.push(rate);
@@ -187,7 +194,11 @@ impl Search {
             }
             if !over {
                 let over_rates = std::mem::take(&mut self.over_rates);
-                *self = Self { over_rates, ..Self::new(true) };
+                *self = Self {
+                    over_rates,
+                    invalid_confirmation: self.invalid_confirmation,
+                    ..Self::new(true)
+                };
                 self.low = rate;
                 self.upwards = true;
                 return Some(rate * 1.1);
@@ -359,6 +370,59 @@ mod tests {
                 assert_eq!(p.high, higher);
             }
         }
+    }
+
+    #[test]
+    fn invalid_high_cannot_restart_the_search_on_either_check() {
+        for second in [false, true] {
+            let mut p = Search { low: 100.0, ..Search::new(true) };
+            assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
+            if second {
+                assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
+                assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(50.0));
+                assert_eq!(probe(&mut p, 50.0, false, 1.0), Some(102.0));
+            }
+            let below = Look { below: true, ..Look::default() };
+            let next = p.advance(102.0, &below, 7, true);
+            assert_eq!(
+                (next, p.role, p.low, p.invalid_confirmation),
+                (None, "confirm", 100.0, true)
+            );
+            assert!(!p.limit_found);
+        }
+    }
+
+    #[test]
+    fn invalid_high_without_a_low_cannot_propose_a_rate() {
+        for over in [false, true] {
+            let mut p = Search { role: "confirm", ..Search::default() };
+            let look = Look { over, ..Look::default() };
+            assert_eq!(p.advance(102.0, &look, 7, true), None);
+            assert!(p.invalid_confirmation && !p.limit_found);
+        }
+    }
+
+    #[test]
+    fn invalid_low_cannot_start_the_curve() {
+        let mut p = Search { low: 100.0, ..Search::new(true) };
+        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
+        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
+        let below = Look { below: true, ..Look::default() };
+        assert_eq!(p.advance(100.0, &below, 7, true), None);
+        assert!(p.invalid_confirmation && !p.limit_found && p.points.is_empty());
+    }
+
+    #[test]
+    fn invalid_confirmation_survives_a_later_valid_restart() {
+        let mut p = Search { low: 100.0, ..Search::new(true) };
+        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
+        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
+        let over = Look { over: true, ..Look::default() };
+        assert_eq!(p.advance(100.0, &over, 7, true), Some(97.0));
+        assert_eq!(probe(&mut p, 97.0, false, 1.0), Some(48.5));
+        assert_eq!(probe(&mut p, 48.5, false, 1.0), Some(100.0));
+        assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(100.0 * 1.1));
+        assert!(p.invalid_confirmation);
     }
 
     #[test]

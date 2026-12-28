@@ -256,8 +256,11 @@ fn next_load(
         (None, _) => scan.search_from.unwrap(),
         (Some((o, look, rate)), _) => {
             look.over |= matches!(o.name.as_str(), "over" | "failed");
-            plan.advance(rate, look, seed.unwrap_or_default(), o.name == "invalid")
-                .ok_or(("The curve is complete.", Verdict::Pass))?
+            match plan.advance(rate, look, seed.unwrap_or_default(), o.name == "invalid") {
+                Some(next) => next,
+                None if plan.limit_found => return Err(("The curve is complete.", Verdict::Pass)),
+                None => return Err(("The confirmation was invalid.", Verdict::InvalidRun)),
+            }
         }
     };
     let e = &config.experiment;
@@ -1904,6 +1907,51 @@ mod tests {
         }
         let err = run_scan(&mut cfg, 1.0, Search::new(true), 2, &Mutex::default(), rx).unwrap_err();
         assert_eq!(err.to_string(), "Load 1, worker 1 measured 13ms instead of 12ms");
+    }
+
+    #[test]
+    fn scan_invalid_confirmation_stops_before_max_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scan.json");
+        let mut cfg: ProfileConfig = serde_json::from_value(json!({
+            "experiment":{"name":"scan","duration":"48ms"},
+            "stats":{"bucket_duration":"1ms","include_records":true},
+            "outcome":{"max_backlog_growth":0.01},
+            "scan":{"search_from":102,"accuracy":0.05,"pause":"2s","max_duration":"2s"},
+            "output":{"format":"json","file":file},
+            "traffic_groups":[{"name":"echo","protocol":"xylem-echo","target":"127.0.0.1:1",
+                "threads":[0],"connections_per_thread":1,"max_pending_per_connection":1,
+                "traffic_policy":{"type":"fixed-rate","rate":102.0}}]
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+
+        // Empty buckets show no growth, but no requests were measured.
+        let (tx, rx) = mpsc::channel();
+        let deadline = Arc::new(AtomicU64::new(3));
+        for k in 1..=3 {
+            tx.send(Event::Bucket(k, deadline.clone(), ScanBucket::default())).unwrap();
+        }
+        let mut stats = TupleStatsCollector::new(Default::default(), cfg.stats.bucket_duration);
+        stats.start_measurement(1);
+        stats.end_measurement(4_000_001);
+        let thread = output::WorkerThread::new(0, xylem_core::threading::MemoryPolicy::none());
+        let result = ((stats, Default::default()), thread);
+        let report = (result, false, RunAbort::default(), mpsc::channel().0, None, None);
+        tx.send(Event::Done(Box::new(report))).unwrap();
+        drop(tx);
+        let mut plan = Search::new(true);
+        plan.role = "confirm";
+        let status = run_scan(&mut cfg, 102.0, plan, 1, &Mutex::default(), rx).unwrap();
+        let index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let scan = &index["scan"];
+        assert_eq!(scan["loads"][0]["outcome"], "invalid");
+        assert_eq!(status, Verdict::InvalidRun);
+        assert_eq!(scan["ended"], "The confirmation was invalid.");
+        assert_eq!(scan["loads"][0]["next"], scan["ended"]);
+        assert_eq!(scan["limit"], serde_json::Value::Null);
+        assert_eq!(scan["limit_confirmed"], false);
     }
 
     #[test]
