@@ -11,7 +11,7 @@ const VALUE_SIZE: usize = 64;
 
 /// Store and return values on one connection; with `misroute`, answer the
 /// tenth GET with the key and value of another key
-fn serve(listener: TcpListener, misroute: bool) -> std::thread::JoinHandle<()> {
+fn serve(listener: TcpListener, misroute: bool) -> std::thread::JoinHandle<u64> {
     std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         let mut input = BufReader::new(socket.try_clone().unwrap());
@@ -37,6 +37,7 @@ fn serve(listener: TcpListener, misroute: bool) -> std::thread::JoinHandle<()> {
             }
             line.clear();
         }
+        gets
     })
 }
 
@@ -69,7 +70,7 @@ fn verify_finds_an_answer_to_another_get() {
         std::fs::write(&profile, toml::to_string(&config).unwrap()).unwrap();
         let output =
             common::cli_output(Command::new(env!("CARGO_BIN_EXE_xylem")).arg("-P").arg(&profile));
-        common::join_server(server, target, 1).unwrap();
+        let gets = common::join_server(server, target, 1).unwrap();
         let results = std::fs::read(dir.path().join("results.json")).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&results).unwrap();
         let (status, verdict) = if misroute {
@@ -82,6 +83,10 @@ fn verify_finds_an_answer_to_another_get() {
         let group = &json["traffic_groups"][0];
         let check = &group["verification"];
         assert!(check["verified"].as_u64().unwrap() > 10, "{check}");
+        // Only GETs count as verified. The mix includes successful measured
+        // SETs and the insert phase also receives STORED acknowledgements.
+        assert!(gets < group["stats"]["requests"]["completed"].as_u64().unwrap());
+        assert_eq!(check["verified"], gets - u64::from(misroute));
         assert_eq!(check["failures"], u64::from(misroute));
         assert_eq!(group["stats"]["requests"]["errors"], u64::from(misroute));
         if misroute {

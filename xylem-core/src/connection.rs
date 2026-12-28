@@ -651,6 +651,9 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     timed_out_order: VecDeque<ReqId>,
     /// Late responses to timed-out measurement requests, not yet taken by the worker
     late_responses: u64,
+    /// Successful replies parsed since the window opened but dropped because
+    /// no request was pending for their ID, including late warmup replies.
+    dropped_successes: u64,
     /// Bytes the protocol absorbed without completing a request; they are
     /// attributed to the next completed response
     absorbed_bytes: usize,
@@ -746,6 +749,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             timed_out_ids: FastHashMap::default(),
             timed_out_order: VecDeque::new(),
             late_responses: 0,
+            dropped_successes: 0,
             absorbed_bytes: 0,
             error_replies: ErrorReplies::default(),
             control: false,
@@ -1483,9 +1487,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 if !is_warmup {
                     self.late_responses += 1;
                 }
-                return Ok(None);
-            }
-            if accepts_unsolicited {
+            } else if accepts_unsolicited {
                 return Ok(Some(Completion {
                     id: req_id,
                     latency: Duration::ZERO,
@@ -1498,14 +1500,15 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                     unsolicited: true,
                     operation: None,
                 }));
-            }
-            if datagram {
+            } else if datagram {
                 tracing::debug!(?req_id, "Dropping a datagram response for no pending request");
-                return Ok(None);
+            } else {
+                return Err(crate::Error::Protocol(format!(
+                    "Received response for unknown request ID: {req_id:?}"
+                )));
             }
-            return Err(crate::Error::Protocol(format!(
-                "Received response for unknown request ID: {req_id:?}"
-            )));
+            self.dropped_successes += u64::from(error.is_none());
+            return Ok(None);
         };
         self.last_matched = Some(req_id.clone());
         // The kernel TX timestamp joins the send's own cycles, so the
@@ -3857,7 +3860,16 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     pub(crate) fn snapshot_window_start(&mut self) {
         for state in self.connection_states.values_mut() {
             state.window_start = Some(state.bytes);
+            state.dropped_successes = 0;
         }
+    }
+
+    /// Successful replies dropped through drain, including on closed connections.
+    pub(crate) fn take_dropped_successes(&mut self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.connection_states
+            .values_mut()
+            .filter(|s| s.dropped_successes > 0)
+            .map(|s| (s.group_id, std::mem::take(&mut s.dropped_successes)))
     }
 
     /// Take every connection's byte counts as the measurement window ends
@@ -5518,15 +5530,17 @@ mod tests {
             assert!(state.tx_pending_queue.is_empty());
             assert_eq!(pool.next_request_deadline(), None);
 
-            // Late responses complete nothing; only the measured one counts
+            // Both successes are dropped. Only the measured one counts as late.
             let io = factory.0.clone();
             io.lock().unwrap().responses.push_back(Ok([frame(2, 8), frame(1, 8)].concat()));
             assert!(pool.recv_responses(0, parse_frame).unwrap().is_empty());
+            assert_eq!(pool.get_state(0).unwrap().dropped_successes, 2);
             assert_eq!(pool.take_late_responses(0), 1);
             assert_eq!(pool.take_late_responses(0), 0);
             // A second copy is no longer recognised: dropped on datagrams only
             io.lock().unwrap().responses.push_back(Ok(frame(1, 8)));
             assert_eq!(pool.recv_responses(0, parse_frame).is_ok(), datagram);
+            assert_eq!(pool.get_state(0).unwrap().dropped_successes, 2 + u64::from(datagram));
         }
     }
 

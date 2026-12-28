@@ -472,6 +472,8 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     /// Successful timed warmup replies less setup requests issued. Incomplete
     /// or failed setup can only reduce this reservation hint.
     warmup_responses: i64,
+    /// Successful replies accounted for outside the measured requests, by group.
+    verification_baseline: BTreeMap<usize, u64>,
     warmup_preparation: Option<PreloadTicket>,
     /// Whether the worker is currently inside the time-based warm-up loop
     in_warmup: bool,
@@ -633,6 +635,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             setup_deadlines: VecDeque::new(),
             warmup: Duration::ZERO,
             warmup_responses: 0,
+            verification_baseline: BTreeMap::new(),
             warmup_preparation: None,
             in_warmup: false,
             idle_hold: Duration::ZERO,
@@ -997,6 +1000,15 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         for protocol in self.protocols.values_mut() {
             protocol.on_measurement_start();
         }
+        // Snapshot after the warmup rendezvous, before any measured request.
+        // Recompute on every load, leaving cumulative failures untouched.
+        self.verification_baseline = self
+            .protocols
+            .iter()
+            .filter_map(|(&id, p)| {
+                Some((id, p.verification_report()?.verified + p.verification_exempt()))
+            })
+            .collect();
         self.reschedule_all_connections();
         self.bind_steady();
 
@@ -2323,8 +2335,16 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
             // A deferred response is recorded once its TX timestamp arrives
             if response.is_warmup || response.deferred {
-                self.warmup_responses +=
-                    i64::from(self.in_warmup && response.is_warmup && response.error.is_none());
+                if !response.is_warmup || response.error.is_some() {
+                    continue;
+                }
+                if self.in_warmup {
+                    self.warmup_responses += 1;
+                } else if let Some(offset) = self.verification_baseline.get_mut(&group_id) {
+                    // Pending warmup, setup or an abandoned write answered
+                    // during measurement or drain. No measured sample.
+                    *offset += 1;
+                }
                 continue;
             }
             if let Some(bucket) = self.live.as_mut().filter(|_| response.error.is_none()) {
@@ -2864,6 +2884,14 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
             self.log_unfinished(&left);
         }
+        // The verifier saw these replies before the pool dropped them.
+        if !self.verification_baseline.is_empty() {
+            for (group_id, dropped) in self.pool.take_dropped_successes() {
+                if let Some(offset) = self.verification_baseline.get_mut(&group_id) {
+                    *offset += dropped;
+                }
+            }
+        }
         if timed_out > 0 {
             tracing::warn!(
                 thread_id = self.thread_id,
@@ -3015,6 +3043,18 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         reports
     }
 
+    /// Successful measured replies accounted for by a reply verifier through
+    /// drain, including legitimate non-payload replies. `None` for a missing
+    /// baseline or inconsistent counters. Byte-stream reports count bytes
+    /// instead and must not be compared to request counts.
+    ///
+    /// Call this after the drain finalizes the counts, using the group's
+    /// `verified` count from [`Self::verification_reports`].
+    pub fn verification_coverage(&self, group_id: usize, verified: u64) -> Option<u64> {
+        let offset = *self.verification_baseline.get(&group_id)?;
+        (verified + self.protocols[&group_id].verification_exempt()).checked_sub(offset)
+    }
+
     /// Per-worker-thread open-loop send-lag diagnostics over the measurement
     /// window; `None` when no open-loop measurement request was sent
     pub fn send_lag_summary(&self) -> Option<crate::stats::WorkerSendLagSummary> {
@@ -3141,6 +3181,7 @@ mod tests {
         fail: bool,
         steady: bool,
         unexpected_warmup: Option<u64>,
+        verified: Option<u64>,
         /// Requests with a lower ID are warmup requests.
         warmup: u64,
         /// Requests with a lower ID are setup requests, sent one at a time:
@@ -3225,7 +3266,17 @@ mod tests {
                 self.setup_pending = false;
             }
             let error = self.errors.get(&id).map(|&kind| ErrorReply::new(kind, "test error"));
+            if let Some(n) = &mut self.verified {
+                *n += u64::from(error.is_none());
+            }
             Ok(Parsed::Complete { consumed: 8, id, error, miss: self.miss })
+        }
+
+        fn verification_report(&self) -> Option<xylem_common::VerificationReport> {
+            Some(xylem_common::VerificationReport {
+                verified: self.verified?,
+                ..Default::default()
+            })
         }
 
         fn steady_request_response(&self, _: usize) -> bool {
@@ -6330,6 +6381,7 @@ mod tests {
             fake_worker(&factory, 1000, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
         let io = factory.0.clone();
         io.lock().unwrap().capacity = Some(4);
+        worker.verification_baseline.insert(0, 0);
         let start_ns = worker.pool.get_state(0).unwrap().intended_send_time().unwrap();
         // As the run loop does: the arrival at the end isn't the window's, however
         // late this runs
@@ -6350,6 +6402,7 @@ mod tests {
         assert_eq!(sent_requests(&factory), 1);
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.unsent, counts.completed, counts.timed_out), (0, 1, 0, 0));
+        assert_eq!(worker.verification_coverage(0, 1), Some(0));
     }
 
     #[test]
@@ -6689,12 +6742,56 @@ mod tests {
     }
 
     #[test]
+    fn a_late_warmup_reply_cannot_cover_a_measured_request() {
+        for datagram in [true, false] {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().datagram = datagram;
+            let mut worker =
+                fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+            worker.protocols.get_mut(&0).unwrap().verified = Some(0);
+            worker.set_request_timeout(0, Some(Duration::from_millis(10)));
+            worker.in_warmup = true;
+            worker.send_requests().unwrap();
+            let deadline = worker.pool.next_request_deadline().unwrap();
+            assert!(worker.expire_requests(deadline).unwrap());
+
+            // Request 0's reply arrives while measured request 1 is pending.
+            worker.in_warmup = false;
+            worker.verification_baseline.insert(0, 0);
+            worker.pool.snapshot_window_start();
+            worker.send_requests().unwrap();
+            factory.0.lock().unwrap().responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
+            worker.process_responses(Duration::ZERO).unwrap();
+            let warmup_verified = worker.verification_reports()[0].1.verified;
+            assert_eq!(warmup_verified, 1);
+
+            // Request 1 completes in the drain.
+            reply_to_last(&factory.0, 0);
+            worker.drain_responses().unwrap();
+            let counts = worker.stats.request_counts(0);
+            assert_eq!((counts.sent, counts.completed, counts.errors), (1, 1, 0));
+            assert_eq!((counts.timed_out, counts.late_responses), (0, 0));
+            let verified = worker.verification_reports()[0].1.verified;
+            assert_eq!(verified, 2);
+            assert_eq!(worker.verification_coverage(0, verified), Some(1), "datagram={datagram}");
+            // If the verifier skipped request 1, no measured reply was checked.
+            assert_eq!(
+                worker.verification_coverage(0, warmup_verified),
+                Some(0),
+                "datagram={datagram}"
+            );
+        }
+    }
+
+    #[test]
     fn warmup_timeouts_are_not_counted() {
         let factory = FakeFactory::default();
         factory.0.lock().unwrap().datagram = true;
         factory.0.lock().unwrap().live_timestamps = true;
         let mut worker = fake_worker(&factory, 2, Box::new(UniformPolicyScheduler::closed_loop()));
         worker.protocols.get_mut(&0).unwrap().warmup = 2;
+        worker.verification_baseline.insert(0, 0);
         worker.set_request_timeout(0, Some(Duration::from_millis(1)));
         worker.send_requests().unwrap();
         thread::sleep(Duration::from_millis(5));
@@ -6704,6 +6801,9 @@ mod tests {
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.timed_out, counts.late_responses), (0, 0, 0));
         assert_eq!(worker.pool.get_state(0).unwrap().pending_count(), 0);
+        // A datagram verifier sees the reply before the pool drops it.
+        worker.drain_responses().unwrap();
+        assert_eq!(worker.verification_coverage(0, 1), Some(0));
     }
 
     fn udp_worker<P: Protocol>(
@@ -8284,6 +8384,7 @@ mod tests {
         factory.0.lock().unwrap().responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
         let mut worker = two_connection_worker(&factory);
         worker.protocols.get_mut(&0).unwrap().padding = 8;
+        worker.protocols.get_mut(&0).unwrap().verified = Some(0);
         worker.config.duration = Duration::from_millis(50);
         worker.config.drain_timeout = Duration::from_secs(5);
         worker.set_warmup(Duration::from_millis(50));
@@ -8328,6 +8429,14 @@ mod tests {
                 (1, bytes(16, 8), Some(bytes(0, 0)), 1),
             ]
         );
+        // All four replies were verified. Only the measured request, which
+        // was answered in the drain, contributes to measured coverage.
+        let verified = worker.verification_reports()[0].1.verified;
+        assert_eq!(verified, 4);
+        assert_eq!(worker.stats.request_counts(0).completed, 1);
+        assert_eq!(worker.verification_coverage(0, verified), Some(1));
+        // A missing check cannot hide behind the three warmup replies.
+        assert_eq!(worker.verification_coverage(0, verified - 1), Some(0));
         // The window's sends are its measured requests
         assert_eq!(worker.stats.aggregate_global(Duration::from_secs(1)).tx_bytes, 16);
     }

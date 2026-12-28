@@ -117,6 +117,7 @@ struct VerifyState {
     /// Sequence number and key of each connection's GETs without a reply yet
     due: FastHashMap<usize, VecDeque<(u64, Vec<u8>)>>,
     report: VerificationReport,
+    stored: u64,
 }
 
 impl VerifyState {
@@ -132,7 +133,11 @@ impl VerifyState {
         let error = match (error, due) {
             (None, Some((_, key))) => self.check_get(&key, miss, ascii::hit(reply)),
             (None, None) if reply != b"STORED\r\n" => self.check_get(b"", miss, None),
-            (error, _) => error.map(error_reply),
+            (None, None) => {
+                self.stored += 1;
+                None
+            }
+            (Some(error), _) => Some(error_reply(error)),
         };
         Parsed::Complete { consumed, id, error, miss: false }
     }
@@ -237,6 +242,7 @@ impl Workload {
         if let Some(verify) = &mut self.verify {
             verify.due.clear();
             verify.report = VerificationReport::default();
+            verify.stored = 0;
         }
     }
 }
