@@ -53,8 +53,8 @@
         # to every C compile, has hardeningDisable "all", and its compiler
         # wrapper's hook fails any compile whose command line still has a
         # hardening flag; its rustflags give rustc -C target-cpu=<march>.
-        # packages.* target the build host (march "native"); lib.packagesFor
-        # <march> targets a named CPU (a -march / rustc target-cpu name).
+        # Packages target the build host (march "native") unless they name
+        # a CPU (a -march / rustc target-cpu name, as in lib.packagesFor).
         # Linux only: the macOS package keeps nixpkgs' stdenv, whatever march.
         buildRule = march: rec {
           native = import "${stackbench}/deps/libs/native" { inherit pkgs march; };
@@ -87,7 +87,7 @@
             RUSTFLAGS = native.rustflags;
           };
         };
-        inherit (buildRule "native") releaseStdenv rustPlatform;
+        inherit (buildRule "native") rustPlatform;
 
         # xylem built by the build rule at march
         packagesFor = march:
@@ -95,12 +95,6 @@
           {
             default = rule.rustPlatform.buildRustPackage (commonPackage // rule.rustflags);
           };
-
-        # ntcp's static native DPDK (with the mlx5 PMDs), built by the release
-        # stdenv, whose compiler wrapper's hook ntcp's stdenv lacks
-        ntcpDpdk = ntcp.packages.${system}.dpdk-mlx5.override {
-          stdenv = releaseStdenv;
-        };
 
         # The DPDK and the libraries that `pkg-config --static libdpdk` names,
         # for the `ntcp-dpdk` feature; rdma-core also serves the `ntcp-mlx5`
@@ -121,7 +115,38 @@
           zlib
           pkgs.zstd
         ];
-        dpdkInputs = dpdkInputsFor ntcpDpdk (pkgs.zlib.override { stdenv = releaseStdenv; });
+
+        # Both ConnectX paths in one binary. The profile's `ntcp.backend`
+        # selects DPDK's mlx5 PMD or ntcp's own mlx5 driver.
+        ntcpDpdkFor = march:
+          let
+            rule = buildRule march;
+            stdenv = rule.releaseStdenv;
+            zlib = pkgs.zlib.override { inherit stdenv; };
+            sdk = ntcp.packages.${system};
+            # libdpdk.pc passes -march to the shim. For a named CPU start
+            # from the SDK without the native setup hook and update the
+            # metadata that ntcp captures before the machine override.
+            dpdk =
+              if march == "native" then sdk.dpdk-mlx5.override { inherit stdenv; }
+              else
+                (sdk.dpdk-mlx5-nehalem.override {
+                  inherit stdenv zlib;
+                  machine = march;
+                }).overrideAttrs (old: {
+                  passthru = old.passthru // {
+                    stackbenchDpdk = old.passthru.stackbenchDpdk // { machine = march; };
+                  };
+                });
+            inputs = dpdkInputsFor dpdk zlib;
+          in
+          {
+            inherit inputs;
+            package = rule.rustPlatform.buildRustPackage (commonPackage // rule.rustflags // {
+              buildFeatures = [ "xylem-cli/evalsync" "xylem-cli/ntcp-dpdk" "xylem-cli/ntcp-mlx5" ];
+              buildInputs = buildInputs ++ inputs;
+            });
+          };
 
         # The VM of tests/rdma: software RDMA needs kernel modules and locked
         # memory that no test may ask of its host. The kernel is only booted
@@ -315,7 +340,7 @@
         });
       in
       {
-        devShells.default = mkDevShell dpdkInputs;
+        devShells.default = mkDevShell (ntcpDpdkFor "native").inputs;
         # GitHub runners with different CPUs share the Nix cache, so avoid -march=native in CI.
         devShells.ci = mkDevShell (dpdkInputsFor ntcp.packages.${system}.dpdk-mlx5-nehalem pkgs.zlib);
 
@@ -325,12 +350,8 @@
         packages = {
           inherit (packagesFor "native") default;
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          # Both ConnectX client paths in one binary: the profile's
-          # `ntcp.backend` picks DPDK's mlx5 PMD or ntcp's own mlx5 driver
-          ntcp-dpdk = rustPlatform.buildRustPackage (commonPackage // (buildRule "native").rustflags // {
-            buildFeatures = [ "xylem-cli/evalsync" "xylem-cli/ntcp-dpdk" "xylem-cli/ntcp-mlx5" ];
-            buildInputs = buildInputs ++ dpdkInputs;
-          });
+          ntcp-dpdk = (ntcpDpdkFor "native").package;
+          ntcp-dpdk-broadwell = (ntcpDpdkFor "broadwell").package;
           # The RDMA transport. libibverbs loads the card's provider (mlx5, ...) at run time, from
           # rdma-core's own store path
           rdma = rustPlatform.buildRustPackage (commonPackage // (buildRule "native").rustflags // {
@@ -365,6 +386,27 @@
               sourceRoots = [ ./. ];
               expectedFailures = [ ];
             };
+            # The DPDK gate requires native. Check the named CPU separately,
+            # including the SDK flags consumed by the shim and the linked zlib.
+            broadwell-gate =
+              let
+                client = self.packages.${system}.ntcp-dpdk-broadwell;
+                input = name: pkgs.lib.findFirst (p: p.pname == name) (throw "missing ${name}") client.buildInputs;
+                dpdk = input "dpdk";
+                zlib = input "zlib";
+              in
+              assert client.RUSTFLAGS == (buildRule "broadwell").native.rustflags;
+              assert pkgs.lib.all (p: p.stdenv.cc.nixSupport.cc-cflags == [ "-march=broadwell" ]) [ client dpdk zlib ];
+              assert dpdk.stackbenchDpdk.machine == "broadwell" && builtins.elem "-Dmachine=broadwell" dpdk.mesonFlags;
+              assert dpdk.mesonBuildType == "release" && builtins.elem "-Ddefault_library=static" dpdk.mesonFlags;
+              assert (dpdk.setupHook or null) == null;
+              assert builtins.elem zlib.drvPath (map (p: p.drvPath) dpdk.buildInputs);
+              import "${stackbench}/tests/provenance/hardening-gate.nix" {
+                inherit pkgs;
+                name = "broadwell-gate";
+                drvs = { ntcp-dpdk-broadwell = client; };
+                sourceRoots = [ ./. ];
+              };
             # libzmq takes its 64-byte aligned command chunks from
             # posix_memalign, never from malloc (.cargo/config.toml)
             zmq-command-chunks = pkgs.runCommand "zmq-command-chunks"
