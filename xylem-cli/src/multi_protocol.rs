@@ -348,6 +348,14 @@ impl Protocol for MultiProtocol {
         }
     }
 
+    fn verification_exempt(&self) -> u64 {
+        match self {
+            Self::Masstree(p) => p.verification_exempt(),
+            Self::MemcachedAscii(p) => p.verification_exempt(),
+            _ => 0,
+        }
+    }
+
     fn verification_report(&self) -> Option<VerificationReport> {
         match self {
             MultiProtocol::Redis(p) => p.verification_report(),

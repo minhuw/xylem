@@ -1461,7 +1461,7 @@
           "const": "kernel_split"
         },
         {
-          "description": "Fraction of verified responses that failed opt-in payload verification;\nfails on any mismatch or when zero responses were verified",
+          "description": "Fraction of verified responses that failed opt-in payload verification;\nfails on any mismatch, missing coverage or zero verified responses",
           "type": "string",
           "const": "verification"
         },

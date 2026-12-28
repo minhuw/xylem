@@ -209,7 +209,7 @@ fn exit_on_failed_verdict(verdict: Verdict) {
 type WorkerReport = (
     Option<output::NicClockCalibration>,
     (usize, Vec<xylem_core::connection::ConnectionReport>),
-    Vec<(usize, xylem_common::VerificationReport)>,
+    Vec<(usize, xylem_common::VerificationReport, Option<u64>)>,
 );
 
 type WorkerResult = ((TupleStatsCollector, (WorkerReport, Vec<bool>)), output::WorkerThread);
@@ -1004,7 +1004,15 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                     .clock_calibration()
                     .map(|report| output::NicClockCalibration::new(thread_idx, &report));
                 let local_addrs = (thread_idx, worker.connection_reports());
-                let report = (calibration, local_addrs, worker.verification_reports());
+                let verification = worker
+                    .verification_reports()
+                    .into_iter()
+                    .map(|(id, report)| {
+                        let covered = worker.verification_coverage(id, report.verified);
+                        (id, report, covered)
+                    })
+                    .collect();
+                let report = (calibration, local_addrs, verification);
                 thread.completed = Some(worker.stats().window_requests());
                 thread.send_lag = worker.send_lag_summary().map(Into::into);
                 thread.ntcp_counters = worker.take_ntcp_window().map(Into::into);
@@ -1496,7 +1504,9 @@ fn finish_load(
         xylem_common::VerificationReport,
     > = std::collections::BTreeMap::new();
     let mut silent = vec![0; config.traffic_groups.len()];
-    for ((calibration, addrs, verification), expects_reply) in reports {
+    let mut coverage = thresholds::VerificationCoverage::new();
+    for (stats, ((calibration, addrs, verification), expects_reply)) in results.iter().zip(reports)
+    {
         for (expected, conn) in expects_reply.into_iter().zip(&addrs.1) {
             let bytes = conn.window_bytes.expect("completed measurement window");
             silent[conn.group_id] += u64::from(expected && bytes.received == 0);
@@ -1504,8 +1514,21 @@ fn finish_load(
         if let Some(calibration) = calibration {
             calibrations.push(calibration);
         }
+        let thread = addrs.0;
         local_addrs.push(addrs);
-        for (group_id, report) in verification {
+        for (group_id, report, covered) in verification {
+            // Check each worker independently. One worker's excess must not
+            // compensate for another worker's missing checks.
+            let requests = stats.request_counts(group_id);
+            // HTTP and DNS check even error replies. The key-value protocols
+            // can return ordinary server errors with no payload to verify.
+            let expected = match config.protocol_configs[group_id] {
+                config::ProtocolConfig::Http(_) | config::ProtocolConfig::Dns(_) => {
+                    requests.completed
+                }
+                _ => requests.completed - requests.errors,
+            };
+            coverage.insert((group_id, thread), (covered, expected));
             match verification_reports.entry(group_id) {
                 std::collections::btree_map::Entry::Vacant(e) => {
                     e.insert(report);
@@ -1576,7 +1599,7 @@ fn finish_load(
     detailed_results.set_lost_connections(lost_connections);
     worker_threads.sort_by_key(|thread| thread.thread_id);
     detailed_results.worker_threads = worker_threads;
-    thresholds::evaluate(&mut detailed_results, config);
+    thresholds::evaluate_with_coverage(&mut detailed_results, config, &coverage);
     if let Some(limits) = &config.outcome {
         detailed_results.outcome =
             Some(limits.classify(&detailed_results, config, &stats, &silent));
@@ -1955,6 +1978,64 @@ mod tests {
     }
 
     #[test]
+    fn verification_requires_coverage_from_each_worker_before_merging() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("load.json");
+        let mut cfg: ProfileConfig = serde_json::from_value(json!({
+            "experiment":{"name":"coverage","warmup":"100ms","duration":"1s"},
+            "output":{"format":"json","file":file},
+            "traffic_groups":[{"name":"web","protocol":"http","target":"127.0.0.1:1",
+                "threads":[7,42],"connections_per_thread":1,
+                "traffic_policy":{"type":"closed-loop"},
+                "protocol_config":{"verify":true,"verify_body_size":64}}]
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+        let worker = |id, covered: Option<u64>, failures| {
+            let mut stats = TupleStatsCollector::new(Default::default(), cfg.stats.bucket_duration);
+            stats.set_thread_id(id);
+            stats.register_group_policy(0, Default::default());
+            stats.record_latency(0, 0, Duration::from_micros(5));
+            stats.request_counts_mut(0).sent = 1;
+            let verification = covered.map(|n| {
+                let report = xylem_common::VerificationReport {
+                    verified: 100 + n,
+                    failures,
+                    first_mismatch: None,
+                };
+                (0, report, Some(n))
+            });
+            let report = (None, (id, vec![]), verification.into_iter().collect());
+            let thread = output::WorkerThread::new(id, xylem_core::threading::MemoryPolicy::none());
+            ((stats, (report, vec![])), thread)
+        };
+        // Each worker had 100 warmup successes. The last case also has a
+        // warmup mismatch, which must take priority over the coverage gap.
+        for (a, b, failures, expected) in [
+            (1, Some(1), 0, None),
+            (2, Some(0), 0, Some("worker 7")),
+            (1, None, 0, Some("worker 42")),
+            (1, Some(0), 1, Some("1 verification failure")),
+        ] {
+            let workers = vec![worker(42, b, failures), worker(7, Some(a), 0)];
+            let (result, ..) =
+                finish_load(&cfg, workers, vec![], Default::default(), &file).unwrap();
+            let check = result
+                .validity
+                .iter()
+                .find(|v| v.check == thresholds::ValidityCheck::Verification)
+                .unwrap();
+            assert_eq!(check.ok, expected.is_none(), "{check:?}");
+            if let Some(reason) = expected {
+                assert!(check.reason.as_deref().unwrap().contains(reason), "{check:?}");
+                assert_eq!(result.verdict, Verdict::InvalidRun);
+            } else {
+                assert_eq!(result.verdict, Verdict::Pass);
+            }
+        }
+    }
+
+    #[test]
     fn scan_keeps_warmup_verification_without_measured_requests() {
         for (verified, failures) in [(0, 1), (1, 0), (0, 0)] {
             let dir = tempfile::tempdir().unwrap();
@@ -1979,7 +2060,7 @@ mod tests {
             stats.end_measurement(400_000_001);
             let verification =
                 xylem_common::VerificationReport { verified, failures, first_mismatch: None };
-            let worker = (None, (0, vec![]), vec![(0, verification)]);
+            let worker = (None, (0, vec![]), vec![(0, verification, Some(0))]);
             let thread = output::WorkerThread::new(0, xylem_core::threading::MemoryPolicy::none());
             let result = ((stats, (worker, vec![])), thread);
             let report = (result, false, RunAbort::default(), mpsc::channel().0, None, None);
