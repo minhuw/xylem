@@ -1168,6 +1168,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         if self.aborted() {
             return self.stop_for_abort();
         }
+        // The reads below, and a scan's next load, leave the transport alone
+        // for milliseconds
+        self.pool.settle()?;
         self.pool.poll_tx_timestamps()?;
         self.read_nic_tx_end();
         self.read_nic_rx_drops_end();
@@ -1368,9 +1371,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         !self.warmup.is_zero() && self.warmup_preparation.is_some()
     }
 
-    /// Read the NIC port's TX counter again once the window's responses
-    /// and TX timestamps are drained, and give both readings to the ntcp
-    /// window
+    /// Read the NIC port's TX counter again once the window's responses are
+    /// drained and acknowledged and their TX timestamps drained, and give both
+    /// readings to the ntcp window
     fn read_nic_tx_end(&mut self) {
         let (Some(start), Some((start_counters, end_counters))) =
             (self.nic_tx_start.take(), &mut self.ntcp_window)
@@ -1406,7 +1409,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     }
 
     /// Read the NIC's receive drops again with its TX counter, once the
-    /// window's responses are drained, and fail the run if they rose in the
+    /// window's responses are drained and acknowledged, and fail the run if they rose in the
     /// window (see [`nic_rx_drops_verdict`]): the client lost frames the
     /// server sent, whose retransmits would make the server look slow
     ///
@@ -8475,6 +8478,41 @@ mod tests {
     fn first_send_drops_unmeasured(io: &FakeIo) -> Option<NicRxDrops> {
         let rx_missed = NicCount::Unmeasured(UNMEASURED.to_string());
         Some(NicRxDrops { rx_missed, ..first_send_drops(io)? })
+    }
+
+    /// The reads take milliseconds, in which a server that waits for the
+    /// acknowledgment of its last response may send it again and again
+    #[test]
+    fn nic_counters_are_read_once_the_last_responses_are_acknowledged() {
+        for scanning in [false, true] {
+            let factory = FakeFactory::default();
+            {
+                let mut io = factory.0.lock().unwrap();
+                (io.echo, io.ntcp, io.nic_tx_port) = (true, true, Some(3));
+                io.nic_rx_drops = Some(("DPDK port 3".to_string(), |_| {
+                    Some(NicRxDrops {
+                        rx_missed: NicCount::Measured(0),
+                        rx_nombuf: 0,
+                    })
+                }));
+            }
+            let mut worker =
+                fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+            worker.config.duration = Duration::from_millis(5);
+            worker.scanning = scanning;
+            // The connections stay open between the loads of a scan
+            for load in 0..1 + usize::from(scanning) {
+                worker.run_at(timing::time_ns() + 5_000_000).unwrap();
+                let io = factory.0.lock().unwrap();
+                assert_eq!(io.closed, !scanning);
+                // The drain came first
+                assert_eq!(io.settled, vec![0; load + 1]);
+                for reads in [&io.nic_tx_reads, &io.nic_rx_reads] {
+                    let settled: Vec<_> = reads[2 * load..].iter().map(|r| r.settled).collect();
+                    assert_eq!(settled, [load, load + 1], "scanning: {scanning}");
+                }
+            }
+        }
     }
 
     #[test]

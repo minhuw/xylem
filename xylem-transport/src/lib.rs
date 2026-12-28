@@ -776,6 +776,15 @@ pub trait ConnectionGroup {
     /// Close all connections
     fn close_all(&mut self) -> Result<()>;
 
+    /// Keep the transport going until it owes its peers no acknowledgment of
+    /// what they sent, for a caller that then leaves it alone for a while.
+    ///
+    /// The default implementation returns at once: the kernel and RDMA devices
+    /// acknowledge without the caller.
+    fn settle(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Log the group's cumulative counters as [`Self::close_all`] does, for
     /// a thread that fails and returns without closing its connections
     ///

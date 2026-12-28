@@ -2264,6 +2264,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         self.group.endpoint()
     }
 
+    /// See [`ConnectionGroup::settle`]
+    pub(crate) fn settle(&mut self) -> Result<()> {
+        Ok(self.group.settle()?)
+    }
+
     /// See [`ConnectionGroup::log_counters`]
     #[cold]
     pub(crate) fn log_counters(&self) {
@@ -5782,6 +5787,8 @@ pub(crate) mod test_support {
         pub nic_tx_port: Option<u16>,
         /// How long each `nic_tx_packets` read takes
         pub nic_tx_delay: Duration,
+        /// Log of `settle` calls: the responses queued but not yet received
+        pub settled: Vec<usize>,
         /// Log of `nic_tx_packets` reads
         pub nic_tx_reads: Vec<NicTxRead>,
         /// Report NIC receive drops counted over this scope, as the
@@ -5811,6 +5818,8 @@ pub(crate) mod test_support {
         /// Responses queued but not yet received
         pub responses: usize,
         pub tx_polls: usize,
+        /// Calls of `settle` so far
+        pub settled: usize,
     }
 
     impl Default for FakeIo {
@@ -5862,6 +5871,7 @@ pub(crate) mod test_support {
                 rdma_reads: 0,
                 nic_tx_port: None,
                 nic_tx_delay: Duration::ZERO,
+                settled: Vec::new(),
                 nic_tx_reads: Vec::new(),
                 nic_rx_drops: None,
                 nic_rx_reads: Vec::new(),
@@ -6196,6 +6206,13 @@ pub(crate) mod test_support {
             Some(SocketAddr::new(addr.ip(), addr.port() + conn_id as u16))
         }
 
+        fn settle(&mut self) -> xylem_transport::Result<()> {
+            let mut io = self.io.lock().unwrap();
+            let responses = io.responses.len();
+            io.settled.push(responses);
+            Ok(())
+        }
+
         fn log_counters(&self) {
             self.io.lock().unwrap().counters_logged += 1;
         }
@@ -6220,6 +6237,7 @@ pub(crate) mod test_support {
                 sent: io.sent.len(),
                 responses: io.responses.len(),
                 tx_polls: io.tx_polls,
+                settled: io.settled.len(),
             };
             io.nic_tx_reads.push(read);
             Some((port, Some(io.sent.len() as u64)))
@@ -6234,6 +6252,7 @@ pub(crate) mod test_support {
                 sent: io.sent.len(),
                 responses: io.responses.len(),
                 tx_polls: io.tx_polls,
+                settled: io.settled.len(),
             };
             let (scope, drops) = io.nic_rx_drops.clone()?;
             let reading = drops(&io);

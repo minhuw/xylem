@@ -2445,6 +2445,53 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         Ok(())
     }
 
+    /// Drive the network until nothing is due within the longest time that it
+    /// holds back an acknowledgment. At the deadline finish due work without
+    /// waiting, or report that the network could not settle.
+    ///
+    /// The last responses have no next request to carry their acknowledgment.
+    /// While nobody drives, a server may send them again and again, more than
+    /// the receive queue holds.
+    fn settle(&mut self) -> Result<()> {
+        let tcp = &self.network.config().tcp;
+        // Budget timer and transmit passes separately. A drive can run timers
+        // without sending, and a full batch can leave work for the next drive.
+        let mut passes = tcp.max_connections.div_ceil(WORK_BUDGET.timers)
+            + tcp.max_connections.div_ceil(WORK_BUDGET.transmit);
+        let deadline = self.deadline_after(Duration::from_micros(tcp.connection.delayed_ack_us));
+        loop {
+            let (report, more_events) = self.service()?;
+            // Only the tick passed to drive has run its timers.
+            let driven = self.network.now();
+            let next = self.network.next_deadline();
+            if driven < deadline {
+                if report.more_work || more_events {
+                    continue;
+                }
+                if !report.tx_blocked && next.is_none_or(|due| due > deadline) {
+                    return Ok(());
+                }
+                self.wait(deadline)?;
+                continue;
+            }
+
+            // A full receive batch alone also sets more_work. Only retry
+            // blocked output or work the network says is due right now.
+            if !report.tx_blocked && next.is_none_or(|due| due > driven) {
+                return Ok(());
+            }
+            if passes == 0 {
+                let reason = if report.tx_blocked {
+                    "ntcp: transmit still blocked after settling"
+                } else {
+                    "ntcp: work still due after settling"
+                };
+                return Err(Error::Io(io::Error::new(io::ErrorKind::TimedOut, reason)));
+            }
+            passes -= 1;
+        }
+    }
+
     /// Close every connection, then fail if the fast path aborted any
     /// connection whose sequence state contradicted itself, at any time of
     /// the run, the drain and this close included: the network counted one
@@ -2548,7 +2595,7 @@ mod tests {
     use super::*;
     use ntcp_io::{PacketLayer, TxOutcome};
     use ntcp_native::{ListenerId, ReadOutcome};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::net::SocketAddrV6;
     use std::os::unix::net::UnixDatagram;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4875,6 +4922,164 @@ mod tests {
             let row = (max.backlog, at(max.backlog_start_ns), max.backlog_ns / 1_000);
             assert_eq!(row, backlog, "{us}");
         }
+    }
+
+    fn hold_ack<P: NtcpBackend>(group: &mut NtcpConnectionGroup<P>) -> usize {
+        let id = group.add_connection(&server_addr()).unwrap();
+        // A new connection acknowledges its first segments at once
+        for _ in 0..100 {
+            group.send(id, b"last").unwrap();
+            assert_eq!(recv_exact(group, id, 4), b"last");
+            if group.network.next_deadline().is_some_and(|due| due > group.last_tick) {
+                return id;
+            }
+        }
+        panic!("no acknowledgment was held back");
+    }
+
+    #[test]
+    fn settling_sends_the_acknowledgments_held_back() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::OnEof);
+        let mut group = client(a);
+        hold_ack(&mut group);
+        let sent = |group: &NtcpConnectionGroup<Wire>| group.network.stack_counters().transmitted;
+        let before = sent(&group);
+        group.settle().unwrap();
+        assert_eq!(sent(&group), before + 1);
+        assert_eq!(group.network.next_deadline(), None);
+        // With nothing left to acknowledge it sends nothing
+        group.settle().unwrap();
+        assert_eq!(sent(&group), before + 1);
+        group.close_all().unwrap();
+    }
+
+    /// Give settle a bounded sequence of clock readings, even under backpressure.
+    fn settle_at<P: NtcpBackend>(group: &mut NtcpConnectionGroup<P>, ticks: &[u64]) -> Result<()> {
+        thread_local! {
+            static TICKS: RefCell<VecDeque<u64>> = const { RefCell::new(VecDeque::new()) };
+        }
+        TICKS.with_borrow_mut(|clock| *clock = ticks.iter().copied().collect());
+        let previous = group.clock;
+        group.clock = || TICKS.with_borrow_mut(|clock| clock.pop_front().expect("settle ran on"));
+        let result = group.settle();
+        group.clock = previous;
+        result
+    }
+
+    #[test]
+    fn settling_drives_the_full_adaptive_ack_delay() {
+        let (a, b) = link();
+        let _peer = b.0.try_clone().unwrap();
+        let server = EchoServer::start(b, true, ServerClose::OnEof);
+        let mut group = client(a);
+        let id = hold_ack(&mut group);
+        // Space the replies just inside each hold to raise the adaptive delay
+        // from 40 ms to the default 200 ms ceiling.
+        group.clock = || CLOCK_AHEAD.with(Cell::get);
+        let mut now = group.network.now();
+        for gap_ms in [39, 58, 86, 125, 185] {
+            now += gap_ms * 1_000_000;
+            CLOCK_AHEAD.with(|clock| clock.set(now));
+            group.send(id, b"last").unwrap();
+            assert_eq!(recv_exact(&mut group, id, 4), b"last");
+        }
+        drop(server);
+        let due = now + 200_000_000;
+        assert!(group.network.config().tcp.connection.adaptive_ack);
+        assert_eq!(group.network.next_deadline(), Some(due));
+        let before = group.network.stack_counters().transmitted;
+        // The first drive misses the timer. The very next clock read crosses it.
+        settle_at(&mut group, &[now, due - 1, due, due]).unwrap();
+        assert_eq!(group.network.stack_counters().transmitted, before + 1);
+        assert_eq!(group.network.next_deadline(), None);
+    }
+
+    #[test]
+    fn settling_reports_a_stopped_backend() {
+        let (a, _b) = link();
+        let wire = BrokenWire {
+            wire: a,
+            broken: Arc::new(AtomicBool::new(true)),
+        };
+        let mut group = NtcpConnectionGroup::new(network_config(CLIENT), wire).unwrap();
+        group.connect(&server_addr()).unwrap();
+        let err = group.settle().unwrap_err();
+        assert!(group.network.is_stopped());
+        assert!(
+            matches!(&err, Error::Io(e) if e.to_string().contains("the link broke")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn settling_reports_an_ack_still_blocked_at_the_deadline() {
+        let (a, b) = link();
+        let _peer = b.0.try_clone().unwrap();
+        let server = EchoServer::start(b, true, ServerClose::OnEof);
+        let (mut group, allowance) = gated_client(a);
+        hold_ack(&mut group);
+        drop(server);
+        allowance.store(0, Ordering::Relaxed);
+        let now = group.network.now();
+        let end = now + 200_000_000;
+        let before = group.network.stack_counters().transmitted;
+        let due = group.network.next_deadline().unwrap();
+        let err = settle_at(&mut group, &[now, due, end, end, end]).unwrap_err();
+        assert!(matches!(&err, Error::Io(e) if e.kind() == io::ErrorKind::TimedOut), "{err}");
+        assert!(group.tx_blocked && !group.network.is_stopped());
+        assert_eq!(group.network.stack_counters().transmitted, before);
+        allowance.store(1, Ordering::Relaxed);
+        settle_at(&mut group, &[end, end, end]).unwrap();
+        assert_eq!(group.network.stack_counters().transmitted, before + 1);
+        assert_eq!(group.network.next_deadline(), None);
+    }
+
+    #[test]
+    fn settling_drains_several_timer_and_transmit_budgets_at_the_deadline() {
+        let (a, _b) = link();
+        let wire = MutedWire {
+            wire: a,
+            muted: Arc::new(AtomicBool::new(true)),
+        };
+        let mut config = network_config(CLIENT);
+        let count = 2 * WORK_BUDGET.timers.max(WORK_BUDGET.transmit) + 1;
+        config.tcp.max_connections = count;
+        let mut group = NtcpConnectionGroup::new(config, wire).unwrap();
+        // A batch of unanswered SYNs arms all the retry timers at the same tick.
+        CLOCK_AHEAD.with(|clock| clock.set(group.last_tick));
+        group.clock = || CLOCK_AHEAD.with(Cell::get);
+        for _ in 0..count {
+            let conn = group.connect(&server_addr()).unwrap();
+            group.push(conn).unwrap();
+        }
+        let due = group.network.next_deadline().unwrap();
+        let before = group.network.stack_counters().transmitted;
+        let mut ticks = [due + 1; 8];
+        ticks[0] = due - 200_000_000;
+        settle_at(&mut group, &ticks).unwrap();
+        assert_eq!(group.network.stack_counters().transmitted, before + count as u64);
+        // The next round of retries is beyond the cutoff.
+        assert!(group.network.next_deadline().unwrap() > group.network.now());
+    }
+
+    #[test]
+    fn settling_leaves_later_timers_alone_even_with_a_full_receive_batch() {
+        let (a, b) = link();
+        let mut group = client(a);
+        let conn = group.connect(&server_addr()).unwrap();
+        group.push(conn).unwrap();
+        let now = group.network.now();
+        let end = now + 200_000_000;
+        let retry = group.network.next_deadline().unwrap();
+        assert!(retry > end);
+        group.set_receive_burst(1);
+        for _ in 0..4 {
+            b.0.send(&[0; 20]).unwrap();
+        }
+        settle_at(&mut group, &[now, now, end]).unwrap();
+        assert_eq!(group.network.stack_counters().received, 2);
+        assert_eq!(group.network.next_deadline(), Some(retry));
     }
 
     // =========================================================================
