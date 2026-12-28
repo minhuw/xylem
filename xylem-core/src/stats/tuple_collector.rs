@@ -14,6 +14,7 @@ use super::requests::{RequestCounts, SendLagStats, SendLagSummary, LATE_SEND_THR
 use super::{AggregatedStats, ReceivedAt};
 use hdrhistogram::Histogram;
 use sketches_ddsketch::{Config as DDSketchConfig, DDSketch};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use tdigest::TDigest;
@@ -23,6 +24,18 @@ use xylem_common::FastHashMap;
 /// Each merge rebuilds the digest, so batching keeps that cost off the
 /// per-request path.
 const TDIGEST_BATCH_SIZE: usize = 1024;
+
+/// Samples per block of unlimited storage: 4 KiB
+const SAMPLE_BLOCK: usize = 512;
+
+/// Blocks that [`TupleStatsCollector::stock_sample_block`] keeps ready: enough
+/// for 127 connections that fill theirs in one pass of the worker
+const STOCKED_BLOCKS: usize = 128;
+
+thread_local! {
+    /// Empty blocks for this thread's unlimited storage
+    static SAMPLE_BLOCKS: RefCell<Vec<Vec<u64>>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Maximum samples preallocated per `Reservoir` entry (16M × 8 B = 128 MiB).
 pub const MAX_PREALLOC_SAMPLES: usize = 16 * 1024 * 1024;
@@ -122,10 +135,13 @@ impl Moments {
 
 /// Uniform random sample of at most `capacity` latencies (nanoseconds).
 ///
-/// `seen` counts every latency offered after the rate filter; `samples` is a
-/// uniform sample of those, so it holds `min(seen, capacity)` values.
+/// `seen` counts every latency offered after the rate filter; `filled` and
+/// `samples` are a uniform sample of those, so they hold `min(seen, capacity)`
+/// values. Only unlimited storage, whose capacity is `usize::MAX`, has `filled`.
 #[derive(Clone)]
 struct Reservoir {
+    /// Earlier samples of unlimited storage, in blocks that never move
+    filled: Vec<Vec<u64>>,
     samples: Vec<u64>,
     capacity: usize,
     rate: f64,
@@ -134,17 +150,42 @@ struct Reservoir {
 
 impl Reservoir {
     fn new(capacity: usize, rate: f64) -> Self {
+        Self::with_samples(capacity, rate, Vec::new())
+    }
+
+    fn with_samples(capacity: usize, rate: f64, samples: Vec<u64>) -> Self {
+        debug_assert!(samples.is_empty());
         Self {
-            samples: Vec::new(),
+            filled: Vec::new(),
+            samples,
             capacity,
             rate,
             seen: 0,
         }
     }
 
-    fn with_samples(capacity: usize, rate: f64, samples: Vec<u64>) -> Self {
-        debug_assert!(samples.is_empty());
-        Self { samples, capacity, rate, seen: 0 }
+    fn len(&self) -> usize {
+        self.filled.iter().map(Vec::len).sum::<usize>() + self.samples.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &u64> + '_ {
+        self.filled.iter().flatten().chain(&self.samples)
+    }
+
+    /// Append a sample to unlimited storage. Once the buffer holds a block it
+    /// is kept as it is, and a new one takes the next samples: growing it
+    /// would copy ever more of them at once, for every connection of a time
+    /// bucket at nearly the same moment, while the worker's sockets wait.
+    #[inline]
+    fn push_unlimited(&mut self, ns: u64) {
+        if self.samples.len() == self.samples.capacity() && self.samples.len() >= SAMPLE_BLOCK {
+            let next = SAMPLE_BLOCKS
+                .with_borrow_mut(Vec::pop)
+                .unwrap_or_else(|| Vec::with_capacity(SAMPLE_BLOCK));
+            let block = std::mem::replace(&mut self.samples, next);
+            self.filled.push(block);
+        }
+        self.samples.push(ns);
     }
 
     /// Offer one latency; returns whether it passed the rate filter.
@@ -153,7 +194,9 @@ impl Reservoir {
             return false;
         }
         self.seen += 1;
-        if self.samples.len() < self.capacity {
+        if self.capacity == usize::MAX {
+            self.push_unlimited(ns);
+        } else if self.samples.len() < self.capacity {
             self.samples.push(ns);
         } else {
             // Algorithm R: the new value replaces a stored one with
@@ -177,8 +220,9 @@ impl Reservoir {
 
         let total = self.seen + other.seen;
         let keep = (self.capacity as u64).min(total);
-        if (self.samples.len() + other.samples.len()) as u64 <= keep {
-            self.samples.extend_from_slice(&other.samples);
+        if (self.len() + other.len()) as u64 <= keep {
+            self.samples.reserve(other.len());
+            self.samples.extend(other.iter());
             self.seen = total;
             return;
         }
@@ -641,7 +685,7 @@ impl LatencyStorage {
     pub fn percentile_sample_count(&self) -> u64 {
         match &self.quantiles {
             Quantiles::None => 0,
-            Quantiles::Samples(reservoir) => reservoir.samples.len() as u64,
+            Quantiles::Samples(reservoir) => reservoir.len() as u64,
             // Every observation reaches the sketch, including collapsed bins.
             // Its count() returns usize and saturates on 32-bit targets.
             Quantiles::DdSketch(_) => self.moments.count,
@@ -682,7 +726,9 @@ impl LatencyStorage {
     pub fn percentiles(&self, ps: &[f64]) -> Vec<u64> {
         match &self.quantiles {
             Quantiles::None => vec![0; ps.len()],
-            Quantiles::Samples(reservoir) => sample_percentiles(&mut reservoir.samples.clone(), ps),
+            Quantiles::Samples(reservoir) => {
+                sample_percentiles(&mut reservoir.iter().copied().collect::<Vec<_>>(), ps)
+            }
             Quantiles::DdSketch(sketch) => ps
                 .iter()
                 .map(|&p| sketch.quantile(p).ok().flatten().map(|v| v as u64).unwrap_or(0))
@@ -900,7 +946,7 @@ impl StatsEntry {
     fn unlimited_samples(&self) -> Option<usize> {
         let unlimited_len = |latency: &LatencyStorage| match &latency.quantiles {
             Quantiles::Samples(reservoir) if reservoir.capacity == usize::MAX => {
-                Some(reservoir.samples.len())
+                Some(reservoir.len())
             }
             _ => None,
         };
@@ -1569,7 +1615,8 @@ impl TupleStatsCollector {
     /// room for as many entries as this bucket has. A bucket takes the map
     /// only if it was made for it; it is empty, so what is recorded does not
     /// change. Entries are cheap to make: an HDR histogram keeps only its
-    /// bins with a count, and the other storage grows as it records.
+    /// bins with a count, and the other storage grows as it records, from
+    /// [`Self::stock_sample_block`]'s blocks if it is unlimited.
     pub fn prepare_next_bucket(&mut self, now_ns: u64) -> bool {
         let since_start = now_ns.saturating_sub(self.experiment_start_ns);
         if self.measurement_end_ns.is_some()
@@ -1588,6 +1635,32 @@ impl TupleStatsCollector {
             FastHashMap::with_capacity_and_hasher(current.entries.len(), Default::default());
         self.next_bucket = Some((bucket + 1, entries));
         true
+    }
+
+    /// Make one block for unlimited samples ready, its page touched, while the
+    /// worker has time to spare; returns whether there was room for one.
+    ///
+    /// The connections of a closed loop fill their blocks at nearly the same
+    /// moment. Memory from the kernel for all of them in one pass keeps the
+    /// worker from its sockets, longer the more threads ask at once.
+    pub(super) fn stock_sample_block(&mut self) -> bool {
+        let unlimited = |policy: &SamplingPolicy| matches!(policy, SamplingPolicy::Unlimited);
+        if !self.keep_records
+            || self.measurement_end_ns.is_some()
+            || !(unlimited(&self.sampling_policy)
+                || self.group_sampling_policies.values().any(unlimited))
+        {
+            return false;
+        }
+        SAMPLE_BLOCKS.with_borrow_mut(|stock| {
+            let room = stock.len() < STOCKED_BLOCKS;
+            if room {
+                let mut block = vec![1; SAMPLE_BLOCK];
+                block.clear();
+                stock.push(block);
+            }
+            room
+        })
     }
 
     /// Record latency independently under the group and global sampling policies.
@@ -2103,7 +2176,7 @@ impl TupleStatsCollector {
             for storage in std::iter::once(&entry.latency).chain(operations) {
                 // Use the same upper end of each HDR bin as the merged percentiles.
                 match &storage.quantiles {
-                    Quantiles::Samples(r) => r.samples.iter().for_each(|&ns| add(counts, ns, 1)),
+                    Quantiles::Samples(r) => r.iter().for_each(|&ns| add(counts, ns, 1)),
                     Quantiles::HdrHistogram { hist, .. } => hist.iter_recorded().for_each(|bin| {
                         add(counts, bin.value_iterated_to(), bin.count_at_value());
                     }),

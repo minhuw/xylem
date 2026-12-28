@@ -313,7 +313,7 @@ impl StatsRecorder for TupleStatsCollector {
     }
 
     fn prepare(&mut self, now_ns: u64) -> bool {
-        self.prepare_next_bucket(now_ns)
+        self.prepare_next_bucket(now_ns) || self.stock_sample_block()
     }
 
     fn record_sent(&mut self, group: usize, _id: usize, lag: Option<Duration>, blocked: bool) {

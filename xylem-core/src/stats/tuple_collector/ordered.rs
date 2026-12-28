@@ -346,6 +346,7 @@ impl OrderedTotal {
         let storage = |moments: Moments, samples: Vec<u64>| {
             let seen = samples.len() as u64;
             let reservoir = Reservoir {
+                filled: Vec::new(),
                 samples,
                 capacity: usize::MAX,
                 rate: 1.0,
