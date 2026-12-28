@@ -1552,15 +1552,19 @@ fn finish_load(
             lost_connections.entry(group_id).or_default().merge(lost);
         }
     }
-    // A group whose connections all ended or stalled in the warm-up recorded
-    // nothing
+    // A group with no measured requests can still report lost or stalled
+    // connections or verification results from warm-up.
     let stalled = local_addrs
         .iter()
         .flat_map(|(_, connections)| connections)
         .filter(|connection| connection.stalled)
         .map(|connection| connection.group_id);
     detailed_results.include_groups(
-        lost_connections.keys().copied().chain(stalled),
+        lost_connections
+            .keys()
+            .copied()
+            .chain(stalled)
+            .chain(verification_reports.keys().copied()),
         &stats,
         &config.traffic_groups,
     );
@@ -1900,6 +1904,70 @@ mod tests {
         }
         let err = run_scan(&mut cfg, 1.0, Search::new(true), 2, &Mutex::default(), rx).unwrap_err();
         assert_eq!(err.to_string(), "Load 1, worker 1 measured 13ms instead of 12ms");
+    }
+
+    #[test]
+    fn scan_keeps_warmup_verification_without_measured_requests() {
+        for (verified, failures) in [(0, 1), (1, 0), (0, 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("scan.json");
+            let rates = if failures > 0 { vec![1, 100] } else { vec![1] };
+            let mut cfg: ProfileConfig = serde_json::from_value(json!({
+                "experiment":{"name":"scan","warmup":"100ms","duration":"400ms"},
+                "stats":{"bucket_duration":"40ms","include_records":true},
+                "outcome":{"max_backlog_growth":0.01},
+                "scan":{"rates":rates,"pause":"0s"}, "output":{"format":"json","file":file},
+                "traffic_groups":[{"name":"web","protocol":"http","target":"127.0.0.1:1",
+                    "threads":[0],"connections_per_thread":1,"max_pending_per_connection":1,
+                    "traffic_policy":{"type":"fixed-rate","rate":1.0},
+                    "protocol_config":{"verify":true,"verify_seed":7,"verify_body_size":64}}]
+            }))
+            .unwrap();
+            cfg.validate().unwrap();
+
+            // The only request was sent in warm-up, before the stats window opened.
+            let mut stats = TupleStatsCollector::new(Default::default(), cfg.stats.bucket_duration);
+            stats.start_measurement(1);
+            stats.end_measurement(400_000_001);
+            let verification =
+                xylem_common::VerificationReport { verified, failures, first_mismatch: None };
+            let worker = (None, (0, vec![]), vec![(0, verification)]);
+            let thread = output::WorkerThread::new(0, xylem_core::threading::MemoryPolicy::none());
+            let result = ((stats, (worker, vec![])), thread);
+            let report = (result, false, RunAbort::default(), mpsc::channel().0, None, None);
+            let (tx, rx) = mpsc::channel();
+            tx.send(Event::Done(Box::new(report))).unwrap();
+            drop(tx);
+            let scan = run_scan(&mut cfg, 1.0, Search::new(false), 1, &Mutex::default(), rx);
+            let load: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(file.with_extension("load-01.json")).unwrap(),
+            )
+            .unwrap();
+            let group = &load["traffic_groups"][0];
+            assert_eq!(group["verification"]["failures"], failures);
+            assert_eq!(group["verification"]["verified"], verified);
+            assert_eq!(group["stats"]["requests"]["sent"], 0);
+            assert_eq!(load["verdict"], "invalid_run");
+            let check = load["validity"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["check"] == "verification")
+                .unwrap();
+            assert_eq!(check["ok"], verified > 0);
+            let status = scan.unwrap();
+            if failures > 0 {
+                assert_eq!(load["outcome"]["name"], "fault");
+                assert_eq!(load["outcome"]["reason"], "wrong answers");
+                assert_eq!(status.exit_code(), 3);
+                let index: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+                assert_eq!(index["scan"]["loads"].as_array().unwrap().len(), 1);
+                assert_eq!(index["scan"]["ended"], "The load reported a fault.");
+            } else {
+                assert_eq!(load["outcome"]["name"], "invalid");
+            }
+        }
     }
 
     #[test]
