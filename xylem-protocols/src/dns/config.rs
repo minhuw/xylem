@@ -2,6 +2,7 @@
 
 use crate::configs::KeysConfig;
 use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
 
 /// DNS protocol configuration
 ///
@@ -34,6 +35,18 @@ pub struct DnsConfig {
     /// of kind NXDOMAIN, or "success"
     #[serde(default)]
     pub nxdomain: DnsNxdomain,
+    /// Require exactly one authoritative A answer to each pattern query.
+    /// Requires bounded keys, recursion_desired = false and no EDNS.
+    #[serde(default)]
+    pub verify: bool,
+    /// IPv4 address for key zero. Adding the largest key to this base must
+    /// fit in IPv4. Required with `verify = true` and forbidden otherwise.
+    #[serde(default)]
+    pub verify_address_base: Option<Ipv4Addr>,
+    /// Expected TTL in seconds (0..=2147483647). Required with `verify = true`
+    /// and forbidden otherwise.
+    #[serde(default)]
+    pub verify_ttl: Option<u32>,
 }
 
 /// One entry of the query name mix: either a fixed `name`, or a `pattern`
@@ -171,6 +184,9 @@ impl Default for DnsConfig {
             recursion_desired: default_recursion_desired(),
             edns: None,
             nxdomain: DnsNxdomain::default(),
+            verify: false,
+            verify_address_base: None,
+            verify_ttl: None,
         }
     }
 }

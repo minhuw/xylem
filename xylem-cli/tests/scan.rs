@@ -60,6 +60,25 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
     let dir = tempfile::tempdir().unwrap();
     let results_dir = dir.path().to_path_buf();
     let serve = move |mut socket: std::net::TcpStream, results_dir: std::path::PathBuf| {
+        if mode == "dns" {
+            // Each h0..h9 gets its own address in the first load and the next
+            // name's address in the second, starting with its warmup.
+            let first = results_dir.join("echo.run.load-01.json");
+            let mut len = [0; 2];
+            while socket.read_exact(&mut len).is_ok() {
+                let mut reply = vec![0; u16::from_be_bytes(len) as usize];
+                socket.read_exact(&mut reply).unwrap();
+                let key = reply[14] - b'0';
+                let host = (key + u8::from(first.exists())) % 10;
+                reply[2] = 0x84;
+                reply[7] = 1;
+                reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 10, 0, 0, host]);
+                let mut frame = (reply.len() as u16).to_be_bytes().to_vec();
+                frame.extend_from_slice(&reply);
+                socket.write_all(&frame).unwrap();
+            }
+            return 0;
+        }
         if mode == "miss" {
             use std::io::{BufRead, BufReader};
             for request in BufReader::new(socket.try_clone().unwrap()).lines() {
@@ -221,6 +240,45 @@ fn each_window_accounts_for_its_own_requests() {
         assert_eq!(records[0]["time_secs"], 0.0);
         let total: u64 = records.iter().map(|b| b["request_count"].as_u64().unwrap()).sum();
         assert_eq!(global["total_requests"], total);
+    }
+}
+
+#[test]
+fn dns_verification_includes_warmup_and_starts_anew_for_each_load() {
+    let mut config = profile();
+    let group = &mut config["traffic_groups"][0];
+    group["protocol"] = json!("dns");
+    group["protocol_config"] = json!({
+        "recursion_desired": false, "verify": true,
+        "verify_address_base": "10.0.0.0", "verify_ttl": 300,
+        "names": [{"pattern":"h{key}.example.test.", "keys":{"strategy":"round-robin","max":10}}]
+    });
+    config["validity"] = json!({"max_late_send_ratio":1.0, "max_unsent_ratio":1.0});
+    let (_, results) = scan(config, "dns", 3);
+    assert_eq!(results.len(), 2, "wrong answers stop the scan");
+    for (load, result) in results.iter().enumerate() {
+        let group = &result["traffic_groups"][0];
+        let sent: u64 = group["connection_addrs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["requests_sent"].as_u64().unwrap())
+            .sum();
+        let requests = &group["stats"]["requests"];
+        assert!(sent > requests["completed"].as_u64().unwrap(), "warmup included");
+        let report = &group["verification"];
+        if load == 0 {
+            assert_eq!(report["verified"], sent);
+            assert_eq!(report["failures"], 0);
+            assert_eq!(result["verdict"], "pass");
+        } else {
+            assert_eq!(report["verified"], 0);
+            assert_eq!(report["failures"], sent);
+            assert_eq!(report["first_mismatch"]["kind"], "AnswerMismatch");
+            assert_eq!(requests["errors_by_kind"]["AnswerMismatch"], requests["completed"]);
+            assert_eq!(result["verdict"], "invalid_run");
+            assert_eq!(result["outcome"]["reason"], "wrong answers");
+        }
     }
 }
 

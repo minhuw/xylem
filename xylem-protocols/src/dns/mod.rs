@@ -29,6 +29,11 @@
 //! error reply whose kind is the RCODE's name, such as "SERVFAIL"; NXDOMAIN
 //! may count as success instead ([`DnsNxdomain`]).
 //!
+//! With `verify = true` every matched response must be the single
+//! authoritative A answer for the generated key, including the exact question
+//! and a pointer to it as the owner. A mismatch counts as an error reply and
+//! a verification failure. TC and RCODE errors keep their names.
+//!
 //! # IDs over datagrams
 //!
 //! On a stream, a new query skips the IDs of queries still in flight. On
@@ -39,6 +44,7 @@
 //! Zone transfers (AXFR, IXFR), NOTIFY, UPDATE and TSIG are out of scope.
 
 pub mod config;
+mod verify;
 pub mod wire;
 
 pub use config::{
@@ -53,7 +59,9 @@ use rand::rngs::SmallRng;
 use rand::SeedableRng;
 use rand_distr::{weighted::WeightedIndex, Distribution};
 use std::collections::HashMap;
+use verify::Verify;
 use wire::Edns;
+use xylem_common::VerificationReport;
 
 /// Number of distinct message IDs
 pub const ID_COUNT: usize = 1 << 16;
@@ -141,6 +149,8 @@ struct InFlight {
     /// Its question's name in wire form
     name: Box<[u8]>,
     qtype: u16,
+    /// Only used for verification, which requires a pattern with keys that fit in u32.
+    key: u32,
 }
 
 /// The queries in flight on one connection
@@ -160,6 +170,7 @@ pub struct DnsProtocol {
     flags: u16,
     edns: Option<Edns>,
     nxdomain_is_success: bool,
+    verify: Option<Verify>,
     framing: DnsFraming,
     connections: HashMap<usize, Connection>,
 }
@@ -168,7 +179,7 @@ impl DnsProtocol {
     /// Build the query load of `config`; `seed` makes its draws reproducible
     pub fn from_config(config: &DnsConfig, seed: Option<u64>) -> Result<Self> {
         use xylem_core::seed::{components, derive_seed};
-        config.validate()?;
+        let verify = config.validate_load()?;
         let seed_for = |component: &str| seed.map(|seed| derive_seed(seed, component));
 
         let source = |parsed: ParsedName, component: String| -> Result<NameSource> {
@@ -226,6 +237,7 @@ impl DnsProtocol {
             },
             edns,
             nxdomain_is_success: config.nxdomain == DnsNxdomain::Success,
+            verify,
             framing: DnsFraming::Stream,
             connections: HashMap::new(),
         })
@@ -263,6 +275,22 @@ impl DnsConfig {
     /// Check every name, type, weight and the EDNS settings, and that
     /// `queries` comes without `names` and `qtypes`
     pub fn validate(&self) -> Result<()> {
+        self.validate_load().map(drop)
+    }
+
+    fn validate_load(&self) -> Result<Option<Verify>> {
+        let verify = Verify::from_config(self)?;
+        let check_name = |name| {
+            if let Some(verify) = &verify {
+                verify.check_name(name)?;
+            }
+            Ok(())
+        };
+        let check_type = |text: &str| {
+            let qtype = wire::parse_qtype(text)?;
+            ensure!(verify.is_none() || qtype == 1, "DNS verify supports only A queries");
+            Ok(())
+        };
         if self.queries.is_empty() {
             ensure!(
                 !self.names.is_empty(),
@@ -270,13 +298,14 @@ impl DnsConfig {
             );
             for (index, entry) in self.names.iter().enumerate() {
                 parse_name(entry.name(), entry.pattern(), entry.keys.as_ref())
+                    .and_then(check_name)
                     .with_context(|| format!("Invalid DNS names[{index}]"))?;
             }
             let weights: Vec<f64> = self.names.iter().map(|entry| entry.weight).collect();
             check_weights(&weights, "names")?;
             let qtypes = self.qtypes.clone().unwrap_or_else(config::default_qtypes);
             for entry in &qtypes {
-                wire::parse_qtype(&entry.qtype)?;
+                check_type(&entry.qtype)?;
             }
             check_weights(&qtypes.iter().map(|entry| entry.weight).collect::<Vec<_>>(), "qtypes")?;
         } else {
@@ -286,7 +315,8 @@ impl DnsConfig {
             );
             for (index, entry) in self.queries.iter().enumerate() {
                 parse_name(entry.name(), entry.pattern(), entry.keys.as_ref())
-                    .and_then(|_| wire::parse_qtype(&entry.qtype))
+                    .and_then(check_name)
+                    .and_then(|_| check_type(&entry.qtype))
                     .with_context(|| format!("Invalid DNS queries[{index}]"))?;
             }
             let weights: Vec<f64> = self.queries.iter().map(|entry| entry.weight).collect();
@@ -299,7 +329,7 @@ impl DnsConfig {
                 edns.udp_size
             );
         }
-        Ok(())
+        Ok(verify)
     }
 }
 
@@ -366,13 +396,16 @@ fn parse_name<'a>(
 }
 
 impl NameSource {
-    /// The next name in wire form
-    fn next_name(&mut self) -> Vec<u8> {
+    /// The next name in wire form and its key for answer verification
+    fn next_name(&mut self) -> (Vec<u8>, u32) {
         match self {
-            Self::Fixed(name) => name.clone(),
+            Self::Fixed(name) => (name.clone(), 0),
             Self::Pattern { before, after, keys } => {
-                let name = format!("{before}{}{after}", keys.next_key());
-                wire::encode_name(&name).expect("a checked pattern makes valid names")
+                let key = keys.next_key();
+                let name = format!("{before}{key}{after}");
+                let name = wire::encode_name(&name).expect("a checked pattern makes valid names");
+                // Only unchecked loads can draw larger keys. They use the full name above.
+                (name, key as u32)
             }
         }
     }
@@ -389,7 +422,7 @@ impl Protocol for DnsProtocol {
     type RequestId = (usize, u16);
 
     fn next_request(&mut self, conn_id: usize) -> Request<Self::RequestId> {
-        let (name, qtype) = match &mut self.questions {
+        let ((name, key), qtype) = match &mut self.questions {
             Questions::Independent { names, qtypes } => {
                 (names.pick(&mut self.rng).next_name(), *qtypes.pick(&mut self.rng))
             }
@@ -408,9 +441,14 @@ impl Protocol for DnsProtocol {
         }
         wire::write_query(&mut data, id, self.flags, &name, qtype, self.edns);
 
-        connection
-            .in_flight
-            .insert(id, InFlight { name: name.into_boxed_slice(), qtype });
+        connection.in_flight.insert(
+            id,
+            InFlight {
+                name: name.into_boxed_slice(),
+                qtype,
+                key,
+            },
+        );
         Request::measurement(data, (conn_id, id))
     }
 
@@ -462,6 +500,7 @@ impl Protocol for DnsProtocol {
             }
             bail!("DNS response {} does not echo its query's question", response.id);
         }
+        let mismatch = self.verify.as_mut().and_then(|verify| verify.check(query, message));
         connection.in_flight.remove(&response.id);
 
         let id = (conn_id, response.id);
@@ -473,7 +512,12 @@ impl Protocol for DnsProtocol {
             ));
         }
         match response.rcode {
-            wire::RCODE_NOERROR => Ok(Parsed::ok(consumed, id)),
+            wire::RCODE_NOERROR => Ok(Parsed::Complete {
+                consumed,
+                id,
+                error: mismatch,
+                miss: false,
+            }),
             wire::RCODE_NXDOMAIN if self.nxdomain_is_success => Ok(Parsed::ok(consumed, id)),
             rcode => {
                 let name = wire::rcode_name(rcode);
@@ -491,7 +535,18 @@ impl Protocol for DnsProtocol {
         "dns"
     }
 
+    fn reset_verification(&mut self) {
+        if let Some(verify) = &mut self.verify {
+            verify.report = VerificationReport::default();
+        }
+    }
+
+    fn verification_report(&self) -> Option<VerificationReport> {
+        self.verify.as_ref().map(|verify| verify.report.clone())
+    }
+
     fn reset(&mut self) {
+        self.reset_verification();
         self.connections.clear();
         match &mut self.questions {
             Questions::Independent { names, .. } => {
@@ -507,6 +562,8 @@ impl Protocol for DnsProtocol {
 
 #[cfg(test)]
 mod tests {
+    mod verification;
+
     use super::*;
     use wire::{encode_name, CLASS_IN, FLAG_QR, FLAG_RD, FLAG_TC};
 

@@ -340,6 +340,7 @@ impl Protocol for MultiProtocol {
 
     fn reset_verification(&mut self) {
         match self {
+            Self::Dns(p) => p.reset_verification(),
             Self::Http(p) => p.reset_verification(),
             Self::Masstree(p) => p.reset_verification(),
             Self::MemcachedAscii(p) => p.reset_verification(),
