@@ -37,6 +37,12 @@ filter = 'binary(=ntcp_nvme_tcp_memif) | binary(=ntcp_memif)'
 # of its own, where their in-process lock doesn't keep them apart.
 threads-required = 'num-test-threads'
 
+[[profile.default.overrides]]
+filter = 'binary(=scan) & test(=search_measures_a_paced_echo_server)'
+# Other tests sharing the worker's CPU can make enough sends late to invalidate
+# a confirmation even when the paced server keeps up.
+threads-required = 'num-test-threads'
+
 [[profile.integration.overrides]]
 filter = '''
     (binary(=busy_poll_integration)

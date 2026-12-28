@@ -4,6 +4,7 @@ mod common;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -51,6 +52,36 @@ fn scan_profile_restrictions_and_default_pause() {
         v["traffic_groups"][0]["transport"] = json!("tcp");
         *v.pointer_mut(key).unwrap() = value;
         assert!(parse(v).validate().unwrap_err().to_string().contains("[scan]"), "{key}");
+    }
+}
+
+fn read_result(dir: &Path, name: &str) -> std::io::Result<Value> {
+    Ok(serde_json::from_slice(&std::fs::read(dir.join(name))?)?)
+}
+
+fn scan_diagnostics(dir: &Path) -> String {
+    let index = match read_result(dir, "echo.run.json") {
+        Ok(index) => index,
+        Err(e) => return format!("Could not read scan index: {e}"),
+    };
+    let scan = &index["scan"];
+    let summary = format!(
+        "scan ended={}, limit={}, limit_confirmed={}",
+        scan["ended"], scan["limit"], scan["limit_confirmed"]
+    );
+    let Some(last) = scan["loads"].as_array().and_then(|loads| loads.last()) else {
+        return summary;
+    };
+    let summary = format!("{summary}\nlast load: {last}");
+    let Some(file) = last["file"].as_str() else {
+        return summary;
+    };
+    match read_result(dir, file) {
+        Ok(r) => format!(
+            "{summary}\noutcome={} requests={} validity={}",
+            r["outcome"], r["global"]["requests"], r["validity"]
+        ),
+        Err(e) => format!("{summary}\nCould not read {file}: {e}"),
     }
 }
 
@@ -148,12 +179,11 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
     assert_eq!(
         output.status.code(),
         Some(status),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        scan_diagnostics(dir.path())
     );
-    let read = |name: &str| {
-        serde_json::from_slice::<Value>(&std::fs::read(dir.path().join(name)).unwrap()).unwrap()
-    };
+    let read = |name: &str| read_result(dir.path(), name).unwrap();
     let index = read("echo.run.json")["scan"].take();
     let mut results = Vec::new();
     let (mut bytes, mut requests) = (0, 0);
