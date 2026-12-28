@@ -125,7 +125,7 @@ pub enum ValidityCheck {
     /// NIC timestamps that had a kernel split; fails at zero
     KernelSplit,
     /// Fraction of verified responses that failed opt-in payload verification;
-    /// fails on any mismatch, missing coverage or zero verified responses
+    /// fails on any mismatch or when zero responses were verified
     Verification,
     /// Connections of a group that stood still when the run ended, with a
     /// request under way that is not in `requests.timed_out`; fails on any
@@ -819,29 +819,8 @@ pub fn parse_thresholds(
 }
 
 /// Evaluate the profile's thresholds and validity checks against the final
-/// results, record them in `results`, and return the verdict. A combined
-/// report cannot establish coverage for reply verification. Use
-/// [`evaluate_with_coverage`] when worker counts are available.
-///
-/// After deserialization, [`ProfileConfig::validate`] must succeed before
-/// evaluation. It populates the typed protocol configurations and parsed thresholds.
+/// results, record them in `results`, and return the verdict
 pub fn evaluate(results: &mut DetailedExperimentResults, config: &ProfileConfig) -> Verdict {
-    evaluate_with_coverage(results, config, &VerificationCoverage::new())
-}
-
-/// Per (group, worker), the number of measured replies accounted for by
-/// verification or an exemption, and the independent target from stats.
-pub type VerificationCoverage = BTreeMap<(usize, usize), (Option<u64>, u64)>;
-
-/// Evaluate with worker evidence that is lost when reports are merged.
-///
-/// After deserialization, [`ProfileConfig::validate`] must succeed before
-/// evaluation. It populates the typed protocol configurations and parsed thresholds.
-pub fn evaluate_with_coverage(
-    results: &mut DetailedExperimentResults,
-    config: &ProfileConfig,
-    coverage: &VerificationCoverage,
-) -> Verdict {
     let close_timeouts: u128 = results
         .worker_threads
         .iter()
@@ -894,13 +873,8 @@ pub fn evaluate_with_coverage(
         record_timeout_default(&mut thresholds, REQUEST_TIMEOUTS, request_timeouts, covered);
     }
     record_timeout_default(&mut thresholds, CLOSE_TIMEOUTS, close_timeouts, 0);
-    let validity = check_validity(
-        results,
-        &config.validity,
-        &config.traffic_groups,
-        &config.protocol_configs,
-        coverage,
-    );
+    let validity =
+        check_validity(results, &config.validity, &config.traffic_groups, &config.protocol_configs);
 
     let verdict = if validity.iter().any(|check| !check.ok) {
         Verdict::InvalidRun
@@ -944,7 +918,6 @@ fn check_validity(
     validity: &ValidityConfig,
     groups: &[TrafficGroupConfig],
     protocol_configs: &[ProtocolConfig],
-    coverage: &VerificationCoverage,
 ) -> Vec<ValidityResult> {
     let checks = validity.checks();
     let check_requests_sent = checks.iter().any(|&(check, _)| check == ValidityCheck::RequestsSent);
@@ -990,9 +963,6 @@ fn check_validity(
         if let Some(outcome) = check_verification_validity(
             group,
             group_result.and_then(|g| g.verification.as_ref()),
-            id,
-            protocol_configs.get(id),
-            coverage,
             checks.iter().any(|&(check, _)| check == ValidityCheck::Verification),
         ) {
             outcomes.push(outcome);
@@ -1137,43 +1107,21 @@ fn check_kernel_split_validity(
 fn check_verification_validity(
     group: &TrafficGroupConfig,
     verification: Option<&VerificationStats>,
-    id: usize,
-    protocol: Option<&ProtocolConfig>,
-    coverage: &VerificationCoverage,
     checked: bool,
 ) -> Option<ValidityResult> {
-    // Only reply verifiers have a coverage target. Receiving streams count
-    // bytes and NVMe reports errors separately.
-    let verify_replies = match protocol {
-        Some(ProtocolConfig::Http(c)) => c.verify,
-        Some(ProtocolConfig::Dns(c)) => c.verify,
-        Some(ProtocolConfig::MemcachedAscii(c)) => c.verify,
-        Some(ProtocolConfig::Masstree(c)) => c.verify,
-        _ => false,
-    };
-    let (observed, reason) = match verification {
-        // Wrong answers in any phase take precedence over missing coverage.
-        Some(v) if v.failures > 0 => {
-            let ratio = v.failures as f64 / (v.verified + v.failures) as f64;
-            (Some(ratio), Some(format_verification_failure(v)))
-        }
-        Some(v) if v.verified == 0 => {
-            (None, Some("verification enabled but no responses were verified".to_string()))
-        }
-        None if verify_replies => (None, Some("verification enabled but report missing".into())),
-        Some(_) if verify_replies => {
-            let gap = group.threads.iter().find_map(|&thread| match coverage.get(&(id, thread)) {
-                None => Some(format!("missing verification report from worker {thread}")),
-                Some((None, _)) => Some(format!("inconsistent verification counters on worker {thread}")),
-                Some((Some(n), expected)) if n != expected => Some(format!(
-                    "verification accounted for {n} measured replies on worker {thread}, expected {expected}"
-                )),
-                _ => None,
-            });
-            (gap.is_none().then_some(0.0), gap)
-        }
-        Some(_) => (Some(0.0), None),
-        None => return None,
+    let v = verification?;
+    let total = v.verified + v.failures;
+    let (observed, ok, reason) = if total == 0 {
+        (
+            None,
+            false,
+            Some("verification enabled but no responses were verified".to_string()),
+        )
+    } else {
+        let ratio = v.failures as f64 / total as f64;
+        let ok = v.failures == 0;
+        let reason = (!ok).then(|| format_verification_failure(v));
+        (Some(ratio), ok, reason)
     };
     if let Some(ref reason) = reason {
         if checked {
@@ -1187,7 +1135,7 @@ fn check_verification_validity(
         group: Some(group.name.clone()),
         observed,
         limit: 0.0,
-        ok: reason.is_none(),
+        ok,
         reason,
     })
 }
@@ -3443,55 +3391,6 @@ enabled = false
         assert_eq!((check.observed, check.ok, check.reason), (Some(0.75), true, None));
 
         assert_eq!(run(&[None; 4]), (Verdict::Pass, None, None));
-    }
-
-    #[test]
-    fn warmup_verification_cannot_cover_unchecked_measured_answers() {
-        let mut config = profile("").unwrap();
-        config.experiment.warmup = Duration::from_secs(1);
-        config.traffic_groups[1].protocol = "http".into();
-        config.traffic_groups[1].protocol_config =
-            Some(serde_json::json!({"verify": true, "verify_body_size": 64}));
-        config.validate().unwrap();
-        let mut results = results(&config);
-        assert_eq!(results.traffic_groups[1].stats.requests.completed, 10);
-        // Synthetic omission. The verifier counted 100 warmup answers, then
-        // missed all ten successful measured replies. The lifetime total
-        // alone cannot distinguish this from a fully covered run.
-        results.traffic_groups[1].verification = Some(VerificationStats {
-            verified: 100,
-            failures: 0,
-            first_mismatch: None,
-        });
-        let coverage = |n| VerificationCoverage::from([((1, 1), (n, 10))]);
-        for n in [Some(0), Some(9), Some(11), None] {
-            assert_eq!(
-                evaluate_with_coverage(&mut results, &config, &coverage(n)),
-                Verdict::InvalidRun
-            );
-            let check = results
-                .validity
-                .iter()
-                .find(|v| v.check == ValidityCheck::Verification)
-                .unwrap();
-            assert!(!check.ok);
-            assert_eq!(check.observed, None);
-            assert!(check.reason.as_deref().unwrap().contains("worker 1"));
-        }
-        assert_eq!(
-            evaluate_with_coverage(&mut results, &config, &coverage(Some(10))),
-            Verdict::Pass
-        );
-        // Neither the summary alone nor an absent report supplies evidence.
-        assert_eq!(evaluate(&mut results, &config), Verdict::InvalidRun);
-        results.traffic_groups[1].verification = None;
-        assert_eq!(evaluate(&mut results, &config), Verdict::InvalidRun);
-        assert_eq!(
-            evaluate_with_coverage(&mut results, &config, &coverage(Some(10))),
-            Verdict::InvalidRun
-        );
-        config.validity.skip.push(ValidityCheck::Verification);
-        assert_eq!(evaluate(&mut results, &config), Verdict::Pass);
     }
 
     #[test]

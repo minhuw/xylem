@@ -426,12 +426,6 @@ pub trait Protocol: Send {
         None
     }
 
-    /// Successful replies exempt from payload verification, over the same
-    /// interval as `verification_report` (for example, SET acknowledgements).
-    fn verification_exempt(&self) -> u64 {
-        0
-    }
-
     /// Whether this protocol wants the worker to read from a connection even
     /// when `pending_count() == 0` (e.g. unidirectional server -> client stream).
     fn accepts_unsolicited_responses(&self) -> bool {

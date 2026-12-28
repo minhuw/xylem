@@ -229,12 +229,7 @@ impl Protocol for MemcachedAsciiProtocol {
     fn reset_verification(&mut self) {
         if let Some(verify) = &mut self.workload.verify {
             verify.report = VerificationReport::default();
-            verify.stored = 0;
         }
-    }
-
-    fn verification_exempt(&self) -> u64 {
-        self.workload.verify.as_ref().map_or(0, |v| v.stored)
     }
 
     fn verification_report(&self) -> Option<VerificationReport> {

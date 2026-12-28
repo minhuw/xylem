@@ -283,7 +283,6 @@ struct VerifyState {
     expected_size: usize,
     pending_gets: FastHashMap<usize, FastHashMap<u16, u64>>,
     report: VerificationReport,
-    non_get: u64,
 }
 
 impl VerifyState {
@@ -293,7 +292,6 @@ impl VerifyState {
             expected_size,
             pending_gets: FastHashMap::default(),
             report: VerificationReport::default(),
-            non_get: 0,
         }
     }
 
@@ -1029,24 +1027,17 @@ impl MasstreeProtocol {
             _ if due.is_some() => self.verify.as_mut().zip(due).map(|(v, key)| {
                 v.wrong_kind(format_key_into(&self.key_prefix, key, &mut self.key_buf))
             }),
-            Body::Done => self.non_get_reply(None),
-            Body::Result(code) => self.non_get_reply(result_error(code)),
+            Body::Done => None,
+            Body::Result(code) => result_error(code),
             Body::Handshake(Ok(())) => {
                 self.mark_handshake_done(conn_id);
-                self.non_get_reply(None)
+                None
             }
             Body::Handshake(Err(reason)) => {
                 bail!("Masstree handshake failed on connection {conn_id}: {reason}")
             }
         };
         Ok(Parsed::Complete { consumed: response.len, id, error, miss })
-    }
-
-    fn non_get_reply(&mut self, error: Option<ErrorReply<'static>>) -> Option<ErrorReply<'static>> {
-        if let Some(v) = self.verify.as_mut().filter(|_| error.is_none()) {
-            v.non_get += 1;
-        }
-        error
     }
 
     fn finalize_streaming_rx(&mut self, rx: MasstreeRxState) -> Option<ErrorReply<'static>> {
@@ -1304,12 +1295,7 @@ impl Protocol for MasstreeProtocol {
     fn reset_verification(&mut self) {
         if let Some(v) = &mut self.verify {
             v.report = VerificationReport::default();
-            v.non_get = 0;
         }
-    }
-
-    fn verification_exempt(&self) -> u64 {
-        self.verify.as_ref().map_or(0, |v| v.non_get)
     }
 
     fn verification_report(&self) -> Option<VerificationReport> {
@@ -1338,7 +1324,6 @@ impl Protocol for MasstreeProtocol {
         if let Some(ref mut v) = self.verify {
             v.pending_gets.clear();
             v.report = VerificationReport::default();
-            v.non_get = 0;
         }
     }
 
