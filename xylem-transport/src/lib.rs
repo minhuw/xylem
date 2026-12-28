@@ -271,6 +271,60 @@ pub struct ClockCalibrationReport {
     pub unconverted: u64,
 }
 
+/// Maxima of an ntcp worker's `Network::drive` calls, each of which looks at
+/// its receive queue, since [`ConnectionGroup::open_ntcp_window`]. Times are
+/// [`time_ns`] values.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DriveMaxima {
+    pub window_start_ns: u64,
+    /// Longest time from one drive's start, or the window's, to the next
+    /// drive's, and when it began; 0 without a drive
+    pub gap_ns: u64,
+    pub gap_start_ns: u64,
+    /// Most frames received in a row of drives that each took a whole
+    /// `receive_burst`, with the drive that ended the row, or by one drive
+    pub backlog: u64,
+    /// Start of that row's first drive, and the time from it to the start of
+    /// the last one that received a frame
+    pub backlog_start_ns: u64,
+    pub backlog_ns: u64,
+    last_ns: u64,
+    /// Frames of the row so far, 0 once it ended
+    row_frames: u64,
+    row_start_ns: u64,
+}
+
+impl DriveMaxima {
+    /// Start anew; a gap that began before `start_ns` counts from there on
+    pub fn open(&mut self, start_ns: u64) {
+        let last_ns = self.last_ns.max(start_ns);
+        *self = Self {
+            window_start_ns: start_ns,
+            last_ns,
+            ..Self::default()
+        };
+    }
+
+    /// Count a drive that started at `now` and received `frames` of at most `burst`
+    #[inline]
+    pub fn count(&mut self, now: u64, frames: usize, burst: usize) {
+        let gap = now.saturating_sub(self.last_ns);
+        if gap > self.gap_ns {
+            (self.gap_ns, self.gap_start_ns) = (gap, self.last_ns);
+        }
+        self.last_ns = now;
+        if self.row_frames == 0 {
+            self.row_start_ns = now;
+        }
+        let backlog = self.row_frames + frames as u64;
+        if backlog > self.backlog {
+            self.backlog = backlog;
+            (self.backlog_start_ns, self.backlog_ns) = (self.row_start_ns, now - self.row_start_ns);
+        }
+        self.row_frames = if frames >= burst { backlog } else { 0 };
+    }
+}
+
 /// A snapshot of a worker's ntcp network gauges, cumulative counters, and optional port counter.
 #[derive(Debug, Default)]
 pub struct NtcpCounters {
@@ -322,6 +376,7 @@ pub struct NtcpCounters {
     /// between those readings, so an empty pass includes the sleep before
     /// it. The caller's work between `poll` calls is never included.
     pub empty_poll_ns: u64,
+    pub drive_maxima: DriveMaxima,
     /// RX descriptors of the worker's queue as its device granted them, which
     /// may be another number than asked for; `None` for a backend without a
     /// device queue of its own (TUN, AF_XDP) and for a DPDK driver that does
@@ -624,6 +679,9 @@ pub trait ConnectionGroup {
 
     /// Start a fresh report without losing the active clock fit.
     fn reset_calibration_report(&mut self) {}
+
+    /// Start [`NtcpCounters::drive_maxima`] anew for a window from `start_ns` on.
+    fn open_ntcp_window(&mut self, _start_ns: u64) {}
 
     /// Cumulative counters at a measurement boundary, for an ntcp worker.
     fn ntcp_counters(&self) -> Option<NtcpCounters> {

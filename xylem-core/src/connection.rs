@@ -2171,6 +2171,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         self.datagram
     }
 
+    /// See [`ConnectionGroup::open_ntcp_window`].
+    pub(crate) fn open_ntcp_window(&mut self, start_ns: u64) {
+        self.group.open_ntcp_window(start_ns);
+    }
+
     /// See [`ConnectionGroup::ntcp_counters`].
     pub fn ntcp_counters(&self) -> Option<xylem_transport::NtcpCounters> {
         self.group.ntcp_counters()
@@ -5767,6 +5772,7 @@ pub(crate) mod test_support {
         pub transport_info_queries: Vec<usize>,
         /// Report ntcp counters (their defaults) at the window's edges
         pub ntcp: bool,
+        pub drive_maxima: xylem_transport::DriveMaxima,
         /// Report RDMA counters: at the n-th read, 3n joined and 5n refused
         /// writes, and 7n and 11n ends without a confirmation
         pub rdma: bool,
@@ -5851,6 +5857,7 @@ pub(crate) mod test_support {
                 readable: HashMap::new(),
                 transport_info_queries: Vec::new(),
                 ntcp: false,
+                drive_maxima: Default::default(),
                 rdma: false,
                 rdma_reads: 0,
                 nic_tx_port: None,
@@ -6158,8 +6165,13 @@ pub(crate) mod test_support {
             self.io.lock().unwrap().readable.get(&conn_id).copied()
         }
 
+        fn open_ntcp_window(&mut self, start_ns: u64) {
+            self.io.lock().unwrap().drive_maxima.open(start_ns);
+        }
+
         fn ntcp_counters(&self) -> Option<xylem_transport::NtcpCounters> {
-            self.io.lock().unwrap().ntcp.then(Default::default)
+            let FakeIo { ntcp, drive_maxima, .. } = *self.io.lock().unwrap();
+            ntcp.then(|| xylem_transport::NtcpCounters { drive_maxima, ..Default::default() })
         }
 
         fn rdma_counters(&self) -> Option<xylem_transport::RdmaCounters> {

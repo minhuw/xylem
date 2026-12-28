@@ -633,6 +633,26 @@ Three more fields of `ntcp_counters` tell whether the thread was saturated. A wo
 
 On a spinning backend, divide `empty_poll_ns` by the window's length for the share of the window the thread idled in the stack. Near 0, the thread always had work, so the client may limit the result. The share is a lower bound on the idle time: when a paced send is due within a millisecond, the poll loop returns after each poll, and the time between those calls is in neither the empty nor the busy polls. On TUN the worker sleeps until a packet arrives. The sleep is part of `empty_poll_ns` only if the poll after it is empty, so the share says nothing about saturation there; use `window_run_ns`. All three are absent from results of earlier releases.
 
+Five more fields of `ntcp_counters` tell whether the thread fell behind its receive queue, for example after the NIC dropped frames because the queue was full:
+
+```json
+"ntcp_counters": {
+  "max_drive_gap_ns": 4812345,
+  "max_drive_gap_time_secs": 12.481302775,
+  "max_rx_backlog": 1087,
+  "max_rx_backlog_time_secs": 12.48611512,
+  "max_rx_backlog_ns": 41250
+}
+```
+
+- `max_drive_gap_ns`: the longest time in nanoseconds between two looks at the queue: from the start of one drive of the stack to the start of the next, on the worker's clock. Drives by a send that waits for buffer space count too. The time from the window's start to the first drive counts as a gap, so a thread that enters its window late shows. The time from the last drive to the window's end does not.
+- `max_drive_gap_time_secs`: when that gap began, in seconds since the window's start like the `time_secs` of the `records`.
+- `max_rx_backlog`: the most frames received in an unbroken row of full drives, with the drive that ended the row. A drive is full if it received as many frames as `receive_burst` allows, so more may have been waiting. If no drive was full, the most frames that one drive received. On DPDK a `receive_burst` that is not a multiple of 8 can end a fast-path drive below it, which then does not count as full.
+- `max_rx_backlog_time_secs`: when the first drive of that row began, in the same seconds. Absent if the thread received no frame.
+- `max_rx_backlog_ns`: nanoseconds from the start of the row's first drive to the start of the last one that received a frame. Frames that arrive while a slow thread works make a row longer too, so in a long row not all of them waited at its start. Absent if one drive received them all.
+
+A large backlog right after a long gap means that the thread came late. One without such a gap means that the frames came in a burst. On TUN the worker sleeps until a packet arrives, and the gap includes the sleep. Each load of a scan has its own maxima. All five are absent for a thread that never drove the stack in its window, and from results of earlier releases.
+
 Older worker records remain readable, including those without `ntcp_counters`. When reading historical flags, xylem accepts `rpc_fast_enabled_start` and `rpc_fast_enabled_end` as aliases for the support samples and `rpc_fast_active_start` and `rpc_fast_active_end` for the activity samples. A historical `enabled` value of `false` could mean that the fast path was unsupported or that it was disabled. Before flow counts were recorded, activity flags described the network's burst mode. Historical flow counts and lifecycle metrics remain absent when those reports are re-emitted.
 
 Results written before `worker_threads` existed read as an empty list.

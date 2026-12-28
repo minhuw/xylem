@@ -477,6 +477,18 @@ pub struct NtcpWindow {
     pub empty_polls: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_poll_ns: Option<u64>,
+    /// The window's [`xylem_transport::DriveMaxima`], with times on the base of
+    /// [`StatsRecord::time_secs`]. Reports predating these five have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_drive_gap_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_drive_gap_time_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rx_backlog: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rx_backlog_time_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rx_backlog_ns: Option<u64>,
     /// RX descriptors of the worker's queue as its device granted them; see
     /// [`xylem_transport::NtcpCounters::rx_desc`]. Omitted where there are
     /// none (TUN, AF_XDP), where the device's driver does not tell, and in
@@ -506,6 +518,9 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
         }
         let tx_accepted_writes = end.tx_accepted_writes - start.tx_accepted_writes;
         let tx_fast_writes = end.tx_fast_writes - start.tx_fast_writes;
+        let drives = end.drive_maxima;
+        let driven = drives.gap_ns > 0;
+        let secs = |ns: u64| (ns - drives.window_start_ns) as f64 / 1e9;
         let dpdk_port_id = end.dpdk_port_tx.map(|(port, _)| port);
         let dpdk_port_tx_packets = match (start.dpdk_port_tx, end.dpdk_port_tx) {
             (Some((a, Some(before))), Some((b, Some(after)))) if a == b => {
@@ -539,6 +554,11 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
             polls: Some(end.polls - start.polls),
             empty_polls: Some(end.empty_polls - start.empty_polls),
             empty_poll_ns: Some(end.empty_poll_ns - start.empty_poll_ns),
+            max_drive_gap_ns: driven.then_some(drives.gap_ns),
+            max_drive_gap_time_secs: driven.then(|| secs(drives.gap_start_ns)),
+            max_rx_backlog: driven.then_some(drives.backlog),
+            max_rx_backlog_time_secs: (drives.backlog > 0).then(|| secs(drives.backlog_start_ns)),
+            max_rx_backlog_ns: (drives.backlog_ns > 0).then_some(drives.backlog_ns),
             rx_desc: end.rx_desc,
             receive_burst: Some(end.receive_burst),
             retained_receive_packets: Some(end.retained_receive_packets),
@@ -1888,7 +1908,7 @@ fn write_html_file(results: &DetailedExperimentResults, path: &Path) -> Result<(
 #[cfg(test)]
 mod ntcp_window_tests {
     use super::*;
-    use xylem_transport::NtcpCounters;
+    use xylem_transport::{DriveMaxima, NtcpCounters};
 
     #[test]
     fn historical_ntcp_worker_flags_serialize_with_current_names() {
@@ -1975,11 +1995,17 @@ mod ntcp_window_tests {
             polls: 1_000,
             empty_polls: 700,
             empty_poll_ns: 90_000,
+            drive_maxima: DriveMaxima::default(),
             rx_desc: Some(4096),
             receive_burst: 64,
             retained_receive_packets: 256,
             dpdk_port_tx: Some((3, Some(400))),
         };
+        let mut drive_maxima = DriveMaxima::default();
+        drive_maxima.open(7_000_000_000);
+        for (ms, frames) in [(1, 0), (4, 64), (5, 10)] {
+            drive_maxima.count(7_000_000_000 + ms * 1_000_000, frames, 64);
+        }
         let end = NtcpCounters {
             fast_path_supported: true,
             fast_path_active: false,
@@ -2011,6 +2037,7 @@ mod ntcp_window_tests {
             polls: 1_500,
             empty_polls: 720,
             empty_poll_ns: 93_000,
+            drive_maxima,
             rx_desc: Some(4096),
             receive_burst: 64,
             retained_receive_packets: 256,
@@ -2063,6 +2090,16 @@ mod ntcp_window_tests {
         assert!(idle["tcp"].as_object().unwrap().values().all(|n| n == 0), "{idle}");
         assert_eq!(idle["tx_fast_write_fraction"], JsonValue::Null);
         assert_eq!(idle["dpdk_port_tx_packets"], 0);
+        // Times count from the window's start; without a drive there is nothing
+        for (field, value) in [
+            ("max_drive_gap_ns", serde_json::json!(3_000_000)),
+            ("max_drive_gap_time_secs", serde_json::json!(0.001)),
+            ("max_rx_backlog", serde_json::json!(74)),
+            ("max_rx_backlog_time_secs", serde_json::json!(0.004)),
+            ("max_rx_backlog_ns", serde_json::json!(1_000_000)),
+        ] {
+            assert_eq!((json.get(field), idle.get(field)), (Some(&value), None), "{field}");
+        }
         assert_eq!(idle["graduations"], 0);
         for field in ["polls", "empty_polls", "empty_poll_ns"] {
             assert_eq!(idle[field], 0, "{field}");

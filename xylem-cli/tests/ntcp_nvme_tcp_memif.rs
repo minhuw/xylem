@@ -846,6 +846,8 @@ fn run_nvme_memif_case(
     // Each response took a poll that was not empty
     assert!(empty_polls < polls, "{counters}");
     assert!(counters["empty_poll_ns"].is_u64(), "{counters}");
+    assert!(counters["max_drive_gap_ns"].as_u64() > Some(0), "{counters}");
+    assert!(counters["max_rx_backlog"].as_u64() > Some(0), "{counters}");
     assert_eq!(counters["receive_burst"], 4, "{counters}");
     // The places in use. memif ignores the RX descriptors asked for and its
     // driver tells none, so the results don't either

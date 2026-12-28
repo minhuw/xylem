@@ -773,6 +773,7 @@ pub struct NtcpConnectionGroup<P: NtcpBackend> {
     empty_polls: u64,
     /// Cumulative nanoseconds spent in empty `poll()` iterations
     empty_poll_ns: u64,
+    drive_maxima: crate::DriveMaxima,
     /// `last_tick` on first `poll()` entry
     first_poll_ns: Option<u64>,
     /// `last_tick` on most recent `poll()` exit
@@ -855,6 +856,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             polls: 0,
             empty_polls: 0,
             empty_poll_ns: 0,
+            drive_maxima: Default::default(),
             first_poll_ns: None,
             last_poll_ns: 0,
         })
@@ -1200,6 +1202,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             Ok(report) => report,
             Err(e) => return Err(self.network_error("ntcp drive", e)),
         };
+        self.drive_maxima.count(now, report.received, self.receive_burst);
         // The drive sent what the pushes left; a drive that ran out of
         // budget reports more work, which the caller drives again
         self.push_work = false;
@@ -1393,6 +1396,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             polls: self.polls,
             empty_polls: self.empty_polls,
             empty_poll_ns: self.empty_poll_ns,
+            drive_maxima: self.drive_maxima,
             rx_desc: self.rx_desc,
             receive_burst: self.receive_burst,
             retained_receive_packets: retained_receive_packets(self.network.config()),
@@ -2322,6 +2326,10 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
 
     fn clock_calibration(&self) -> Option<ClockCalibrationReport> {
         self.nic.as_ref().map(NicClock::report)
+    }
+
+    fn open_ntcp_window(&mut self, start_ns: u64) {
+        self.drive_maxima.open(start_ns);
     }
 
     fn ntcp_counters(&self) -> Option<NtcpCounters> {
@@ -4827,6 +4835,46 @@ mod tests {
         assert!(group.network().now() >= before);
         assert_eq!(recv_exact(&mut group, id, 4), b"tick");
         group.close_all().unwrap();
+    }
+
+    #[test]
+    fn drive_maxima_are_the_longest_gap_and_largest_backlog_of_their_window() {
+        let (a, b) = link();
+        let mut group = client(a);
+        group.set_receive_burst(4);
+        let start = group.last_tick;
+        group.clock = || CLOCK_AHEAD.with(Cell::get);
+        let mut window = None;
+        // A window opens every 10,000 us. When a drive starts and how many
+        // frames came since the last; then the longest gap's start and length,
+        // and the largest backlog with its row's start and length
+        for (us, frames, gap, backlog) in [
+            (9_000, 4, (0, 9_000), (4, 9_000, 0)),
+            // Neither that gap nor that full drive counts in the next window
+            (10_100, 3, (10_000, 100), (3, 10_100, 0)),
+            (10_200, 4, (10_000, 100), (4, 10_200, 0)),
+            (10_300, 1, (10_000, 100), (5, 10_200, 100)),
+            // Full drives with a shorter one between them don't add up
+            (10_400, 4, (10_000, 100), (5, 10_200, 100)),
+            (10_500, 0, (10_000, 100), (5, 10_200, 100)),
+            // 10 frames came in 5 ms without a drive, which takes 4, 4 and 2
+            (15_500, 10, (10_500, 5_000), (5, 10_200, 100)),
+            (15_600, 0, (10_500, 5_000), (8, 15_500, 100)),
+            (15_700, 0, (10_500, 5_000), (10, 15_500, 200)),
+            (20_050, 1, (20_000, 50), (1, 20_050, 0)),
+        ] {
+            if window.replace(us / 10_000) != Some(us / 10_000) {
+                group.open_ntcp_window(start + us / 10_000 * 10_000_000);
+            }
+            (0..frames).for_each(|_| assert_eq!(b.0.send(&[0; 20]).unwrap(), 20));
+            CLOCK_AHEAD.with(|c| c.set(start + us * 1_000));
+            group.poll(Duration::ZERO, &mut Vec::new()).unwrap();
+            let max = group.ntcp_counters().unwrap().drive_maxima;
+            let at = |ns: u64| (ns - start) / 1_000;
+            assert_eq!((at(max.gap_start_ns), max.gap_ns / 1_000), gap, "{us}");
+            let row = (max.backlog, at(max.backlog_start_ns), max.backlog_ns / 1_000);
+            assert_eq!(row, backlog, "{us}");
+        }
     }
 
     // =========================================================================

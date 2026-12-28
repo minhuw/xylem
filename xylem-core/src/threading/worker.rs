@@ -1006,6 +1006,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             hook.notify_start()?;
         }
 
+        self.pool.open_ntcp_window(measure_start_ns);
         let ntcp_start = self.pool.ntcp_counters();
         let rdma_start = self.pool.rdma_counters();
         self.stats.start_measurement(measure_start_ns);
@@ -3752,6 +3753,23 @@ mod tests {
         assert_eq!(worker.deadline.load(Ordering::Acquire), 4);
         worker.advance_scan(start + 5 * width.as_nanos() as u64).unwrap();
         assert_eq!(*buckets.lock().unwrap(), [(1, 0), (2, 0), (3, 0), (4, 1), (5, 0)]);
+    }
+
+    #[test]
+    fn each_load_of_a_scan_has_its_own_drive_maxima() {
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().ntcp = true;
+        let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+        worker.protocols.get_mut(&0).unwrap().limit = Some(0);
+        worker.scanning = true;
+        for _ in 0..2 {
+            worker.run_at(timing::time_ns() + 5_000_000).unwrap();
+            let max = worker.take_ntcp_window().unwrap().1.drive_maxima;
+            assert_eq!(max.window_start_ns, worker.stats.experiment_start_ns());
+            assert_eq!(max.backlog, 0);
+            factory.0.lock().unwrap().drive_maxima.count(timing::time_ns(), 9, 64);
+        }
     }
 
     #[test]
