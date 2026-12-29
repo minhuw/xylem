@@ -176,6 +176,10 @@ impl NtcpBackend for HostedQueue {
         None
     }
 
+    fn queue_tx_nombuf(&self) -> Option<u64> {
+        Some(HostedQueue::tx_nombuf(self))
+    }
+
     fn nic_rx_drops(&self) -> Option<(String, io::Result<NicRxDrops>)> {
         rx_drops_sample(|| queue_scope(self), || PacketIo::device_counters(self))
     }

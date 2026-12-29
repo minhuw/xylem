@@ -503,10 +503,32 @@ pub struct NtcpWindow {
     /// Reports predating it have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_receive_packets: Option<usize>,
+    /// Queue TX buffer shortages during the measured loop, before drain.
+    /// DPDK counts mbuf pool allocation failures. Native mlx5 reports TX pressure.
+    /// `None` preserves an absent field in older reports. New windows contain
+    /// `Some(None)` for an unmeasured queue or `Some(Some(delta))` for a count.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_nombuf",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tx_nombuf: Option<Option<u64>>,
+    /// Why this window has no queue delta, omitted for measurements and old reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_nombuf_unmeasured: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dpdk_port_id: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dpdk_port_tx_packets: Option<u64>,
+}
+
+/// Serde calls this only for a present key. Keep an explicit null distinct
+/// from a missing key, which `default` leaves as the outer `None`.
+fn deserialize_tx_nombuf<'de, D>(deserializer: D) -> Result<Option<Option<u64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer).map(Some)
 }
 
 impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for NtcpWindow {
@@ -521,6 +543,15 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
         let drives = end.drive_maxima;
         let driven = drives.gap_ns > 0;
         let secs = |ns: u64| (ns - drives.window_start_ns) as f64 / 1e9;
+        let (tx_nombuf, tx_nombuf_unmeasured) = match (start.tx_nombuf, end.tx_nombuf) {
+            (Some(before), Some(after)) => match after.checked_sub(before) {
+                Some(delta) => (Some(delta), None),
+                None => (None, Some("queue tx_nombuf decreased during the window".to_owned())),
+            },
+            (None, Some(_)) => (None, Some("missing tx_nombuf at window start".to_owned())),
+            (Some(_), None) => (None, Some("missing tx_nombuf at window end".to_owned())),
+            (None, None) => (None, Some("backend does not measure queue tx_nombuf".to_owned())),
+        };
         let dpdk_port_id = end.dpdk_port_tx.map(|(port, _)| port);
         let dpdk_port_tx_packets = match (start.dpdk_port_tx, end.dpdk_port_tx) {
             (Some((a, Some(before))), Some((b, Some(after)))) if a == b => {
@@ -562,6 +593,8 @@ impl From<(xylem_transport::NtcpCounters, xylem_transport::NtcpCounters)> for Nt
             rx_desc: end.rx_desc,
             receive_burst: Some(end.receive_burst),
             retained_receive_packets: Some(end.retained_receive_packets),
+            tx_nombuf: Some(tx_nombuf),
+            tx_nombuf_unmeasured,
             dpdk_port_id,
             dpdk_port_tx_packets,
         }
@@ -1936,6 +1969,7 @@ mod ntcp_window_tests {
             .unwrap();
             let json = serde_json::to_value(&worker).unwrap();
             let counters = &json["ntcp_counters"];
+            assert_eq!(worker.ntcp_counters.as_ref().unwrap().tx_nombuf, None);
             assert_eq!(counters["fast_path_supported_start"], enabled);
             assert_eq!(counters["fast_path_active_start"], false);
             assert_eq!(counters["fast_path_supported_end"], enabled);
@@ -1956,6 +1990,8 @@ mod ntcp_window_tests {
                 "empty_poll_ns",
                 "rx_desc",
                 "retained_receive_packets",
+                "tx_nombuf",
+                "tx_nombuf_unmeasured",
             ] {
                 assert!(counters.get(field).is_none(), "unexpected historical field {field}");
             }
@@ -2006,6 +2042,7 @@ mod ntcp_window_tests {
             rx_desc: Some(4096),
             receive_burst: 64,
             retained_receive_packets: 256,
+            tx_nombuf: Some(17),
             dpdk_port_tx: Some((3, Some(400))),
         };
         let mut drive_maxima = DriveMaxima::default();
@@ -2053,6 +2090,7 @@ mod ntcp_window_tests {
             rx_desc: Some(4096),
             receive_burst: 64,
             retained_receive_packets: 256,
+            tx_nombuf: Some(20),
             dpdk_port_tx: Some((3, Some(412))),
         };
         let mut worker = WorkerThread::new(3, xylem_core::threading::MemoryPolicy::none());
@@ -2077,6 +2115,8 @@ mod ntcp_window_tests {
         assert_eq!(report.tx_fallbacks["retx_ring_full"], 3);
         assert_eq!(report.native_fallbacks["tx_retx_ring_full"], 3);
         assert_eq!(report.dpdk_port_tx_packets, Some(12));
+        assert_eq!(json["tx_nombuf"], 3);
+        assert!(json.get("tx_nombuf_unmeasured").is_none());
         assert_eq!(
             (&json["polls"], &json["empty_polls"], &json["empty_poll_ns"]),
             (&500.into(), &20.into(), &3_000.into())
@@ -2110,6 +2150,8 @@ mod ntcp_window_tests {
         assert!(idle["tcp"].as_object().unwrap().values().all(|n| n == 0), "{idle}");
         assert_eq!(idle["tx_fast_write_fraction"], JsonValue::Null);
         assert_eq!(idle["dpdk_port_tx_packets"], 0);
+        assert_eq!(idle["tx_nombuf"], 0);
+        assert!(idle.get("tx_nombuf_unmeasured").is_none());
         // Times count from the window's start; without a drive there is nothing
         for (field, value) in [
             ("max_drive_gap_ns", serde_json::json!(3_000_000)),
@@ -2136,6 +2178,38 @@ mod ntcp_window_tests {
         // No TSO, no field
         assert!(json.get("tcp_segmentation").is_none(), "{json}");
         assert!(idle.get("tcp_segmentation").is_none(), "{idle}");
+    }
+
+    #[test]
+    fn tx_nombuf_is_independent_across_windows() {
+        let sample = |count| NtcpCounters {
+            tx_nombuf: Some(count),
+            ..Default::default()
+        };
+        for (start, end, delta) in [(17, 20, 3), (20, 20, 0), (25, 27, 2)] {
+            let window = NtcpWindow::from((sample(start), sample(end)));
+            let json = serde_json::to_value(&window).unwrap();
+            assert_eq!(json["tx_nombuf"], delta);
+            assert!(json.get("tx_nombuf_unmeasured").is_none());
+            assert_eq!(serde_json::from_value::<NtcpWindow>(json).unwrap(), window);
+        }
+    }
+
+    #[test]
+    fn an_unmeasured_tx_nombuf_is_null_with_its_reason() {
+        let sample = |tx_nombuf| NtcpCounters { tx_nombuf, ..Default::default() };
+        for (start, end, reason) in [
+            (None, None, "backend does not measure queue tx_nombuf"),
+            (None, Some(8), "window start"),
+            (Some(8), None, "window end"),
+            (Some(8), Some(7), "decreased"),
+        ] {
+            let window = NtcpWindow::from((sample(start), sample(end)));
+            let json = serde_json::to_value(&window).unwrap();
+            assert_eq!(json.get("tx_nombuf"), Some(&JsonValue::Null));
+            assert!(json["tx_nombuf_unmeasured"].as_str().unwrap().contains(reason), "{json}");
+            assert_eq!(serde_json::from_value::<NtcpWindow>(json).unwrap(), window);
+        }
     }
 
     /// Read back from a worker's entry in the results, as a reader would

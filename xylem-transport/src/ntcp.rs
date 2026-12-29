@@ -173,6 +173,12 @@ pub trait NtcpBackend: PacketIo {
     /// on; `None` makes `poll` busy-poll the backend instead
     fn wait_fd(&self) -> Option<RawFd>;
 
+    /// This queue's cumulative `tx_nombuf` from software alone, without a
+    /// device query. `None` if the backend does not track it.
+    fn queue_tx_nombuf(&self) -> Option<u64> {
+        None
+    }
+
     /// Cumulative device TX packets for the whole DPDK port, sampled by its
     /// queue 0 worker only. A read error is distinct from a successful zero.
     fn nic_tx_packets(&self) -> Option<(u16, io::Result<u64>)> {
@@ -1353,6 +1359,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             tx_accepted_writes: self.tx_accepted_writes,
             tx_fast_writes: stats.tx_fast_writes,
             tx_fast_wire_packets: stats.tx_fast_wire_packets,
+            tx_nombuf: self.network.backend().queue_tx_nombuf(),
             rx_fallbacks: FastPathRxFallbackReason::ALL
                 .into_iter()
                 .map(|r| (r.name(), stats.rx_fallback_count(r)))
@@ -2317,6 +2324,7 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
                 && report.transmitted == 0
                 && report.discarded == 0
                 && report.reclaimed == 0
+                && !report.tx_blocked
                 && !report.more_work
                 && !report.events_pending
                 && !more_events
@@ -2910,6 +2918,7 @@ mod tests {
     /// segment it was handed
     struct TsoWire {
         nic: NicWire,
+        tx_nombuf: u64,
         caps: Option<ntcp_io::TcpSegmentationCapabilities>,
         refuse: bool,
         /// Packets of a split segment that the link had no room for yet
@@ -2932,6 +2941,7 @@ mod tests {
         fn new(wire: Wire, caps: Option<ntcp_io::TcpSegmentationCapabilities>) -> Self {
             Self {
                 nic: NicWire(wire, Arc::default()),
+                tx_nombuf: 0,
                 caps,
                 refuse: false,
                 backlog: Default::default(),
@@ -3030,6 +3040,9 @@ mod tests {
     }
 
     impl NtcpBackend for TsoWire {
+        fn queue_tx_nombuf(&self) -> Option<u64> {
+            Some(self.tx_nombuf)
+        }
         fn wait_fd(&self) -> Option<RawFd> {
             None
         }
@@ -3879,6 +3892,20 @@ mod tests {
             line(4, None),
             format!("ntcp ({CLIENT}): retained_receive_packets=5 (default) max_connections=4")
         );
+    }
+
+    #[test]
+    fn snapshot_distinguishes_queue_tx_nombuf_from_an_unmeasured_count() {
+        let (a, _b) = link();
+        assert_eq!(client(a).ntcp_counters().unwrap().tx_nombuf, None);
+
+        for count in [0, 17] {
+            let (a, _b) = link();
+            let mut wire = TsoWire::new(a, None);
+            wire.tx_nombuf = count;
+            let group = NtcpConnectionGroup::new(network_config(CLIENT), wire).unwrap();
+            assert_eq!(group.ntcp_counters().unwrap().tx_nombuf, Some(count));
+        }
     }
 
     #[test]
@@ -5778,6 +5805,50 @@ mod tests {
         );
         assert!(tcp["out_segments"] > before["out_segments"], "{before:?} {tcp:?}");
         assert!(tcp["retransmitted_segments"] > before["retransmitted_segments"]);
+    }
+
+    #[test]
+    fn poll_counters_exclude_blocked_tx_without_progress() {
+        let (a, b) = link();
+        let (mut group, allowance) = gated_client(a);
+        allowance.store(0, Ordering::Relaxed);
+        group.set_receive_burst(1);
+        CLOCK_AHEAD.with(|c| c.set(group.last_tick));
+        group.clock = || CLOCK_AHEAD.with(|c| c.replace(c.get() + 1));
+        let poll = |group: &mut NtcpConnectionGroup<GatedWire>| {
+            group.poll(Duration::ZERO, &mut Vec::new()).unwrap();
+            (group.polls, group.empty_polls, group.empty_poll_ns)
+        };
+
+        // An ICMP Echo Request fills the receive budget (more_work), and
+        // the backend refuses its reply.
+        let mut packet = [0u8; 28];
+        packet[..12].copy_from_slice(&[0x45, 0, 0, 28, 0, 1, 0, 0, 64, 1, 0, 0]);
+        packet[12..16].copy_from_slice(&SERVER.parse::<std::net::Ipv4Addr>().unwrap().octets());
+        packet[16..20].copy_from_slice(&CLIENT.parse::<std::net::Ipv4Addr>().unwrap().octets());
+        let header = checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&header);
+        packet[20] = 8;
+        let icmp = checksum(&packet[20..]);
+        packet[22..24].copy_from_slice(&icmp);
+        b.0.send(&packet).unwrap();
+        assert_eq!(poll(&mut group), (1, 0, 0));
+        assert_eq!(group.network.stack_counters().received, 1);
+        assert!(group.tx_blocked);
+
+        // Only the queued reply remains. The same retry in poll is busy.
+        let (r, more_events) = group.service().unwrap();
+        assert!(r.tx_blocked && !r.more_work && !r.events_pending && !more_events);
+        assert_eq!((r.received, r.transmitted, r.discarded, r.reclaimed), (0, 0, 0, 0));
+        assert_eq!(poll(&mut group), (2, 0, 0));
+        assert!(group.tx_blocked);
+
+        // Sending the reply is progress. Only the following pass is empty,
+        // two clock ticks from poll entry to the end of the pass.
+        allowance.store(1, Ordering::Relaxed);
+        assert_eq!(poll(&mut group), (3, 0, 0));
+        assert_eq!(group.network.stack_counters().transmitted, 1);
+        assert_eq!(poll(&mut group), (4, 1, 2));
     }
 
     #[test]

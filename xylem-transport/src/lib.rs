@@ -344,6 +344,9 @@ pub struct NtcpCounters {
     pub tx_fast_writes: u64,
     /// Fast DATA segments accepted by the backend for staging.
     pub tx_fast_wire_packets: u64,
+    /// Cumulative TX mbuf exhaustion events on this queue for DPDK. Native
+    /// mlx5 can also count a full TX ring. `None` if the backend has no count.
+    pub tx_nombuf: Option<u64>,
     pub rx_fallbacks: std::collections::BTreeMap<&'static str, u64>,
     pub tx_fallbacks: std::collections::BTreeMap<&'static str, u64>,
     pub native_fallbacks: std::collections::BTreeMap<&'static str, u64>,
@@ -366,9 +369,9 @@ pub struct NtcpCounters {
     /// count. The handshakes of reconnects and the closes before them are
     /// `poll`'s work.
     pub polls: u64,
-    /// Of those, the passes that found nothing to do: the drive received,
-    /// transmitted, discarded and reclaimed no packet and left no work or
-    /// events pending, and no connection was ready
+    /// Of those, the passes in which the drive received, transmitted,
+    /// discarded and reclaimed no packet, reported no blocked TX and left
+    /// no work or events pending, and no connection was ready
     pub empty_polls: u64,
     /// Cumulative nanoseconds of the empty passes, each from the previous
     /// clock reading in the same `poll` call (its entry, for the first pass)

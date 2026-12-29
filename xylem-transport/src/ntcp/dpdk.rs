@@ -415,6 +415,10 @@ impl NtcpBackend for HostedQueue {
         None
     }
 
+    fn queue_tx_nombuf(&self) -> Option<u64> {
+        Some(HostedQueue::tx_nombuf(self))
+    }
+
     fn nic_tx_packets(&self) -> Option<(u16, io::Result<u64>)> {
         let port = self.port_id();
         vport_tx_sample(self.queue(), port, |packets| {
