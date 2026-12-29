@@ -73,6 +73,152 @@ fn pin_to_core(core_id: usize) -> anyhow::Result<()> {
     }
 }
 
+/// Run the scan controller off the pinned workers' CPUs when Linux leaves spares.
+/// Spawn the workers' supervisor first so it inherits the full affinity mask.
+pub fn with_scan_controller_affinity<T>(
+    thread_ids: &[usize],
+    pinning: &CpuPinning,
+    scan: impl FnOnce() -> T,
+) -> T {
+    #[cfg(target_os = "linux")]
+    let _restore = controller::narrow(thread_ids, pinning).unwrap_or_else(|e| {
+        tracing::warn!("Cannot narrow the scan controller's CPU affinity: {e}");
+        None
+    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = (thread_ids, pinning);
+    scan()
+}
+
+#[cfg(target_os = "linux")]
+mod controller {
+    use super::{target_core_id, CpuPinning};
+    use std::{io, marker::PhantomData};
+
+    // Only the thread that changed its affinity can restore it.
+    pub(super) struct Restore(libc::cpu_set_t, PhantomData<*mut ()>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Err(e) = set_affinity(&self.0) {
+                tracing::warn!("Cannot restore the scan controller's CPU affinity: {e}");
+            }
+        }
+    }
+
+    fn set_affinity(mask: &libc::cpu_set_t) -> io::Result<()> {
+        // SAFETY: the kernel reads one initialized mask, and 0 selects this thread.
+        if unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), mask) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn spare_mask(
+        original: &libc::cpu_set_t,
+        thread_ids: &[usize],
+        pinning: &CpuPinning,
+    ) -> anyhow::Result<Option<libc::cpu_set_t>> {
+        let mut spare = *original;
+        for &id in thread_ids {
+            let Some(cpu) = target_core_id(id, pinning)? else {
+                continue;
+            };
+            if cpu < libc::CPU_SETSIZE as usize {
+                // SAFETY: the target is within the mask, even if unavailable.
+                unsafe { libc::CPU_CLR(cpu, &mut spare) };
+            }
+        }
+        // SAFETY: both masks are initialized.
+        let changed = unsafe { libc::CPU_COUNT(&spare) > 0 && !libc::CPU_EQUAL(&spare, original) };
+        Ok(changed.then_some(spare))
+    }
+
+    pub(super) fn narrow(
+        thread_ids: &[usize],
+        pinning: &CpuPinning,
+    ) -> anyhow::Result<Option<Restore>> {
+        if thread_ids.is_empty() || *pinning == CpuPinning::None {
+            return Ok(None);
+        }
+        // SAFETY: zero is an empty cpu_set_t. The kernel writes at most one mask.
+        let mut original = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut original) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let Some(spare) = spare_mask(&original, thread_ids, pinning)? else {
+            return Ok(None);
+        };
+        set_affinity(&spare)?;
+        Ok(Some(Restore(original, PhantomData)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::threading::affinity::{get_available_core_ids, with_scan_controller_affinity};
+
+        fn mask(cpus: &[usize]) -> libc::cpu_set_t {
+            // SAFETY: zero is an empty cpu_set_t and each index is checked.
+            let mut set = unsafe { std::mem::zeroed() };
+            for &cpu in cpus {
+                assert!(cpu < libc::CPU_SETSIZE as usize);
+                unsafe { libc::CPU_SET(cpu, &mut set) };
+            }
+            set
+        }
+
+        #[test]
+        fn scan_controller_keeps_all_spare_cpus() {
+            let original = mask(&[2, 7, 10, 19]);
+            let spare = spare_mask(&original, &[0, 3, 5], &CpuPinning::Offset(7)).unwrap().unwrap();
+            // SAFETY: both masks are initialized.
+            assert!(unsafe { libc::CPU_EQUAL(&spare, &mask(&[2, 19])) });
+        }
+
+        #[test]
+        fn scan_controller_skips_empty_or_unchanged_masks() {
+            let original = mask(&[2, 7]);
+            for ids in [&[][..], &[2, 7], &[3, usize::MAX]] {
+                assert!(spare_mask(&original, ids, &CpuPinning::Auto).unwrap().is_none());
+            }
+            assert!(spare_mask(&original, &[2], &CpuPinning::None).unwrap().is_none());
+            assert!(spare_mask(&mask(&[]), &[2], &CpuPinning::Auto).unwrap().is_none());
+            let overflow = &[1, usize::MAX];
+            let pinning = CpuPinning::Offset(1);
+            assert!(spare_mask(&original, overflow, &pinning).is_err());
+            let before = get_available_core_ids().unwrap();
+            let during = with_scan_controller_affinity(overflow, &pinning, get_available_core_ids);
+            assert_eq!(during.unwrap(), before);
+        }
+
+        #[test]
+        fn scan_controller_preserves_worker_mask_and_restores_its_own() {
+            let before = get_available_core_ids().unwrap();
+            let ids = &before[..1];
+            let (start, wait) = std::sync::mpsc::channel();
+            let supervisor = std::thread::spawn(move || {
+                wait.recv().unwrap();
+                get_available_core_ids().unwrap()
+            });
+            let result = with_scan_controller_affinity(ids, &CpuPinning::Auto, || {
+                start.send(()).unwrap();
+                assert_eq!(supervisor.join().unwrap(), before);
+                let expected = if before.len() > 1 { &before[1..] } else { ids };
+                assert_eq!(get_available_core_ids().unwrap(), expected);
+                Err::<(), _>("scan failed")
+            });
+            assert_eq!(result, Err("scan failed"));
+            assert_eq!(get_available_core_ids().unwrap(), before);
+            let panic = std::panic::catch_unwind(|| {
+                with_scan_controller_affinity(ids, &CpuPinning::Auto, || panic!("scan"));
+            });
+            assert!(panic.is_err());
+            assert_eq!(get_available_core_ids().unwrap(), before);
+        }
+    }
+}
+
 /// A thread's NUMA memory policy, as the kernel reports it
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryPolicy {

@@ -14,6 +14,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use xylem_cli::multi_protocol::MultiProtocol;
 use xylem_cli::scan::{Block, Look, Search};
 use xylem_core::stats::{SamplingPolicy, TupleStatsCollector};
+use xylem_core::threading::affinity::with_scan_controller_affinity;
 use xylem_core::threading::worker::{unix_time_us, ScanBucket, SCAN_STOP};
 use xylem_core::threading::{
     CpuPinning, FailureSource, IdleHoldBarrier, LostConnections, MeasurementHook, StartTicket,
@@ -1433,9 +1434,13 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     let run = move || runtime.run_workers_with_preparation(warmup_reservation, build_worker);
     let run_result = if let Some((rate, plan, rx)) = scan {
         std::thread::scope(|scope| {
+            // The supervisor and its workers inherit the full CPU mask.
             let workers = scope.spawn(run);
-            scan_result = Some(run_scan(&mut config, rate, plan, thread_ids.len(), &accounts, rx));
-            workers.join().unwrap()
+            with_scan_controller_affinity(&thread_ids, &cpu_pinning, || {
+                scan_result =
+                    Some(run_scan(&mut config, rate, plan, thread_ids.len(), &accounts, rx));
+                workers.join().unwrap()
+            })
         })
     } else {
         run()
