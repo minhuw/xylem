@@ -283,10 +283,18 @@ At the default `info` log level, each worker's first serviced poll logs a baseli
 | `received`, `transmitted` | Backend input and output frames, including control traffic. Output counts each segment of a transmit aggregate. |
 | `out_segments` | TCP segments accepted for transmit carrying no retransmitted sequence space, including pure ACKs. |
 | `timeouts` | Retransmission timer expirations, including handshakes and repeated backoffs. |
+| `reno_failures` | On connections without SACK, timeouts outside recovery after a duplicate ACK for the oldest unacknowledged byte. |
+| `sack_failures` | Timeouts outside recovery with a usable SACK block above the oldest unacknowledged byte. |
+| `reno_recovery_failures`, `sack_recovery_failures` | Timeouts during NewReno fast recovery and SACK-based recovery (including RACK), respectively. |
+| `loss_failures` | Timeouts while still recovering from an earlier timeout, even after a partial ACK. |
 | `retransmitted_segments`, `timeout_retransmitted_segments` | TCP segments accepted for transmit that carry retransmitted sequence space, and the subset sent during timeout recovery. |
 | `loss_probes`, `loss_probe_recoveries` | Tail loss probes sent, and ACKs showing that a retransmitting probe repaired a loss. |
 | `sack_recoveries`, `reno_recoveries` | Entries into SACK-based recovery (RFC 6675 or RACK) and NewReno fast recovery, respectively. |
 | `dsack_received` | ACKs carrying a D-SACK, including out-of-order D-SACKs. |
+
+Each expiry in `timeouts` counts in at most one of the five `*_failures` counters, however many segments ntcp resends. Their sum can be less than `timeouts`. The difference is unclassified and includes first expiries outside recovery with no usable sign of loss.
+
+While a connection is parked between the fast path and the stack, the first timeout in a row is unclassified and each further one counts in `loss_failures`. On handover the stack keeps the timer backoff and starts counting consecutive timeouts from zero.
 
 For a per-frame retransmission ratio, sum each worker's interval increase in `retransmitted_segments` and divide by the sum of the corresponding increases in `transmitted`, when positive. For a per-request ratio, take the request denominator from the application results for the same window.
 
@@ -306,7 +314,7 @@ Each `ntcp_counters` line also samples TCP fast-path state and cumulative events
 | `rx_fallbacks`, `tx_fallbacks` | Core events keyed by upstream reason name in JSON. Log fields use `rx_fallback_` or `tx_fallback_` followed by that name. TX reasons can include attempts to emit a pure ACK. |
 | `native_fallbacks` | The native counters `rx_native_non_fast`, `rx_slot_fallback`, `tx_payload_too_large`, `tx_egress_not_ready`, `tx_slow_queue_busy`, `tx_ring_would_block`, and `tx_retx_ring_full`. The log uses each name directly. `rx_native_non_fast` includes unclassified traffic sent to the slow path, such as ARP, failed packet validation and demux misses for cold connections or handshakes. The native `tx_retx_ring_full` and core `tx_fallbacks.retx_ring_full` count the same ring fallback event. Adding them counts it twice. Other writes can go directly to the ordinary path without recording a reason. |
 | `drops` | Packets the worker's network discarded during the window, keyed by ntcp drop reason (`FAST_PATH_SYNC_PENDING`, `TCP_OLD_DATA`, ...). Only reasons that counted any are listed, so the field is absent when nothing was discarded. These are the stack's own counts, which the window edges read without querying the device. The `discarded N packets` warning at teardown names the same reasons, counted over the worker's whole run. |
-| `tcp` | The window's increase in each [TCP recovery counter](#tcp-recovery-counters) except `received` and `transmitted`, keyed by its log name: `out_segments`, `retransmitted_segments`, `timeout_retransmitted_segments`, `timeouts`, `loss_probes`, `loss_probe_recoveries`, `sack_recoveries`, `reno_recoveries` and `dsack_received`, including zeroes. The window edges read them with `drops`, from the stack's own counts. Reports from earlier releases omit the object. |
+| `tcp` | The window's increase in each [TCP recovery counter](#tcp-recovery-counters) except `received` and `transmitted`, keyed by its log name, including zeroes. The window edges read them with `drops`, from the stack's own counts. Older reports may omit the five `*_failures` counters or the whole object. |
 | `tcp_segmentation` | JSON only, and only with [TSO](#tcp-segmentation-offload): the window's `aggregates`, the TCP segments longer than one frame that the device took to split, and `refused`, those it refused, whose data went out in single frames, including zeroes. |
 | `polls`, `empty_polls`, `empty_poll_ns` | JSON only. Polls of the stack during the window, those that found nothing to do, and the time spent in those. They show whether a spinning worker was saturated; see [worker threads](../output-formats.md#worker-threads) for what each covers. The `polls=` and `empty_polls=` logged at teardown count the worker's whole run. |
 | `max_drive_gap_ns`, `max_drive_gap_time_secs`, `max_rx_backlog`, `max_rx_backlog_time_secs`, `max_rx_backlog_ns` | JSON only. The longest time between two looks at the receive queue during the window, and the most frames received in a row of full drives, each with when it began. They tell a thread that came late from a burst of frames; see [worker threads](../output-formats.md#worker-threads) for what each covers. |

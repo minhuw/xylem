@@ -1981,9 +1981,14 @@ mod ntcp_window_tests {
             drops: [("FAST_PATH_SYNC_PENDING", 1), ("TCP_OLD_DATA", 4)].into(),
             tcp: [
                 ("out_segments", 900),
-                ("retransmitted_segments", 20),
-                ("timeout_retransmitted_segments", 6),
-                ("timeouts", 5),
+                ("retransmitted_segments", 30),
+                ("timeout_retransmitted_segments", 17),
+                ("timeouts", 16),
+                ("reno_failures", 3),
+                ("sack_failures", 5),
+                ("reno_recovery_failures", 1),
+                ("sack_recovery_failures", 2),
+                ("loss_failures", 4),
                 ("loss_probes", 4),
                 ("loss_probe_recoveries", 3),
                 ("sack_recoveries", 2),
@@ -2023,12 +2028,17 @@ mod ntcp_window_tests {
             drops: [("FAST_PATH_SYNC_PENDING", 3), ("TCP_OLD_DATA", 4)].into(),
             tcp: [
                 ("out_segments", 1000),
-                ("retransmitted_segments", 29),
-                ("timeout_retransmitted_segments", 9),
-                ("timeouts", 7),
+                ("retransmitted_segments", 59),
+                ("timeout_retransmitted_segments", 36),
+                ("timeouts", 34),
+                ("reno_failures", 7),
+                ("sack_failures", 8),
+                ("reno_recovery_failures", 2),
+                ("sack_recovery_failures", 4),
+                ("loss_failures", 9),
                 ("loss_probes", 8),
                 ("loss_probe_recoveries", 5),
-                ("sack_recoveries", 3),
+                ("sack_recoveries", 4),
                 ("reno_recoveries", 2),
                 ("dsack_received", 7),
             ]
@@ -2043,10 +2053,12 @@ mod ntcp_window_tests {
             retained_receive_packets: 256,
             dpdk_port_tx: Some((3, Some(412))),
         };
-        let report = NtcpWindow::from((start(), end));
+        let mut worker = WorkerThread::new(3, xylem_core::threading::MemoryPolicy::none());
+        worker.ntcp_counters = Some(NtcpWindow::from((start(), end)));
+        let report = worker.ntcp_counters.as_ref().unwrap();
         assert!(report.fast_path_supported_start && report.fast_path_supported_end);
         assert!(report.fast_path_active_start && !report.fast_path_active_end);
-        let json = serde_json::to_value(&report).unwrap();
+        let json = &serde_json::to_value(&worker).unwrap()["ntcp_counters"];
         assert_eq!(json["active_flows_start"], 3);
         assert_eq!(json["active_flows_end"], 0);
         assert_eq!(json["sync_pending_flows_start"], 2);
@@ -2074,19 +2086,25 @@ mod ntcp_window_tests {
             json["tcp"],
             serde_json::json!({
                 "out_segments": 100,
-                "retransmitted_segments": 9,
-                "timeout_retransmitted_segments": 3,
-                "timeouts": 2,
+                "retransmitted_segments": 29,
+                "timeout_retransmitted_segments": 19,
+                // Three of the 18 expiries had no timeout category.
+                "timeouts": 18,
+                "reno_failures": 4,
+                "sack_failures": 3,
+                "reno_recovery_failures": 1,
+                "sack_recovery_failures": 2,
+                "loss_failures": 5,
                 "loss_probes": 4,
                 "loss_probe_recoveries": 2,
-                "sack_recoveries": 1,
+                "sack_recoveries": 2,
                 "reno_recoveries": 1,
                 "dsack_received": 0
             })
         );
         let idle = serde_json::to_value(NtcpWindow::from((start(), start()))).unwrap();
         assert!(idle.get("drops").is_none(), "{idle}");
-        assert_eq!(idle["tcp"].as_object().unwrap().len(), 9, "{idle}");
+        assert_eq!(idle["tcp"].as_object().unwrap().len(), 14, "{idle}");
         assert!(idle["tcp"].as_object().unwrap().values().all(|n| n == 0), "{idle}");
         assert_eq!(idle["tx_fast_write_fraction"], JsonValue::Null);
         assert_eq!(idle["dpdk_port_tx_packets"], 0);

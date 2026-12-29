@@ -1372,18 +1372,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             ]
             .into(),
             drops: stack.drops.iter().map(|(reason, count)| (reason.name(), count)).collect(),
-            tcp: [
-                ("out_segments", stack.out_segments),
-                ("retransmitted_segments", stack.retransmitted_segments),
-                ("timeout_retransmitted_segments", stack.timeout_retransmitted_segments),
-                ("timeouts", stack.timeouts),
-                ("loss_probes", stack.loss_probes),
-                ("loss_probe_recoveries", stack.loss_probe_recoveries),
-                ("sack_recoveries", stack.sack_recoveries),
-                ("reno_recoveries", stack.reno_recoveries),
-                ("dsack_received", stack.dsack_received),
-            ]
-            .into(),
+            tcp: tcp_counts(&stack).into(),
             tcp_segmentation: match self.network.backend().tcp_segmentation_capabilities() {
                 Some(_) => {
                     [("aggregates", stack.segmented), ("refused", stack.segmentation_refused)]
@@ -1415,24 +1404,16 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         };
         let mut line = format!(
             "ntcp_counters epoch_ms={epoch_ms} monotonic_ns={} thread={:?} local_ip={} \
-             received={} transmitted={} out_segments={} timeouts={} retransmitted_segments={} \
-             timeout_retransmitted_segments={} loss_probes={} loss_probe_recoveries={} \
-             sack_recoveries={} reno_recoveries={} dsack_received={}",
+             received={} transmitted={}",
             self.last_tick,
             std::thread::current().id(),
             self.network.config().local_address,
             c.received,
             c.transmitted,
-            c.out_segments,
-            c.timeouts,
-            c.retransmitted_segments,
-            c.timeout_retransmitted_segments,
-            c.loss_probes,
-            c.loss_probe_recoveries,
-            c.sack_recoveries,
-            c.reno_recoveries,
-            c.dsack_received,
         );
+        for (name, count) in tcp_counts(&c) {
+            write!(line, " {name}={count}").unwrap();
+        }
         let fast = self.snapshot_counters();
         write!(
             line,
@@ -1836,6 +1817,26 @@ fn buffer_memory(meminfo: &str) -> Result<usize> {
         ))
     })?;
     Ok(usize::try_from(memory).unwrap_or(usize::MAX))
+}
+
+/// Stack counts shared by the window snapshot and the periodic counter line.
+fn tcp_counts(stack: &Counters) -> [(&'static str, u64); 14] {
+    [
+        ("out_segments", stack.out_segments),
+        ("timeouts", stack.timeouts),
+        ("reno_failures", stack.reno_failures),
+        ("sack_failures", stack.sack_failures),
+        ("reno_recovery_failures", stack.reno_recovery_failures),
+        ("sack_recovery_failures", stack.sack_recovery_failures),
+        ("loss_failures", stack.loss_failures),
+        ("retransmitted_segments", stack.retransmitted_segments),
+        ("timeout_retransmitted_segments", stack.timeout_retransmitted_segments),
+        ("loss_probes", stack.loss_probes),
+        ("loss_probe_recoveries", stack.loss_probe_recoveries),
+        ("sack_recoveries", stack.sack_recoveries),
+        ("reno_recoveries", stack.reno_recoveries),
+        ("dsack_received", stack.dsack_received),
+    ]
 }
 
 /// Each drop reason that counted any, with its count: "PKT_TOO_SMALL 2,
@@ -5551,16 +5552,42 @@ mod tests {
     }
 
     #[test]
+    fn tcp_counts_distinguish_timeout_states() {
+        let stack = Counters {
+            timeouts: 18,
+            reno_failures: 1,
+            sack_failures: 2,
+            reno_recovery_failures: 3,
+            sack_recovery_failures: 4,
+            loss_failures: 5,
+            ..Default::default()
+        };
+        let tcp = std::collections::BTreeMap::from(tcp_counts(&stack));
+        assert_eq!(tcp["timeouts"], 18);
+        assert_eq!(tcp["reno_failures"], 1);
+        assert_eq!(tcp["sack_failures"], 2);
+        assert_eq!(tcp["reno_recovery_failures"], 3);
+        assert_eq!(tcp["sack_recovery_failures"], 4);
+        assert_eq!(tcp["loss_failures"], 5);
+    }
+
+    #[test]
     fn idle_network_counter_line_includes_zero_counts() {
         let (a, _b) = link();
         let group = client(a);
         let line = group.poll_counter_line();
+        let snapshot = group.ntcp_counters().unwrap();
+        assert_eq!(snapshot.polls, 0);
+        assert_eq!(snapshot.tcp.len(), 14);
+        assert!(snapshot.tcp.values().all(|&count| count == 0));
         let (epoch_ms, fields) =
             line.strip_prefix("ntcp_counters epoch_ms=").unwrap().split_once(' ').unwrap();
         assert!(epoch_ms.parse::<i128>().is_ok());
         let expected = format!(
             "monotonic_ns={} thread={:?} local_ip={CLIENT} received=0 transmitted=0 out_segments=0 \
-             timeouts=0 retransmitted_segments=0 timeout_retransmitted_segments=0 loss_probes=0 \
+             timeouts=0 reno_failures=0 sack_failures=0 reno_recovery_failures=0 \
+             sack_recovery_failures=0 loss_failures=0 retransmitted_segments=0 \
+             timeout_retransmitted_segments=0 loss_probes=0 \
              loss_probe_recoveries=0 sack_recoveries=0 reno_recoveries=0 dsack_received=0",
             group.last_tick,
             std::thread::current().id(),
@@ -5736,6 +5763,11 @@ mod tests {
                 ("retransmitted_segments", stack.retransmitted_segments),
                 ("timeout_retransmitted_segments", stack.timeout_retransmitted_segments),
                 ("timeouts", stack.timeouts),
+                ("reno_failures", stack.reno_failures),
+                ("sack_failures", stack.sack_failures),
+                ("reno_recovery_failures", stack.reno_recovery_failures),
+                ("sack_recovery_failures", stack.sack_recovery_failures),
+                ("loss_failures", stack.loss_failures),
                 ("loss_probes", stack.loss_probes),
                 ("loss_probe_recoveries", stack.loss_probe_recoveries),
                 ("sack_recoveries", stack.sack_recoveries),
