@@ -59,9 +59,13 @@ The first match across all groups and threads gives the [outcome](./output-forma
 2. **invalid** — any `requests.misses` gives `GETs found nothing`, with the total across groups as `observed` and zero as `limit`.
    Next, xylem checks whether a thread spent less than `min_idle_ratio` (0.05) of the window in empty polls where measured, or more than `max_cpu_wait_ratio` (0.01) waiting for a CPU. On ntcp’s TUN backend empty poll time says nothing about saturation. Set `min_idle_ratio = 0` to disable that check. If the profile sets a value above 0, a run without this measurement (kernel transports) is invalid too, `client idle time not measured`.
 3. **invalid** — an open loop expecting replies has fewer than three sampled buckets (`backlog not measured`) or its smallest bucket median exceeds `max_request_window_ratio` (0.02) of the window (`window too short`). The 2% default flags long, steady requests before the throughput check can fail because replies in the drain don’t count.
-4. **over** — the whole 95% interval of an open loop's backlog growth lies above `max_backlog_growth`, or a due open-loop send had to wait because its connection was at its cap of pending requests (`cap-blocked sends`; with group dispatch, because every connection was).
+4. **over** — the whole 95% interval of an open loop's backlog growth lies above `max_backlog_growth`, or a due open-loop send had to wait because its connection was at its cap of pending requests (`cap-blocked sends`). With group dispatch, no connection on the shared schedule could take the arrival and at least one was at its cap.
 5. **fault** — requests remained after the drain or expired on UDP.
-6. **failed** — an open-loop group’s share of sends that were both late and write-blocked (`(late_sends - unblocked_late_sends) / sent`) exceeds `validity.max_late_send_ratio`, or the group saw blocked writes and its unsent share exceeds `validity.max_unsent_ratio`. A group expecting replies also fails if it completed less than `min_throughput_ratio` (0.97) of its offered requests in the window.
+6. **failed** — an open-loop group fails for `write-blocked sends` if its share of late, write-blocked sends `(late_sends - unblocked_late_sends + one_way_blocked_late) / (sent + one_way_sent)` exceeds `validity.max_late_send_ratio`.
+   Otherwise it fails for the same reason if `write_blocked_unsent / (sent + one_way_sent + unsent)` exceeds `validity.max_unsent_ratio`. Both checks require a positive denominator. Only the second is skipped when `unsent_capped` is true.
+   [`write_blocked_unsent`](./output-formats.md#request-accounting) includes arrivals due while a write held up the schedule through window end. `cap-blocked sends` take precedence in step 4.
+   `observed` and `limit` give the ratio that failed and its limit. The [validity check](#validity) still counts all `unsent` requests.
+   A group expecting replies also fails if it completed less than `min_throughput_ratio` (0.97) of its offered requests in the window.
 7. **invalid** — an open-loop group’s `unblocked_late_sends / sent` exceeds `max_unblocked_late_ratio` (0.005), or another validity check failed.
 8. **undecided** — the interval's upper end reaches `max_backlog_growth`. A longer run narrows the interval.
 9. **good** — none of the above.
@@ -159,7 +163,8 @@ fields added in later versions:
   `throughput_rps` (also written `throughput`), `throughput_mbps`,
   `requests.sent`, `requests.completed`, `requests.misses`, `requests.errors`,
   `requests.timed_out`, `requests.failed`, `requests.late_responses`,
-  `requests.late_sends`, `requests.unsent`, `latency.sample_count`,
+  `requests.late_sends`, `requests.one_way_sent`, `requests.one_way_blocked_late`,
+  `requests.unsent`, `requests.write_blocked_unsent`, `latency.sample_count`,
   `latency.percentile_sample_count`, `error_latency.sample_count`,
   `error_latency.percentile_sample_count`, `send_lag.sample_count`,
   `latency_breakdown.kernel_split_count`, the `sample_count` of each
@@ -232,10 +237,11 @@ A threshold fails when the run has no value for it, and its `observed` is
   `sample_count` is less than two, even if legacy JSON contains a number;
 - a percentile of either summary when `percentile_sample_count` is missing,
   `null` or zero, even if `sample_count` is positive;
-- a `rate` when nothing was sent;
-- a traffic group that recorded no requests, which is not in the results
-  unless it has [lost](#lost-connections) or [stalled](#stalled-connections)
-  connections.
+- a `rate` when `requests.sent` is zero, even for a group that sent one-way
+  messages.
+- a traffic group absent from the results. A group with only `unsent`
+  arrivals still appears, as does one with [lost](#lost-connections) or
+  [stalled](#stalled-connections) connections.
 
 These rules apply to summary aggregations and full field paths. JSON uses a
 numeric zero placeholder for the mean when no latency was recorded, and for
@@ -263,8 +269,8 @@ that every group kept its connections and used them:
 
 | Check | Observed | Default limit |
 |---|---|---|
-| `unsent` | `unsent / (sent + unsent)`: intended sends that never went out | `max_unsent_ratio = 0.001` |
-| `late_sends` | `late_sends / sent`: sends more than 100 µs behind their intended time | `max_late_send_ratio = 0.01` |
+| `unsent` | `unsent / (sent + one_way_sent + unsent)` — intended sends that never went out | `max_unsent_ratio = 0.001` |
+| `late_sends` | `late_sends / sent` — sends more than 100 µs late among requests expecting a reply | `max_late_send_ratio = 0.01` |
 | `kernel_split` | `kernel_split_count / service_us.sample_count` of the [latency breakdown](./output-formats.md#latency-breakdown): completed requests with a kernel split | must be above 0 (fixed) |
 | `stalled_connections` | connections that stood still when the run ended | 0 (fixed) |
 | `lost_connections` | connections the peer ended after setup | 0 (fixed) |

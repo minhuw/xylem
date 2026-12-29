@@ -2651,6 +2651,58 @@ file = "results/test.json"
     }
 
     #[test]
+    fn scan_allows_depth_two_stream_sends_but_rejects_tcp_reconnects() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for dispatch in ["connection", "group"] {
+            for scan in [
+                "",
+                "scan = { rates = [1000.0] }",
+                "scan = { search_from = 1000.0, accuracy = 0.05 }",
+            ] {
+                let load = |protocol: &str, option: &str| {
+                    let text = format!(
+                        r#"
+{scan}
+experiment = {{ name = "outcome", duration = "48s" }}
+stats = {{ bucket_duration = "1s", include_records = true }}
+outcome = {{ max_backlog_growth = 0.001 }}
+output = {{ format = "json", file = "out.json" }}
+[[traffic_groups]]
+name = "test"
+target = "127.0.0.1:1"
+protocol = "{protocol}"
+threads = [0]
+connections_per_thread = 1
+max_pending_per_connection = 2
+traffic_policy = {{ type = "fixed-rate", rate = 1000.0, dispatch = "{dispatch}" }}
+{option}
+"#
+                    );
+                    std::fs::write(file.path(), text).unwrap();
+                    ProfileConfig::from_file_with_overrides(file.path(), &[])
+                };
+                let stream = load("stream", "protocol_config = { direction = 'send' }").unwrap();
+                assert!(matches!(stream.protocol_configs.as_slice(), [ProtocolConfig::Stream(s)]
+                    if s.direction == xylem_protocols::StreamDirection::Send && s.bytes.is_none()));
+                let group = &stream.traffic_groups[0];
+                assert_eq!(group.max_pending_per_connection, 2);
+                assert_eq!(group.traffic_policy.dispatch().to_string(), dispatch);
+
+                let echo = load("xylem-echo", "max_requests_per_connection = 1");
+                if scan.is_empty() {
+                    let echo = echo.unwrap();
+                    let group = &echo.traffic_groups[0];
+                    assert_eq!(group.max_requests_per_connection, Some(1));
+                    assert_eq!(group.max_pending_per_connection, 2);
+                } else {
+                    let err = echo.unwrap_err().to_string();
+                    assert!(err.contains("persistent tcp"), "{err}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn max_requests_per_connection_and_http_keep_alive_are_validated() {
         // Default is None (persistent connections)
         let config = udp_profile("xylem-echo", "tcp", "").unwrap();

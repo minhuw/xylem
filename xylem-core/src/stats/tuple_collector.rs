@@ -4463,6 +4463,68 @@ mod tests {
     }
 
     #[test]
+    fn write_blocked_unsent_merges_across_workers_and_groups() {
+        use crate::stats::StatsRecorder;
+
+        let mut first = TupleStatsCollector::default();
+        first.record_unsent(0, 0, 5, true);
+        first.record_unsent_with_write_blocked(0, 0, 3, false, 1);
+        first.record_sent(1, Some(Duration::from_millis(2)), true);
+        let mut second = TupleStatsCollector::default();
+        second.set_thread_id(1);
+        second.record_unsent_with_write_blocked(0, 0, 2, false, 2);
+        second.record_unsent_with_write_blocked(1, 1, 4, false, 0);
+        second.record_unsent_with_write_blocked(2, 2, 1, false, 1);
+
+        let merged = TupleStatsCollector::merge(vec![first, second]);
+        let unsent = |c: RequestCounts| (c.unsent, c.write_blocked_unsent, c.unsent_capped);
+        assert_eq!(unsent(merged.request_counts(0)), (10, 3, true));
+        assert_eq!(unsent(merged.request_counts(1)), (4, 0, false));
+        assert_eq!(unsent(merged.request_counts(2)), (1, 1, false));
+        assert_eq!(unsent(merged.request_counts_global()), (15, 4, true));
+    }
+
+    #[test]
+    fn one_way_writes_merge_without_changing_reply_counts_or_send_lags() {
+        use crate::stats::StatsRecorder;
+
+        let late = LATE_SEND_THRESHOLD + Duration::from_nanos(1);
+        let mut first = TupleStatsCollector::default();
+        first.record_one_way_sent(0, 0, LATE_SEND_THRESHOLD, true);
+        first.record_one_way_sent(0, 0, late, false);
+        first.record_one_way_sent(0, 0, late, true);
+        first.record_unsent_with_write_blocked(0, 0, 4, false, 1);
+        let mut second = TupleStatsCollector::default();
+        second.set_thread_id(1);
+        second.record_one_way_sent(0, 0, late, true);
+        second.record_one_way_sent(1, 0, Duration::ZERO, false);
+        second.record_sent(2, None, false);
+        second.record_timed_out(2, 0, 1);
+
+        // A scan replaces the worker's collector for the next load.
+        let merged = TupleStatsCollector::merge(vec![std::mem::take(&mut first), second]);
+        assert_eq!(first.request_counts_global(), RequestCounts::default());
+        let group = merged.request_counts(0);
+        assert_eq!((group.one_way_sent, group.one_way_blocked_late, group.offered()), (4, 2, 8));
+        let global = merged.request_counts_global();
+        assert_eq!(global.offered(), 10);
+        assert_eq!(
+            global,
+            RequestCounts {
+                sent: 1,
+                timed_out: 1,
+                one_way_sent: 5,
+                one_way_blocked_late: 2,
+                unsent: 4,
+                write_blocked_unsent: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(merged.window_requests(), 0);
+        assert_eq!(merged.send_lag_global(), SendLagSummary::default());
+    }
+
+    #[test]
     fn late_sends_and_send_lags_are_counted_per_group_and_merged() {
         let mut first = TupleStatsCollector::default();
         first.record_sent(0, None, false); // closed loop: no lag
@@ -5214,6 +5276,46 @@ mod tests {
     }
 
     #[test]
+    fn capped_write_blocked_unsent_materializes_ordered_counts_before_any_response() {
+        use crate::stats::StatsRecorder;
+
+        let worker = |sent| {
+            let mut c = TupleStatsCollector::new(SamplingPolicy::Unlimited, BUCKET);
+            c.set_keep_records(false);
+            c.register_group_policy(0, SamplingPolicy::Unlimited);
+            assert!(c.use_ordered_samples(0, 0));
+            for _ in 0..sent {
+                c.record_sent(0, None, false);
+            }
+            assert!(c.ordered.is_some());
+            assert!(c.first_record_ns.is_none());
+            c
+        };
+        for reverse in [false, true] {
+            let mut blocked = worker(3);
+            blocked.record_unsent_with_write_blocked(0, 0, 4, true, 3);
+            assert!(blocked.ordered.is_none());
+            assert!(blocked.group_totals.is_empty());
+            assert!(blocked.global_total.is_none());
+            blocked.record_unsent_with_write_blocked(0, 0, 2, false, 1);
+            let mut workers = vec![worker(5), blocked];
+            if reverse {
+                workers.reverse();
+            }
+            let merged = TupleStatsCollector::merge(workers);
+            let expected = RequestCounts {
+                sent: 8,
+                unsent: 6,
+                write_blocked_unsent: 4,
+                unsent_capped: true,
+                ..Default::default()
+            };
+            assert_eq!(merged.request_counts(0), expected);
+            assert_eq!(merged.request_counts_global(), expected);
+        }
+    }
+
+    #[test]
     fn ordered_chunks_and_mixed_merges_preserve_chronology() {
         let worker = |group, limit| {
             let mut c = TupleStatsCollector::new(SamplingPolicy::Unlimited, BUCKET);
@@ -5271,7 +5373,7 @@ mod tests {
             host_stack: Duration::from_nanos(10),
             user_round_trip: Duration::from_nanos(111),
         };
-        for event in 0..12 {
+        for event in 0..14 {
             let run = |ordered| {
                 let mut c = TupleStatsCollector::new(SamplingPolicy::Unlimited, BUCKET);
                 c.set_keep_records(false);
@@ -5312,6 +5414,8 @@ mod tests {
                     9 => c.record_error_reply(0, 3, "ERR", user.service),
                     10 => c.record_timed_out(0, 3, 1),
                     11 => c.record_rx_bytes(0, 3, 5),
+                    12 => c.record_unsent_with_write_blocked(0, 3, 2, false, 1),
+                    13 => c.record_one_way_sent(0, 3, Duration::from_millis(1), true),
                     _ => unreachable!(),
                 }
                 assert!(c.ordered.is_none());

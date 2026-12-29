@@ -176,6 +176,11 @@ pub trait StatsRecorder: Send {
     /// intended time (`None` for a closed loop) and whether its write was blocked
     fn record_sent(&mut self, _group: usize, _id: usize, _lag: Option<Duration>, _blocked: bool) {}
 
+    /// Record an open-loop one-way write completed during measurement, with
+    /// its lag behind the intended send time and whether the write blocked.
+    /// Existing recorders ignore these writes.
+    fn record_one_way_sent(&mut self, _group: usize, _id: usize, _lag: Duration, _blocked: bool) {}
+
     /// Record a completed lookup that found none of its keys
     fn record_miss(&mut self, _group_id: usize) {}
 
@@ -198,6 +203,22 @@ pub trait StatsRecorder: Send {
         _count: u64,
         _capped: bool,
     ) {
+    }
+
+    /// Record `count` unsent requests as in [`Self::record_unsent`], including
+    /// the `write_blocked` subset defined by [`RequestCounts::write_blocked_unsent`].
+    /// If `capped`, both counts cover only the arrivals counted before the cap.
+    /// The default forwards the total and cap flag to existing recorders.
+    fn record_unsent_with_write_blocked(
+        &mut self,
+        group_id: usize,
+        connection_id: usize,
+        count: u64,
+        capped: bool,
+        write_blocked: u64,
+    ) {
+        debug_assert!(write_blocked <= count);
+        self.record_unsent(group_id, connection_id, count, capped);
     }
 }
 
@@ -320,6 +341,12 @@ impl StatsRecorder for TupleStatsCollector {
         TupleStatsCollector::record_sent(self, group, lag, blocked);
     }
 
+    fn record_one_way_sent(&mut self, group: usize, _id: usize, lag: Duration, blocked: bool) {
+        let counts = self.request_counts_mut(group);
+        counts.one_way_sent += 1;
+        counts.one_way_blocked_late += u64::from(blocked && lag > LATE_SEND_THRESHOLD);
+    }
+
     fn record_miss(&mut self, group_id: usize) {
         TupleStatsCollector::record_miss(self, group_id);
     }
@@ -336,9 +363,22 @@ impl StatsRecorder for TupleStatsCollector {
         self.request_counts_mut(group_id).failed += count;
     }
 
-    fn record_unsent(&mut self, group_id: usize, _connection_id: usize, count: u64, capped: bool) {
+    fn record_unsent(&mut self, group_id: usize, connection_id: usize, count: u64, capped: bool) {
+        self.record_unsent_with_write_blocked(group_id, connection_id, count, capped, 0);
+    }
+
+    fn record_unsent_with_write_blocked(
+        &mut self,
+        group_id: usize,
+        _connection_id: usize,
+        count: u64,
+        capped: bool,
+        write_blocked: u64,
+    ) {
+        debug_assert!(write_blocked <= count);
         let counts = self.request_counts_mut(group_id);
         counts.unsent += count;
+        counts.write_blocked_unsent += write_blocked;
         counts.unsent_capped |= capped;
     }
 }
@@ -390,4 +430,68 @@ pub struct AggregatedStats {
     /// Requests completed inside the measurement window, which throughput
     /// counts. Requests completed during the drain are excluded.
     pub total_requests: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct ExistingRecorder {
+        sent: u64,
+        unsent: Vec<(usize, usize, u64, bool)>,
+    }
+
+    impl StatsRecorder for ExistingRecorder {
+        fn record_latency(&mut self, _: usize, _: usize, _: Duration) {}
+        fn record_response_at(
+            &mut self,
+            _: usize,
+            _: usize,
+            _: Option<u8>,
+            _: usize,
+            _: Duration,
+            _: &LatencyBreakdown,
+            _: ReceivedAt,
+        ) {
+        }
+        fn record_tx_bytes(&mut self, _: usize, _: usize, _: usize) {}
+        fn record_rx_bytes(&mut self, _: usize, _: usize, _: usize) {}
+        fn record_sent(&mut self, _: usize, _: usize, _: Option<Duration>, _: bool) {
+            self.sent += 1;
+        }
+        fn record_unsent(&mut self, group: usize, id: usize, count: u64, capped: bool) {
+            self.unsent.push((group, id, count, capped));
+        }
+    }
+
+    #[test]
+    fn existing_recorders_ignore_one_way_writes() {
+        let mut recorder = ExistingRecorder::default();
+        recorder.record_one_way_sent(2, 5, Duration::from_millis(1), true);
+        assert_eq!(recorder.sent, 0);
+        assert!(recorder.unsent.is_empty());
+    }
+
+    #[test]
+    fn existing_recorders_keep_unsent_counts_and_cap_flags() {
+        let mut recorder = ExistingRecorder::default();
+        recorder.record_unsent_with_write_blocked(2, 5, 4, false, 3);
+        recorder.record_unsent_with_write_blocked(3, 7, 2, true, 1);
+        assert_eq!(recorder.unsent, [(2, 5, 4, false), (3, 7, 2, true)]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "write_blocked <= count")]
+    fn default_recorder_rejects_more_write_blocked_than_unsent() {
+        ExistingRecorder::default().record_unsent_with_write_blocked(0, 0, 1, false, 2);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "write_blocked <= count")]
+    fn collector_rejects_more_write_blocked_than_unsent_even_when_capped() {
+        TupleStatsCollector::default().record_unsent_with_write_blocked(0, 0, 1, true, 2);
+    }
 }

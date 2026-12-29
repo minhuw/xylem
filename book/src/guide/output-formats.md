@@ -145,7 +145,7 @@ traffic group runs on ntcp.
 Each `requests` object in JSON (global and per group) counts measurement
 requests; warmup requests are excluded:
 
-- `sent`: requests sent.
+- `sent`: requests sent that expect a reply.
 - `completed`: requests whose response arrived, in the window or the drain,
   successful or an [error reply](#error-replies). `completed - errors` equals
   the latency `sample_count` unless the sampling policy is `none` or a
@@ -170,13 +170,18 @@ requests; warmup requests are excluded:
   whose protocol reports that as an error reply (HTTP's
   [`ShortBody`](protocols/http.md#verification-errors-and-run-verdict)), counts
   in `completed` and `errors` instead.
-- `late_sends`: requests whose send lag exceeded 100 µs.
+- `late_sends` counts requests in `sent` whose send lag exceeded 100 µs.
 - `unblocked_late_sends`: late sends whose own write was never blocked, so the
   sender itself was late.
+- `one_way_sent` counts open-loop one-way messages, such as `stream` chunks,
+  written in full during the measurement window. They add no `send_lag`
+  samples.
+- `one_way_blocked_late` counts those `one_way_sent` messages whose write
+  blocked and whose send lag exceeded 100 µs.
 - `unsent`: sends a rate-driven schedule intended before the end of the
   measurement window that never went out, because the sender could not keep
-  up. Counting walks each connection's schedule from its next intended time to
-  the end of the window, at most 10,000,000 requests per connection; Poisson
+  up. Counting walks each schedule from its next intended time to window
+  end, at most 10,000,000 arrivals per connection or shared schedule. Poisson
   schedules are sampled forward with the policy's own generator. Connections
   that failed keep counting their schedule. A connection's schedule starts
   once it can send after setup, so a connection still setting up at the end
@@ -190,16 +195,41 @@ requests; warmup requests are excluded:
   requests that were queued but not yet written in full when the drain ended
   or their connection failed: the socket took no more bytes, or took them too
   slowly. One that is written in full during the drain counts as sent, like
-  any request under way at the end of the window. One-way messages, as
-  `stream` groups send them, are in no request count.
-- `unsent_capped`: whether that walk stopped at its cap on some connection, so
-  `unsent` is a lower bound.
+  any request under way at the end of the window.
 
-Under [group dispatch](../reference/schema.md#group-dispatch) a thread's
-connections share one schedule: an arrival that waits for an idle connection
-counts in `late_sends`, and `unsent` counts the thread's schedule, not each
-connection's. Each entry of `traffic_groups` reports its mode in `dispatch`:
-`"connection"` or `"group"`.
+  A one-way message due but not written in full by window end counts in
+  `unsent`. Closed-loop one-way messages are excluded from request counts.
+- `write_blocked_unsent` counts the `unsent` requests held back by transport
+  writes. It includes queued requests marked write-blocked and abandoned on
+  connection close, at window end (open loop) or at drain end (closed loop).
+
+  A blocked one-way write or the last write before reconnect
+  (`max_requests_per_connection`) can prevent the next send even below
+  `max_pending_per_connection`. If it still does at window end, arrivals
+  left on the schedule count from the time the write began holding it up.
+  If the pipeline was full, that interval starts when a reply or timeout
+  frees a slot. An arrival that waited for a slot stays in `cap_blocked_sends`
+  even if its write later blocks. That write can still appear in the thread's
+  `write_blocked_sends`, but the arrival is excluded from `write_blocked_unsent`.
+
+  With [group dispatch](../reference/schema.md#group-dispatch), the interval
+  starts when the last connection sharing the schedule becomes blocked this
+  way below its cap. If a write from timed `experiment.warmup` holds the
+  schedule into measurement, arrivals still unsent at cutoff count if they
+  fell due during that wait, even if the write later finished. The wait
+  excludes the instant of release. The warmup write itself, protocol warmup,
+  arrivals already overdue when blocking began, recovered measured writes
+  and reply waits are excluded.
+- `unsent_capped` means the walk stopped at its cap on a connection or shared
+  schedule. Both `unsent` and `write_blocked_unsent` are then lower bounds.
+
+Older JSON omits `one_way_sent`, `one_way_blocked_late` and
+`write_blocked_unsent`. Missing counts read back as zero.
+
+With group dispatch, a group's connections on each thread share one schedule.
+`unsent` counts that schedule once. Send lag includes the wait for an idle
+connection. Each entry of `traffic_groups` reports `"connection"` or `"group"`
+in `dispatch`.
 
 A group with a [warm-up ramp](../reference/schema.md#warm-up-ramp) also has
 `warmup_ramp`, with the ramp's `start_rate` in requests per second and its
@@ -542,16 +572,19 @@ On a NIC that does not measure `rx_missed`, `nic_rx_drops` reads:
     occurred; omitted if the wall clock was unavailable or invalid.
   - `late_sends_per_sec`: count of late sends (`lag > 100 µs`) in each
     1-second bucket from the start of the measurement window.
-- `cap_blocked_sends`: count of open-loop arrivals during the measurement
-  window (including unsent arrivals at window end) that found no connection
-  with a free pipeline slot (`pending_count == max_pending_per_connection`)
-  when due; `0` for closed-loop threads and for late sends caused by client
-  stalls while slots were available.
+- `cap_blocked_sends` counts open-loop arrivals, including unsent ones, that
+  waited for a slot at `max_pending_per_connection`. With group dispatch,
+  no connection on the shared schedule could take the arrival and at least
+  one was at its cap. The wait ends when a connection can take an arrival
+  or the last full pipeline frees a slot. Closed-loop threads report `0`.
 - `write_blocked_sends`: count of measured requests during the measurement
   window (including unsent queued requests abandoned at window end, or for a
   closed loop at the end of the drain) that hit transport write backpressure
   (`WouldBlock` or a partial write leaving bytes queued waiting for the
-  connection to become writable).
+  connection to become writable). This diagnostic spans the thread's groups
+  and includes blocked requests and one-way messages successfully sent.
+  It excludes arrivals never queued and requests abandoned on peer close,
+  so it cannot supply a group's `requests.write_blocked_unsent`.
 - `max_pending_depth`: highest `pending_count` observed on any connection of
   this thread during the measurement window.
 - `nic_rx_drops` (optional): the client NIC's receive drops over the
@@ -781,10 +814,10 @@ An entry of `traffic_groups` whose peer ended any of its connections after
 setup has `lost_connections`: how many, and their distinct errors, the first 8,
 each with the connections it ended (see
 [lost connections](./thresholds.md#lost-connections)). The field is absent
-when the group lost none. A group that recorded no request in the window is
-left out of `traffic_groups`, unless it lost connections or has stalled ones:
-then its entry is there with zero counts, also if every connection ended during
-the warmup.
+when the group lost none. A group with `unsent` arrivals appears in
+`traffic_groups` even if no write finished in the window. A group with no
+recorded activity still appears if it lost connections or has stalled ones,
+even if every connection ended during the warmup.
 
 ```json
 "lost_connections": {

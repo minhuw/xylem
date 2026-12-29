@@ -39,6 +39,7 @@
 
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+use std::ops::Range;
 use std::time::Duration;
 use xylem_common::ExponentialDistribution;
 
@@ -114,6 +115,52 @@ pub trait Policy: Send {
         (0, false)
     }
 
+    /// Like [`Self::count_intended_before`], also returning how many of the
+    /// counted arrivals were due at or after `since_ns` (zero for `None`).
+    fn count_intended_with_suffix(
+        &mut self,
+        end_ns: u64,
+        cap: u64,
+        since_ns: Option<u64>,
+    ) -> (u64, bool, u64) {
+        let (count, capped, _, suffix) = self.count_intended_by_cause(end_ns, cap, 0, since_ns);
+        (count, capped, suffix)
+    }
+
+    /// Count the same bounded walk, splitting out arrivals due before the
+    /// pending cap cleared and those due since a write held the schedule.
+    /// The two intervals need not touch. Without split support, preserve a
+    /// single count and attribute only a cap that held through cutoff.
+    fn count_intended_by_cause(
+        &mut self,
+        end_ns: u64,
+        cap: u64,
+        cap_until_ns: u64,
+        write_since_ns: Option<u64>,
+    ) -> (u64, bool, u64, u64) {
+        let wait = write_since_ns.map(|since| since..end_ns);
+        self.count_intended_with_waits(end_ns, cap, cap_until_ns, wait.as_slice())
+    }
+
+    /// Like [`Self::count_intended_by_cause`], with sorted, disjoint write
+    /// waits. Count only arrivals outside the cap prefix, in the same walk.
+    fn count_intended_with_waits(
+        &mut self,
+        end_ns: u64,
+        cap: u64,
+        cap_until_ns: u64,
+        _waits: &[Range<u64>],
+    ) -> (u64, bool, u64, u64) {
+        let (count, capped) = self.count_intended_before(end_ns, cap);
+        (count, capped, if cap_until_ns >= end_ns { count } else { 0 }, 0)
+    }
+
+    /// Advance an already started schedule past arrivals strictly before
+    /// the measurement window, without restarting its phase or feedback.
+    /// Custom open-loop policies must implement this to exclude overdue
+    /// timed-warmup arrivals from measurement.
+    fn finish_warmup(&mut self, _start_ns: u64) {}
+
     /// Anchor the intended schedule at `start_ns`, the start time that every
     /// connection of every thread shares, and restart it. Phases count from
     /// the anchor, and the schedule starts at the next `next_send_time` call.
@@ -126,6 +173,43 @@ pub trait Policy: Send {
 
     /// Get policy name for debugging
     fn name(&self) -> &'static str;
+}
+
+/// Fixed and adaptive policies can count a prefix without consuming it.
+/// Limit both splits to the arrivals actually counted, even on a capped walk.
+fn count_by_formula(
+    policy: &mut dyn Policy,
+    end_ns: u64,
+    cap: u64,
+    cap_until_ns: u64,
+    waits: &[Range<u64>],
+) -> (u64, bool, u64, u64) {
+    let (count, capped) = policy.count_intended_before(end_ns, cap);
+    let prefix = policy.count_intended_before(cap_until_ns, count).0;
+    let mut writes = 0;
+    for wait in waits {
+        let from = wait.start.max(cap_until_ns);
+        if from < wait.end {
+            let through = if wait.end >= end_ns {
+                count
+            } else {
+                policy.count_intended_before(wait.end, count).0
+            };
+            writes += through - policy.count_intended_before(from, count).0;
+        }
+    }
+    (count, capped, prefix, writes)
+}
+
+/// Intended times arrive in order, so each gap is crossed at most once.
+fn in_write_wait(waits: &mut &[Range<u64>], intended_ns: u64) -> bool {
+    while let Some((wait, rest)) = waits.split_first() {
+        if intended_ns < wait.end {
+            return intended_ns >= wait.start;
+        }
+        *waits = rest;
+    }
+    false
 }
 
 /// Convert a rate in requests per second into nanoseconds between sends
@@ -443,6 +527,12 @@ impl FixedRatePolicy {
 }
 
 impl Policy for FixedRatePolicy {
+    fn finish_warmup(&mut self, start_ns: u64) {
+        if let (Some(rate), Some((origin, next))) = (self.exact, self.started) {
+            self.started = Some((origin, next.max(self.slots_before(rate, origin, start_ns))));
+        }
+    }
+
     fn next_send_time(&mut self, current_time_ns: u64) -> Option<u64> {
         let Some(rate) = self.exact else {
             return Some(u64::MAX); // Paused: a wakeup that never arrives
@@ -476,6 +566,16 @@ impl Policy for FixedRatePolicy {
         } else {
             (count, false)
         }
+    }
+
+    fn count_intended_with_waits(
+        &mut self,
+        end_ns: u64,
+        cap: u64,
+        cap_until_ns: u64,
+        waits: &[Range<u64>],
+    ) -> (u64, bool, u64, u64) {
+        count_by_formula(self, end_ns, cap, cap_until_ns, waits)
     }
 
     fn anchor(&mut self, start_ns: u64) {
@@ -667,7 +767,11 @@ impl PoissonPolicy {
         if let Some(next) = self.next {
             return next.intended_ns();
         }
-        let mut next = self.first_after(self.anchor_ns.unwrap_or(current_time_ns));
+        let next = self.first_after(self.anchor_ns.unwrap_or(current_time_ns));
+        self.skip_to(next, current_time_ns)
+    }
+
+    fn skip_to(&mut self, mut next: Arrival, current_time_ns: u64) -> u64 {
         let mut skipped = 0;
         while next.intended_ns() < current_time_ns {
             if skipped == POISSON_SKIP_LIMIT {
@@ -682,6 +786,12 @@ impl PoissonPolicy {
 }
 
 impl Policy for PoissonPolicy {
+    fn finish_warmup(&mut self, start_ns: u64) {
+        if let Some(next) = self.next {
+            self.skip_to(next, start_ns);
+        }
+    }
+
     fn next_send_time(&mut self, current_time_ns: u64) -> Option<u64> {
         Some(self.start(current_time_ns))
     }
@@ -701,19 +811,37 @@ impl Policy for PoissonPolicy {
 
     /// Samples the remaining schedule forward with the policy's own generator.
     fn count_intended_before(&mut self, end_ns: u64, cap: u64) -> (u64, bool) {
+        let (count, capped, _, _) = self.count_intended_by_cause(end_ns, cap, 0, None);
+        (count, capped)
+    }
+
+    fn count_intended_with_waits(
+        &mut self,
+        end_ns: u64,
+        cap: u64,
+        cap_until_ns: u64,
+        mut waits: &[Range<u64>],
+    ) -> (u64, bool, u64, u64) {
         let Some(mut next) = self.next else {
-            return (0, false);
+            return (0, false, 0, 0);
         };
         let mut count = 0;
+        let mut prefix = 0;
+        let mut writes = 0;
         while next.intended_ns() < end_ns {
             if count == cap {
-                return (count, true);
+                return (count, true, prefix, writes);
             }
             count += 1;
+            if next.intended_ns() < cap_until_ns {
+                prefix += 1;
+            } else {
+                writes += u64::from(in_write_wait(&mut waits, next.intended_ns()));
+            }
             next = self.after(next);
         }
         self.next = Some(next);
-        (count, false)
+        (count, false, prefix, writes)
     }
 
     fn anchor(&mut self, start_ns: u64) {
@@ -829,6 +957,13 @@ impl AdaptivePolicy {
 }
 
 impl Policy for AdaptivePolicy {
+    fn finish_warmup(&mut self, start_ns: u64) {
+        if self.intended_send_time().is_some_and(|t| t < start_ns) {
+            self.schedule.reset();
+            self.next_send_time(start_ns);
+        }
+    }
+
     fn on_response(&mut self, latency: Duration) {
         self.add_latency_sample(latency);
     }
@@ -868,6 +1003,16 @@ impl Policy for AdaptivePolicy {
             Some(inter_arrival_ns) => self.schedule.count_before(inter_arrival_ns, end_ns, cap),
             None => (0, false),
         }
+    }
+
+    fn count_intended_with_waits(
+        &mut self,
+        end_ns: u64,
+        cap: u64,
+        cap_until_ns: u64,
+        waits: &[Range<u64>],
+    ) -> (u64, bool, u64, u64) {
+        count_by_formula(self, end_ns, cap, cap_until_ns, waits)
     }
 
     fn anchor(&mut self, start_ns: u64) {
@@ -1115,17 +1260,22 @@ impl PatternAwarePolicy {
         self.cursor_ns = Some(from);
     }
 
+    fn step_at(&self, cursor: u64) -> (u64, f64) {
+        let offset = cursor.saturating_sub(self.start_time_ns);
+        let step_start = cursor - offset % PATTERN_REFRESH_NS;
+        let rate = self
+            .pattern
+            .rate_at(Duration::from_nanos(step_start.saturating_sub(self.start_time_ns)));
+        (step_start.saturating_add(PATTERN_REFRESH_NS), rate)
+    }
+
     /// Requests the rate schedules from `from_ns` to `to_ns`
     fn integrate(&self, from_ns: u64, to_ns: u64) -> f64 {
         let mut requests = 0.0;
         let mut cursor = from_ns;
         while cursor < to_ns {
-            let offset = cursor.saturating_sub(self.start_time_ns);
-            let step_start = cursor - offset % PATTERN_REFRESH_NS;
-            let step_end = step_start.saturating_add(PATTERN_REFRESH_NS).min(to_ns);
-            let rate = self
-                .pattern
-                .rate_at(Duration::from_nanos(step_start.saturating_sub(self.start_time_ns)));
+            let (step_end, rate) = self.step_at(cursor);
+            let step_end = step_end.min(to_ns);
             if rate > 0.0 {
                 requests += rate * (step_end - cursor) as f64 / 1_000_000_000.0;
             }
@@ -1141,12 +1291,7 @@ impl PatternAwarePolicy {
             return;
         };
         while self.next_intended_ns.is_none() && cursor < horizon_ns {
-            let offset = cursor.saturating_sub(self.start_time_ns);
-            let step_start = cursor - offset % PATTERN_REFRESH_NS;
-            let step_end = step_start.saturating_add(PATTERN_REFRESH_NS);
-            let rate = self
-                .pattern
-                .rate_at(Duration::from_nanos(step_start.saturating_sub(self.start_time_ns)));
+            let (step_end, rate) = self.step_at(cursor);
             if rate > 0.0 {
                 let needed_ns = self.credit_needed * 1_000_000_000.0 / rate;
                 // A request that completes its step is due at the next
@@ -1177,6 +1322,30 @@ impl PatternAwarePolicy {
 }
 
 impl Policy for PatternAwarePolicy {
+    fn finish_warmup(&mut self, start_ns: u64) {
+        loop {
+            self.integrate_until(start_ns);
+            let Some(next) = self.next_intended_ns.filter(|&t| t < start_ns) else {
+                return;
+            };
+            // After this arrival each full interval within the same step
+            // truncates to the same whole nanoseconds. Jump to its last
+            // warmup arrival, leaving fractional credit across step edges
+            // to the normal integrator, including for an unanchored phase.
+            let (step_end, rate) = self.step_at(next);
+            let end = step_end.min(start_ns);
+            let interval = (1_000_000_000.0 / rate) as u64;
+            self.advance(next);
+            if let Some(steps) = (end - 1 - next).checked_div(interval) {
+                self.cursor_ns = Some(next + steps * interval);
+            } else {
+                // A sub-nanosecond interval would never advance the cursor.
+                self.cursor_ns = Some(end);
+                self.credit_needed = 0.0;
+            }
+        }
+    }
+
     fn next_send_time(&mut self, current_time_ns: u64) -> Option<u64> {
         self.start(current_time_ns);
         let horizon = current_time_ns.saturating_add(PATTERN_REFRESH_NS);
@@ -1201,21 +1370,39 @@ impl Policy for PatternAwarePolicy {
     }
 
     fn count_intended_before(&mut self, end_ns: u64, cap: u64) -> (u64, bool) {
+        let (count, capped, _, _) = self.count_intended_by_cause(end_ns, cap, 0, None);
+        (count, capped)
+    }
+
+    fn count_intended_with_waits(
+        &mut self,
+        end_ns: u64,
+        cap: u64,
+        cap_until_ns: u64,
+        mut waits: &[Range<u64>],
+    ) -> (u64, bool, u64, u64) {
         if self.cursor_ns.is_none() {
-            return (0, false);
+            return (0, false, 0, 0);
         }
         let mut count = 0;
+        let mut prefix = 0;
+        let mut writes = 0;
         loop {
             self.integrate_until(end_ns);
             match self.next_intended_ns {
                 Some(next) if next < end_ns => {
                     if count == cap {
-                        return (count, true);
+                        return (count, true, prefix, writes);
                     }
                     count += 1;
+                    if next < cap_until_ns {
+                        prefix += 1;
+                    } else {
+                        writes += u64::from(in_write_wait(&mut waits, next));
+                    }
                     self.advance(next);
                 }
-                _ => return (count, false),
+                _ => return (count, false, prefix, writes),
             }
         }
     }
@@ -1581,6 +1768,136 @@ mod tests {
             )),
             0,
         )
+    }
+
+    // Compare against actually picking the arrivals, including rounded
+    // times on both sides of the pattern's 10 ms integration steps.
+    fn check_suffix(make: impl Fn() -> Box<dyn Policy>) {
+        let start = 123;
+        let end = start + 50_000_000;
+        let started = || {
+            let mut policy = make();
+            policy.anchor(start);
+            policy.next_send_time(start);
+            policy
+        };
+        let times = send_due(&mut *started(), end - 1);
+        let total = times.len() as u64;
+        assert!(total > 10);
+        let split = times[7];
+        let mut after_warmup = started();
+        after_warmup.finish_warmup(split);
+        assert_eq!(send_due(&mut *after_warmup, end - 1), times[7..]);
+        for cap in [0, 5, 7, 8, total, total + 1] {
+            let count = cap.min(total);
+            let counted = &times[..count as usize];
+            for until in [0, split, split + 1, end] {
+                let prefix = counted.iter().filter(|&&t| t < until).count() as u64;
+                // Two recovered members leave distinct gaps, followed by
+                // a write still blocking at cutoff. Count each boundary once.
+                let waits = [times[1]..times[4], times[6]..times[8], times[10]..end];
+                let writes = counted
+                    .iter()
+                    .filter(|&&t| t >= until && waits.iter().any(|wait| wait.contains(&t)))
+                    .count() as u64;
+                let mut policy = started();
+                assert_eq!(
+                    policy.count_intended_with_waits(end, cap, until, &waits),
+                    (count, count < total, prefix, writes),
+                    "{} cap {cap} until {until}",
+                    policy.name()
+                );
+                for since in [None, Some(split), Some(times[9])] {
+                    let suffix = counted
+                        .iter()
+                        .filter(|&&t| t >= until && since.is_some_and(|s| t >= s))
+                        .count() as u64;
+                    let mut policy = started();
+                    assert_eq!(
+                        policy.count_intended_by_cause(end, cap, until, since),
+                        (count, count < total, prefix, suffix),
+                        "{} cap {cap} until {until} since {since:?}",
+                        policy.name()
+                    );
+                }
+            }
+            for since in [None, Some(start), Some(split), Some(split + 1), Some(end)] {
+                let suffix =
+                    counted.iter().filter(|&&t| since.is_some_and(|s| t >= s)).count() as u64;
+                let mut policy = started();
+                assert_eq!(
+                    policy.count_intended_with_suffix(end, cap, since),
+                    (count, count < total, suffix),
+                    "{} cap {cap} since {since:?}",
+                    policy.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unsent_suffix_matches_the_capped_arrivals_of_each_schedule() {
+        check_suffix(|| Box::new(FixedRatePolicy::striped(4000.5, 1, 4)));
+        check_suffix(|| Box::new(AdaptivePolicy::new(1000.0, Duration::from_millis(1), 1.0, 1e6)));
+        check_suffix(|| Box::new(PoissonPolicy::with_seed(1000.0, Some(7)).unwrap()));
+        check_suffix(|| Box::new(pattern(333.3).with_phase(1, 3)));
+    }
+
+    #[test]
+    fn a_custom_policy_without_split_counts_is_consumed_only_once() {
+        struct Custom(u64);
+        impl Policy for Custom {
+            fn next_send_time(&mut self, _: u64) -> Option<u64> {
+                panic!("no new pick at cutoff")
+            }
+            fn intended_send_time(&self) -> Option<u64> {
+                panic!("intended time only valid during a pick")
+            }
+            fn on_request_sent(&mut self, _: u64) {}
+            fn count_intended_before(&mut self, end: u64, cap: u64) -> (u64, bool) {
+                assert_eq!((end, cap), (100, 5));
+                self.0 += 1;
+                (5, true)
+            }
+            fn reset(&mut self) {}
+            fn name(&self) -> &'static str {
+                "Custom"
+            }
+        }
+        let mut policy = Custom(0);
+        assert_eq!(policy.count_intended_with_suffix(100, 5, Some(10)), (5, true, 0));
+        assert_eq!(policy.0, 1);
+        let mut policy = Custom(0);
+        assert_eq!(policy.count_intended_by_cause(100, 5, 100, None), (5, true, 5, 0));
+        assert_eq!(policy.0, 1);
+    }
+
+    #[test]
+    fn pattern_warmup_skips_whole_steps_without_restarting_its_phase() {
+        use crate::workload::RampPattern;
+        let mut fast = PatternAwarePolicy::new(
+            std::sync::Arc::new(RampPattern::new(1e8, 1e8, Duration::from_secs(1))),
+            0,
+        )
+        .with_phase(1, 2);
+        assert_eq!(fast.next_send_time(123), Some(128));
+        fast.finish_warmup(110_000_125);
+        assert_eq!(fast.next_send_time(110_000_125), Some(110_000_128));
+
+        // Compare with picking across a rate change and a paused step.
+        for rate in [0.0, 3333.3] {
+            let make = || pattern(rate).with_phase(1, 3);
+            let mut reference = make();
+            reference.next_send_time(123);
+            let times = send_due(&mut reference, 60_000_000);
+            for start in [19_999_999, 20_000_000, 23_333_333, 40_000_001] {
+                let mut skipped = make();
+                skipped.next_send_time(123);
+                skipped.finish_warmup(start);
+                let first = times.partition_point(|&t| t < start);
+                assert_eq!(send_due(&mut skipped, 60_000_000), times[first..]);
+            }
+        }
     }
 
     #[test]

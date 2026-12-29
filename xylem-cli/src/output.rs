@@ -1059,8 +1059,8 @@ impl DetailedExperimentResults {
     /// Put each thread's connections in their groups' `connection_addrs`,
     /// in thread and connection order
     ///
-    /// A group that recorded no requests is not in the results (see
-    /// [`Self::from_tuple_stats`]), and neither are its connections, unless
+    /// A group with no recorded activity is absent from the results (see
+    /// [`Self::from_tuple_stats`]), along with its connections, unless
     /// [`Self::include_groups`] put it there.
     ///
     /// # Panics
@@ -1101,10 +1101,8 @@ impl DetailedExperimentResults {
         }
     }
 
-    /// Put the traffic groups `group_ids` in the results even if they
-    /// recorded no requests, with the counts they have, such as `unsent`:
-    /// a group whose connections all ended or stalled in the warm-up must not
-    /// vanish from the results with them
+    /// Include groups with no recorded activity, for example when all their
+    /// connections ended or stalled during warm-up.
     pub fn include_groups(
         &mut self,
         group_ids: impl IntoIterator<Item = usize>,
@@ -1155,8 +1153,8 @@ impl DetailedExperimentResults {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// Create detailed results from tuple stats collector; a traffic group
-    /// that recorded no requests is left out
+    /// Create detailed results for groups with recorded activity, including
+    /// those whose only measurement was unsent arrivals.
     ///
     /// # Arguments
     /// * `include_records` - Whether to include per-bucket, per-connection records
@@ -1182,7 +1180,7 @@ impl DetailedExperimentResults {
         let global_aggregated = tuple_stats.aggregate_global(measured);
 
         // Aggregate per-group stats
-        let per_group_aggregated = tuple_stats.aggregate_by_group(measured);
+        let mut per_group_aggregated = tuple_stats.aggregate_by_group(measured);
 
         // Build raw records from entries (only if requested)
         let mut records: Vec<StatsRecord> = if include_records {
@@ -1252,11 +1250,15 @@ impl DetailedExperimentResults {
             .iter()
             .enumerate()
             .filter_map(|(group_id, config)| {
-                let aggregated = per_group_aggregated.get(&group_id)?;
+                // A blocked first write can leave counts without a single bucket.
+                let aggregated = per_group_aggregated.remove(&group_id).or_else(|| {
+                    (tuple_stats.request_counts(group_id).unsent > 0)
+                        .then(|| tuple_stats.aggregate_empty_group(group_id, measured))
+                })?;
                 Some(Self::group_results(
                     group_id,
                     config,
-                    aggregated,
+                    &aggregated,
                     tuple_stats,
                     measured,
                     include_records,
@@ -3203,9 +3205,7 @@ mod raw_record_tests {
         let groups = [group(0, SamplingPolicy::Unlimited), group(1, SamplingPolicy::Unlimited)];
         let mut collector =
             TupleStatsCollector::new(SamplingPolicy::Unlimited, Duration::from_secs(3600));
-        // Group 1 recorded something, group 0 nothing
         collector.record_latency(1, 0, Duration::from_micros(7));
-        collector.request_counts_mut(0).unsent = 3;
         let mut results = build_results(&collector, &groups, false);
         assert_eq!(results.traffic_groups.len(), 1);
         let recorded = serde_json::to_value(&results.traffic_groups[0]).unwrap();
@@ -3222,11 +3222,48 @@ mod raw_record_tests {
         let group = &results.traffic_groups[0];
         assert_eq!((group.name.as_str(), group.connection_addrs.len()), ("group-0", 1));
         assert_eq!(group.lost_connections.as_ref().map(|lost| lost.count), Some(1));
-        assert_eq!((group.stats.requests.sent, group.stats.requests.unsent), (0, 3));
+        assert_eq!(group.stats.requests, RequestCounts::default());
         // Zero counts, and no value in place of an unknown one
         let latency = &group.stats.latency;
         assert_eq!((latency.sample_count, latency.min_us, latency.max_us), (0, None, None));
         assert_eq!((group.stats.total_requests, group.stats.throughput_rps), (0, 0.0));
+    }
+
+    #[test]
+    fn unsent_arrivals_keep_a_group_without_bytes_or_latency_in_the_report() {
+        use xylem_core::stats::StatsRecorder;
+
+        let groups = [group(0, SamplingPolicy::Unlimited), group(1, SamplingPolicy::Unlimited)];
+        let mut collector =
+            TupleStatsCollector::new(SamplingPolicy::Unlimited, Duration::from_secs(1));
+        collector.record_unsent_with_write_blocked(0, 0, 3, false, 2);
+        collector.record_latency(1, 0, Duration::from_micros(7));
+        let results = build_results(&collector, &groups, true);
+        let group = &results.traffic_groups[0];
+        assert_eq!(group.id, 0);
+        assert_eq!((group.stats.tx_bytes, group.stats.latency.sample_count), (0, 0));
+        assert_eq!(results.records.len(), 1);
+        assert_eq!(results.records[0].group_id, 1);
+
+        let check = |json, expected| {
+            let report: DetailedExperimentResults = serde_json::from_value(json).unwrap();
+            for counts in [&report.global.requests, &report.traffic_groups[0].stats.requests] {
+                assert_eq!((counts.unsent, counts.write_blocked_unsent), (3, expected));
+            }
+            assert_eq!(report.traffic_groups[1].stats.requests.write_blocked_unsent, 0);
+        };
+        let mut json = serde_json::to_value(&results).unwrap();
+        check(json.clone(), 2);
+        // Older reports omit the field at both levels.
+        for (path, expected) in [
+            ("/global/requests", 2),
+            ("/traffic_groups/0/stats/requests", 2),
+            ("/traffic_groups/1/stats/requests", 0),
+        ] {
+            let counts = json.pointer_mut(path).unwrap().as_object_mut().unwrap();
+            assert_eq!(counts.remove("write_blocked_unsent").unwrap(), expected);
+        }
+        check(json, 0);
     }
 
     #[test]

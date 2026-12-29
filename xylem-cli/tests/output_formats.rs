@@ -553,7 +553,10 @@ const MASKED_JSON: &str = r#"{
       "failed": #,
       "late_sends": #,
       "unblocked_late_sends": 0,
+      "one_way_sent": 0,
+      "one_way_blocked_late": 0,
       "unsent": #,
+      "write_blocked_unsent": 0,
       "unsent_capped": false
     },
     "send_lag": {
@@ -642,7 +645,10 @@ const MASKED_JSON: &str = r#"{
           "failed": #,
           "late_sends": #,
           "unblocked_late_sends": 0,
+          "one_way_sent": 0,
+          "one_way_blocked_late": 0,
           "unsent": #,
+          "write_blocked_unsent": 0,
           "unsent_capped": false
         },
         "send_lag": {

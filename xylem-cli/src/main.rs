@@ -1947,6 +1947,185 @@ mod tests {
         assert_eq!(err.to_string(), "Load 1, worker 1 measured 13ms instead of 12ms");
     }
 
+    fn search_profile(file: &Path, protocol: &str, pending: usize) -> ProfileConfig {
+        let mut cfg: ProfileConfig = serde_json::from_value(json!({
+            "experiment":{"name":"scan","duration":"192s"},
+            "stats":{"bucket_duration":"4s","include_records":true},
+            "outcome":{"max_backlog_growth":0.001},
+            "scan":{"search_from":10000,"accuracy":0.05,"pause":"0s"},
+            "output":{"format":"json","file":file},
+            "traffic_groups":[{"name":"load","protocol":protocol,"target":"127.0.0.1:1",
+                "threads":[0],"connections_per_thread":1,"max_pending_per_connection":pending,
+                "traffic_policy":{"type":"fixed-rate","rate":10000.0}}]
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+        cfg
+    }
+
+    #[test]
+    fn scan_search_distinguishes_recovered_writes_from_blocked_unsent_requests() {
+        use xylem_core::stats::{LatencyBreakdown, ReceivedAt};
+
+        let mut cfg = search_profile(Path::new("unused.json"), "xylem-echo", 256);
+        // The first probe sees three flat buckets. The load ends one bucket later.
+        let mut stats = TupleStatsCollector::with_start_time(
+            SamplingPolicy::Unlimited,
+            cfg.stats.bucket_duration,
+            0,
+        );
+        let latency = Duration::from_micros(1);
+        let split = LatencyBreakdown::user_space(latency);
+        for k in 0..4 {
+            let at = ReceivedAt { ns: k * 4_000_000_000, drained: false };
+            stats.record_response_at(0, 0, 8, latency, &split, at);
+        }
+        stats.end_measurement(16_000_000_000);
+        // One latency sample per bucket suffices for growth. Supply the full load totals.
+        let q = stats.request_counts_mut(0);
+        (q.sent, q.completed, q.unsent) = (159_825, 159_825, 175);
+        let mut result = output::DetailedExperimentResults::from_tuple_stats(
+            "scan".into(),
+            None,
+            None,
+            "127.0.0.1:1".into(),
+            "xylem-echo".into(),
+            "tcp".into(),
+            Duration::from_secs(16),
+            &stats,
+            &cfg.traffic_groups,
+            true,
+        );
+        result.global.total_requests = 159_825;
+        result.traffic_groups[0].stats.total_requests = 159_825;
+        let mut thread = output::WorkerThread::new(0, xylem_core::threading::MemoryPolicy::none());
+        thread.write_blocked_sends = 175;
+        result.worker_threads.push(thread);
+
+        // The same thread saw 175 blocked writes. Only the ones still unsent count.
+        let mut classify = |blocked, capped| {
+            let q = &mut result.traffic_groups[0].stats.requests;
+            (q.write_blocked_unsent, q.unsent_capped) = (blocked, capped);
+            result.global.requests = q.clone();
+            assert_eq!(thresholds::evaluate(&mut result, &cfg), Verdict::InvalidRun);
+            let unsent = result.validity.iter().find(|v| !v.ok).unwrap();
+            assert_eq!(unsent.check, thresholds::ValidityCheck::Unsent);
+            let o = cfg.outcome.as_ref().unwrap().classify(&result, &cfg, &stats, &[0]);
+            if o.name == "invalid" {
+                assert_eq!(o.reason, *unsent.reason.as_ref().unwrap());
+            }
+            o
+        };
+        assert_eq!(classify(0, false).name, "invalid");
+        assert_eq!(classify(161, true).name, "invalid");
+        let invalid = classify(160, false);
+        let failed = classify(161, false);
+        assert_eq!(invalid.name, "invalid");
+        assert_eq!((invalid.observed, invalid.limit), (Some(175.0 / 160_000.0), Some(0.001)));
+        assert_eq!(
+            (failed.name.as_str(), failed.reason.as_str()),
+            ("failed", "write-blocked sends")
+        );
+        assert_eq!((failed.observed, failed.limit), (Some(161.0 / 160_000.0), Some(0.001)));
+
+        for (outcome, role, over, expected) in [
+            (&invalid, "search", false, Ok(20_000.0)),
+            (&failed, "search", false, Ok(5_000.0)),
+            (
+                &invalid,
+                "confirm",
+                false,
+                Err(("The confirmation was invalid.", Verdict::InvalidRun)),
+            ),
+            (&invalid, "confirm", true, Ok(9_800.0)),
+        ] {
+            let mut plan = Search::new(true);
+            if role == "confirm" {
+                plan.role = role;
+                plan.low = 9_800.0;
+            }
+            let (rate, ..) =
+                next_load(&mut cfg, 0, None, false, &mut plan, Duration::ZERO).unwrap();
+            let bins = [4.0, 8.0, 12.0].map(|t| (t, if over { t * 0.01 } else { 1e-6 }));
+            let blocks = bins.map(|_| Block::from([(0, 40_000)]));
+            let mut look = Look::default();
+            assert!(look.decide(&bins, &blocks, &cfg, true, true, false));
+            assert_eq!(look.over, over);
+            let previous = Some((outcome, &mut look, rate));
+            let next = next_load(&mut cfg, 1, previous, false, &mut plan, Duration::ZERO);
+            assert_eq!(next.map(|job| job.0), expected, "{role}: {outcome:?}");
+            assert_eq!(plan.invalid_confirmation, role == "confirm");
+            if role == "search" {
+                assert_eq!(look.over, outcome.name == "failed");
+                assert_eq!(plan.low, if look.over { 0.0 } else { rate });
+            }
+        }
+    }
+
+    #[test]
+    fn scan_index_distinguishes_blocked_stream_arrivals_from_a_client_pause() {
+        use xylem_core::stats::StatsRecorder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scan.json");
+        let mut cfg = search_profile(&file, "stream", 2);
+        // Resume just above a known low. A blocked probe should confirm the
+        // high, even when it transferred no bytes. Each load lasts four buckets.
+        let mut plan = Search::new(true);
+        plan.low = 9_800.0;
+        let rate = cfg.scan.as_ref().unwrap().search_from.unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (reply, _next) = mpsc::channel();
+        for blocked in [1001, 0] {
+            let deadline = Arc::new(AtomicU64::new(3));
+            for k in 1..=3 {
+                tx.send(Event::Bucket(k, deadline.clone(), ScanBucket::default())).unwrap();
+            }
+            let mut stats =
+                TupleStatsCollector::new(SamplingPolicy::None, cfg.stats.bucket_duration);
+            // No completion, TX entry or stalled connection to materialize the group.
+            stats.record_unsent_with_write_blocked(0, 0, 1001, false, blocked);
+            stats.end_measurement(stats.experiment_start_ns() + 16_000_000_000);
+            let thread = output::WorkerThread::new(0, xylem_core::threading::MemoryPolicy::none());
+            let result = ((stats, Default::default()), thread);
+            let report = (result, false, RunAbort::default(), reply.clone(), None, None);
+            tx.send(Event::Done(Box::new(report))).unwrap();
+        }
+        drop(tx);
+        let status = run_scan(&mut cfg, rate, plan, 1, &Mutex::default(), rx).unwrap();
+        assert_eq!(status, Verdict::InvalidRun);
+        let read = |path: &Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let index = read(&file);
+        let scan = &index["scan"];
+        let loads = scan["loads"].as_array().unwrap();
+        assert_eq!(loads.len(), 2);
+        assert_eq!(loads[0]["rate"], 10_000.0);
+        assert_eq!(loads[0]["outcome"], "failed");
+        assert_eq!(loads[0]["next"], "Over. Next confirm load at 10000.");
+        assert_eq!(loads[1]["role"], "confirm");
+        assert_eq!(loads[1]["outcome"], "invalid");
+        assert_eq!(scan["ended"], "The confirmation was invalid.");
+        assert!(scan["limit"].is_null());
+        assert_eq!(scan["limit_confirmed"], false);
+        let load = read(&file.with_extension("load-01.json"));
+        assert_eq!(load["traffic_groups"].as_array().unwrap().len(), 1);
+        let stats = &load["traffic_groups"][0]["stats"];
+        assert_eq!(stats["tx_bytes"], 0);
+        assert_eq!(load["global"]["tx_bytes"], 0);
+        let requests = &stats["requests"];
+        assert_eq!(requests["sent"], 0);
+        assert_eq!(requests["one_way_sent"], 0);
+        assert_eq!(requests["completed"], 0);
+        assert_eq!(requests["unsent"], 1001);
+        assert_eq!(requests["write_blocked_unsent"], 1001);
+        assert_eq!(requests, &load["global"]["requests"]);
+        assert_eq!(load["outcome"]["reason"], "write-blocked sends");
+        assert_eq!(load["outcome"]["observed"], 1.0);
+        assert_eq!(load["outcome"]["limit"], 0.001);
+    }
+
     #[test]
     fn scan_invalid_confirmation_stops_before_max_duration() {
         let dir = tempfile::tempdir().unwrap();

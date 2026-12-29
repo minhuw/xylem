@@ -15,8 +15,9 @@ use std::time::Duration;
 /// its schedule (full pipeline, slow loop, preemption) rather than noise.
 pub const LATE_SEND_THRESHOLD: Duration = Duration::from_micros(100);
 
-/// Most intended sends counted as unsent per connection, so counting the end
-/// of a schedule always finishes
+/// Most remaining arrivals counted per schedule at cutoff, whether the
+/// schedule belongs to one connection or a group dispatcher. Requests already
+/// queued are counted separately.
 pub const UNSENT_WALK_CAP: u64 = 10_000_000;
 
 /// Most error reply kinds counted by name, per traffic group and globally;
@@ -85,7 +86,7 @@ impl ErrorKindCounts {
 /// `completed` includes the `errors`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestCounts {
-    /// Requests sent
+    /// Requests sent that expect a response
     pub sent: u64,
     /// Requests whose response arrived, in the measurement window or the
     /// drain, successful or an error reply
@@ -115,17 +116,40 @@ pub struct RequestCounts {
     pub late_sends: u64,
     /// Late sends that never encountered a blocked write
     pub unblocked_late_sends: u64,
+    /// Open-loop one-way writes completed in the measurement window.
+    /// These count separately from `sent` and have no response to await.
+    #[serde(default)]
+    pub one_way_sent: u64,
+    /// Subset of `one_way_sent` that encountered a blocked write and
+    /// finished more than [`LATE_SEND_THRESHOLD`] after the intended send time
+    #[serde(default)]
+    pub one_way_blocked_late: u64,
     /// Intended sends scheduled before the end of the measurement window
     /// that were never sent; in a closed loop, requests that the transport
     /// had not taken in full by the drain deadline, or when their connection
     /// failed
     pub unsent: u64,
-    /// Whether counting `unsent` stopped at [`UNSENT_WALK_CAP`] on a connection,
-    /// so `unsent` is a lower bound
+    /// Subset of `unsent` held up by transport write backpressure. Includes
+    /// queued requests that encountered a blocked write. Arrivals still on
+    /// the schedule at cutoff count only if they came due while a blocked
+    /// one-way write or final write before reconnect prevented the next send
+    /// below the pending cap. On a shared schedule, every connection must
+    /// have been blocked this way.
+    /// Older reports omit this field, so it defaults to zero even if some
+    /// unsent requests encountered backpressure.
+    #[serde(default)]
+    pub write_blocked_unsent: u64,
+    /// Whether counting `unsent` stopped at [`UNSENT_WALK_CAP`] on a connection
+    /// or shared schedule, so `unsent` and `write_blocked_unsent` are lower bounds
     pub unsent_capped: bool,
 }
 
 impl RequestCounts {
+    /// Offered requests and one-way writes, a lower bound when `unsent_capped`
+    pub fn offered(&self) -> u64 {
+        self.sent + self.one_way_sent + self.unsent
+    }
+
     /// Add another set of counts to these
     pub fn merge(&mut self, other: &Self) {
         self.sent += other.sent;
@@ -138,7 +162,10 @@ impl RequestCounts {
         self.failed += other.failed;
         self.late_sends += other.late_sends;
         self.unblocked_late_sends += other.unblocked_late_sends;
+        self.one_way_sent += other.one_way_sent;
+        self.one_way_blocked_late += other.one_way_blocked_late;
         self.unsent += other.unsent;
+        self.write_blocked_unsent += other.write_blocked_unsent;
         self.unsent_capped |= other.unsent_capped;
     }
 }
@@ -225,6 +252,31 @@ pub struct WorkerSendLagSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_counts_round_trip_and_default_missing_backpressure_fields_to_zero() {
+        let mut counts = RequestCounts {
+            one_way_sent: 11,
+            one_way_blocked_late: 3,
+            unsent: 7,
+            write_blocked_unsent: 2,
+            unsent_capped: true,
+            ..Default::default()
+        };
+        let mut json = serde_json::to_value(&counts).unwrap();
+        assert_eq!(json["one_way_sent"], 11);
+        assert_eq!(json["one_way_blocked_late"], 3);
+        assert_eq!(json["write_blocked_unsent"], 2);
+        assert_eq!(serde_json::from_value::<RequestCounts>(json.clone()).unwrap(), counts);
+        json.as_object_mut().unwrap().remove("one_way_sent");
+        json.as_object_mut().unwrap().remove("one_way_blocked_late");
+        counts.one_way_sent = 0;
+        counts.one_way_blocked_late = 0;
+        assert_eq!(serde_json::from_value::<RequestCounts>(json.clone()).unwrap(), counts);
+        json.as_object_mut().unwrap().remove("write_blocked_unsent");
+        let legacy: RequestCounts = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy, RequestCounts { write_blocked_unsent: 0, ..counts });
+    }
 
     #[test]
     fn error_kinds_beyond_the_bound_count_as_other() {

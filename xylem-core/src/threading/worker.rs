@@ -8,8 +8,8 @@
 //! - Multiple connections with pipelining: High-throughput load testing
 
 use crate::connection::{
-    ConnectionPool, ConnectionReport, DeferredSample, ParseFailure, ReadBatch, SentRequest,
-    TrafficGroupConfig, Unfinished,
+    ConnectionPool, ConnectionReport, DeferredSample, ParseFailure, Pick, PickedArrival,
+    QueueError, QueueResult, ReadBatch, SentRequest, TrafficGroupConfig, Unfinished,
 };
 use crate::request_dump::RequestDumper;
 use crate::stats::{ReceivedAt, StatsRecorder, TupleStatsCollector, UNSENT_WALK_CAP};
@@ -273,6 +273,13 @@ enum ReconnectStep {
     Closed,
 }
 
+/// Keep the request kind with the pick. An accepted one-way write can
+/// still have earlier two-way requests awaiting replies on the same socket.
+struct DeferredPick {
+    pick: Pick,
+    one_way: bool,
+}
+
 /// Per-worker-thread open-loop send-lag diagnostics over the measurement window
 #[derive(Default)]
 struct ThreadSendLagTracker {
@@ -423,6 +430,10 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     responses: ReadBatch<P::RequestId>,
     /// Reused buffer for the requests the transport took
     sent: Vec<SentRequest>,
+    /// Picks whose availability depends on a write or its retirement.
+    deferred_picks: Vec<DeferredPick>,
+    /// One-way completions awaiting the outcome of the write pass.
+    completed_one_way: Vec<usize>,
     /// Reused buffer for the samples of responses that waited for their TX
     /// timestamps
     deferred: Vec<DeferredSample>,
@@ -604,6 +615,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         Self {
             closed_loop: pool.is_closed_loop(),
             awaiting_steady: 0,
+            deferred_picks: Vec::with_capacity(pool.connection_count()),
             pool,
             protocols: bound,
             request_storage: Vec::new(),
@@ -618,6 +630,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             outbox: Outbox::default(),
             responses: ReadBatch::new(),
             sent: Vec::new(),
+            completed_one_way: Vec::new(),
             deferred: Vec::new(),
             window_opened_ns: None,
             window_closed_ns: None,
@@ -997,6 +1010,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             start_ns
         };
 
+        if warmup_ns > 0 && !self.closed_loop {
+            self.pool.finish_warmup(measure_start_ns);
+        }
         for protocol in self.protocols.values_mut() {
             protocol.on_measurement_start();
         }
@@ -1669,6 +1685,20 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// arrivals are those intended before its end, each counted once as
     /// sent or unsent.
     fn send_requests_before(&mut self, now_ns: u64, end_ns: u64) -> Result<usize> {
+        // The current pick can span a flush. Deferred picks can outlive
+        // subsequent picks too. Always release both on an aborted round.
+        let mut active = None;
+        let result = self.send_round(now_ns, end_ns, &mut active);
+        if let Some(pick) = active {
+            self.pool.finish_pick(pick);
+        }
+        if result.is_err() {
+            self.cancel_deferred_picks();
+        }
+        result
+    }
+
+    fn send_round(&mut self, now_ns: u64, end_ns: u64, active: &mut Option<Pick>) -> Result<usize> {
         // SEND PHASE: Send requests to ready connections
         // Rate limiting is handled by connection-level policies via pool's
         // ready_heap, or for group dispatch, by each group's arrival process
@@ -1684,9 +1714,17 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
 
         let last_ns = end_ns.saturating_sub(1);
         let pass_ns = self.closed_loop.then_some(now_ns);
-        while let Some(pick) =
-            self.pool.pick_send_at(pass_ns.unwrap_or_else(timing::time_ns).min(last_ns))
-        {
+        loop {
+            if let Some(pick) = active.take() {
+                self.pool.finish_pick(pick);
+            }
+            let Some(pick) =
+                self.pool.pick_send_at(pass_ns.unwrap_or_else(timing::time_ns).min(last_ns))
+            else {
+                break;
+            };
+            self.pool.begin_pick(pick);
+            *active = Some(pick);
             let connection_id = pick.connection_id;
             // The round's first connection sends at once when the round
             // moves on, as a kernel socket would have sent its first request;
@@ -1718,27 +1756,26 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 }
             }
 
-            let intended_ns = if preloading || self.pool.steady() {
+            let scheduled = !preloading && !state.in_setup();
+            let intended_ns = if !scheduled || self.pool.steady() {
                 None
             } else {
                 self.pool.intended_send_time(pick)
             };
-            let pick_cap_blocked = !preloading
-                && !self.in_warmup
-                && intended_ns.is_some_and(|t| self.pool.is_pick_cap_blocked(pick, t));
+            let arrival = PickedArrival {
+                intended_ns,
+                timed_warmup: self.in_warmup,
+                cap_blocked: !preloading
+                    && !self.in_warmup
+                    && intended_ns.is_some_and(|t| self.pool.is_pick_cap_blocked(pick, t)),
+            };
 
             let mut connect_start_ts = None;
             if needs_reconnect {
-                match self.initiate_reconnect(
-                    connection_id,
-                    group_id,
-                    pick,
-                    intended_ns,
-                    preloading,
-                )? {
+                match self.initiate_reconnect(connection_id, group_id, pick, arrival, scheduled)? {
                     ReconnectStep::Immediate(ts) => connect_start_ts = Some(ts),
                     ReconnectStep::InProgress => {
-                        self.cap_blocked_sends += u64::from(pick_cap_blocked);
+                        // The opening request may still turn out to be setup or warmup.
                         sends_this_iteration += 1;
                         continue;
                     }
@@ -1747,30 +1784,45 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
 
             let queued =
-                self.queue_next_request(connection_id, group_id, intended_ns, connect_start_ts);
+                self.queue_next_request(connection_id, group_id, arrival, connect_start_ts);
             let (was_setup, is_one_way, is_measured) = match queued {
                 Ok(queued) => queued,
-                // A write the queue made at once: a datagram, or a full batch
-                Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
+                Err(QueueError { error: e, consumed }) => {
+                    // An immediate write can fail even after accepting every byte.
+                    self.record_sent();
+                    if !matches!(e, crate::Error::Connection(_) | crate::Error::Closed(..)) {
+                        return Err(e);
+                    }
+                    if let Some(measured) = consumed {
+                        self.cap_blocked_sends += u64::from(measured && arrival.cap_blocked);
+                        self.pool.on_request_sent(pick, timing::time_ns());
+                        sends_this_iteration += 1;
+                    }
                     self.close_failed(connection_id, group_id, e)?;
                     continue;
                 }
-                Err(e) => return Err(e),
             };
             saw_one_way |= is_one_way;
-            if is_measured && pick_cap_blocked {
+            if is_measured && arrival.cap_blocked {
                 self.cap_blocked_sends += 1;
             }
 
             if !self.pool.steady() {
-                if !was_setup && !preloading {
+                if !was_setup && scheduled {
                     self.pool.on_request_sent(pick, pass_ns.unwrap_or_else(timing::time_ns));
                 }
-                self.pool.try_schedule_connection_with_time(
-                    connection_id,
-                    self.protocols.at(protocol_slot),
-                    pass_ns,
-                );
+                if self.pool.get_state(connection_id).unwrap().defer_scheduling(is_one_way) {
+                    self.deferred_picks.push(DeferredPick {
+                        pick: active.take().unwrap(),
+                        one_way: is_one_way,
+                    });
+                } else {
+                    self.pool.try_schedule_connection_with_time(
+                        connection_id,
+                        self.protocols.at(protocol_slot),
+                        pass_ns,
+                    );
+                }
             }
 
             sends_this_iteration += 1;
@@ -1786,6 +1838,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 }
                 break;
             }
+        }
+        if let Some(pick) = active.take() {
+            self.pool.finish_pick(pick);
         }
         // One write per connection and one transmit pass for the rest of
         // the round: requests pipelined on a connection share a write and
@@ -1804,13 +1859,13 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         connection_id: usize,
         group_id: usize,
         pick: crate::connection::Pick,
-        intended_ns: Option<u64>,
-        preloading: bool,
+        arrival: PickedArrival,
+        scheduled: bool,
     ) -> Result<ReconnectStep> {
-        match self.pool.start_reconnect(connection_id, intended_ns) {
+        match self.pool.start_reconnect_for_pick(connection_id, arrival) {
             Ok(Some(connect_start_ts)) => Ok(ReconnectStep::Immediate(connect_start_ts)),
             Ok(None) => {
-                if !preloading {
+                if scheduled {
                     self.pool.on_request_sent(pick, timing::time_ns());
                 }
                 Ok(ReconnectStep::InProgress)
@@ -1829,9 +1884,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         &mut self,
         connection_id: usize,
         group_id: usize,
-        intended_ns: Option<u64>,
+        arrival: PickedArrival,
         connect_start_ts: Option<xylem_transport::Timestamp>,
-    ) -> Result<(bool, bool, bool)> {
+    ) -> QueueResult<(bool, bool, bool)> {
         let steady = self.pool.steady();
         let state = self.pool.get_state_mut(connection_id).expect("Connection state not found");
         let is_control = state.is_control();
@@ -1864,13 +1919,15 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             return Err(crate::Error::Protocol(format!(
                 "Traffic group {group_id}, connection {connection_id}: the protocol sent a \
                  request that is no setup request on a control connection"
-            )));
+            ))
+            .into());
         }
         if preloading && !request.metadata.is_warmup {
             return Err(crate::Error::Protocol(format!(
                 "Traffic group {group_id}, connection {connection_id}: the protocol sent a \
                  measurement request during preload"
-            )));
+            ))
+            .into());
         }
 
         let outcome = if request.metadata.is_setup {
@@ -1888,38 +1945,26 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 self.record_request(dumper, group_id, connection_id, &request.data, &req_id_str);
             }
 
-            let is_warmup = request.metadata.is_warmup || self.in_warmup;
+            let is_warmup = request.metadata.is_warmup || arrival.timed_warmup;
             let is_measured = !is_warmup;
             let is_one_way = !request.metadata.expects_response;
-            if is_one_way {
-                self.pool.queue_one_way(
-                    connection_id,
-                    &request.data,
-                    request.request_id,
-                    is_warmup,
-                    intended_ns,
-                    connect_start_ts,
-                )?;
-            } else {
-                // Queue the request (track warmup status for response
-                // handling); it is sent, and its stats recorded, when the
-                // transport takes it. An open-loop request's latency starts
-                // at its intended send time. Preload follows no schedule.
-                self.pool.queue_request_with_connect(
-                    connection_id,
-                    &request.data,
-                    request.request_id,
-                    is_warmup,
-                    intended_ns,
-                    connect_start_ts,
-                    request.metadata.operation,
-                )?;
+            // Attach the pick before an immediate write can fail. The transport's
+            // acceptance of the last byte still determines sent and late counts.
+            let queued = self.pool.queue_picked_request(
+                connection_id,
+                &request.data,
+                request.request_id,
+                xylem_common::RequestMeta { is_warmup, ..request.metadata },
+                arrival,
+                connect_start_ts,
+            );
+            // Immediate and asynchronous openings can both fail after queueing.
+            let entered = matches!(queued, Ok(()) | Err(QueueError { consumed: Some(_), .. }));
+            if entered && !preloading && !self.in_warmup {
+                let state = self.pool.get_state(connection_id).unwrap();
+                self.max_pending_depth = self.max_pending_depth.max(state.pending_count());
             }
-            if !preloading && !self.in_warmup {
-                if let Some(state) = self.pool.get_state(connection_id) {
-                    self.max_pending_depth = self.max_pending_depth.max(state.pending_count());
-                }
-            }
+            queued?;
             (false, is_one_way, is_measured)
         };
         self.request_storage = request.data;
@@ -1935,9 +1980,50 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             stats.record_tx_bytes(group, id, bytes);
             stats.record_sent(group, id, None, false);
         }));
+        self.finish_writes(flushed)
+    }
+
+    fn cancel_deferred_picks(&mut self) {
+        for deferred in self.deferred_picks.drain(..) {
+            self.pool.finish_pick(deferred.pick);
+        }
+        self.completed_one_way.clear();
+    }
+
+    /// Account for the accepted prefix even on error. Close failed members
+    /// before a completion can restore idle or a staged request can count at cap.
+    fn finish_writes(&mut self, flushed: Result<()>) -> Result<()> {
         self.record_sent();
+        let closed = self.close_write_failures();
         flushed?;
-        self.close_write_failures()
+        closed?;
+        for i in 0..self.completed_one_way.len() {
+            let id = self.completed_one_way[i];
+            let state = self.pool.get_state(id).unwrap();
+            if state.is_closed() || state.is_draining_for_reconnect() {
+                continue;
+            }
+            let slot = state.protocol_slot;
+            if state.reached_request_limit() && !self.retire_completed(id, slot)? {
+                continue;
+            }
+            self.pool.try_schedule_connection(id, self.protocols.at(slot));
+        }
+        self.completed_one_way.clear();
+        for DeferredPick { pick, one_way } in self.deferred_picks.drain(..) {
+            let id = pick.connection_id;
+            let state = self.pool.get_state(id).unwrap();
+            // Both accepted and blocked two-way writes keep their slot.
+            // A one-way write needs scheduling here only if it blocked
+            // before acceptance. Completions were handled above.
+            if !state.is_closed()
+                && (!one_way || (state.is_write_blocked() && state.has_unsent_one_way()))
+            {
+                self.pool.try_schedule_connection(id, self.protocols.at(state.protocol_slot));
+            }
+            self.pool.finish_pick(pick);
+        }
+        Ok(())
     }
 
     /// Close each connection a flush could not write to, as
@@ -1959,14 +2045,13 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         Ok(())
     }
 
-    /// Record the stats of the measurement requests the transport took, and
-    /// reschedule connections whose one-way writes completed
+    /// Record accepted requests now, deferring one-way scheduling until
+    /// write failures have been handled.
     fn record_sent(&mut self) {
         if !self.pool.has_sent_events() {
             return;
         }
         self.pool.take_sent(&mut self.sent);
-        let mut reschedule = Vec::new();
         for sent in &self.sent {
             if sent.expects_response {
                 if sent.measured {
@@ -1980,19 +2065,24 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     self.send_lag.record(sent.lag, sent.sent_ns);
                     self.write_blocked_sends += u64::from(sent.write_blocked);
                 }
-            } else {
-                if sent.measured && !self.in_warmup && self.window_closed_ns.is_none() {
-                    self.stats.record_tx_bytes(sent.group_id, sent.connection_id, sent.bytes);
-                    self.write_blocked_sends += u64::from(sent.write_blocked);
-                }
-                if self.window_closed_ns.is_none() {
-                    reschedule.push((sent.connection_id, sent.group_id));
-                }
+                continue;
             }
-        }
-        for (connection_id, group_id) in reschedule {
-            let protocol = self.protocols.get(&group_id).expect("Protocol not found for group_id");
-            self.pool.try_schedule_connection(connection_id, protocol);
+            if self.window_closed_ns.is_some() {
+                continue;
+            }
+            if sent.measured && !self.in_warmup {
+                self.stats.record_tx_bytes(sent.group_id, sent.connection_id, sent.bytes);
+                if let Some(lag) = sent.lag {
+                    self.stats.record_one_way_sent(
+                        sent.group_id,
+                        sent.connection_id,
+                        lag,
+                        sent.write_blocked,
+                    );
+                }
+                self.write_blocked_sends += u64::from(sent.write_blocked);
+            }
+            self.completed_one_way.push(sent.connection_id);
         }
     }
 
@@ -2000,10 +2090,16 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// now; on a connection error, close the connection
     fn write_queued(&mut self, connection_id: usize, group_id: usize) -> Result<()> {
         match self.pool.write_queued(connection_id) {
-            Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
-                self.close_failed(connection_id, group_id, e)
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_sent();
+                match e {
+                    crate::Error::Connection(_) | crate::Error::Closed(..) => {
+                        self.close_failed(connection_id, group_id, e)
+                    }
+                    _ => Err(e),
+                }
             }
-            result => result,
         }
     }
 
@@ -2048,14 +2144,15 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// Between two pieces of one message, it does not poll at all: a request
     /// may wait for the message's end, and reading would put that off.
     fn process_responses(&mut self, timeout: Duration) -> Result<()> {
+        self.process_ready(timeout).inspect_err(|_| self.cancel_deferred_picks())
+    }
+
+    fn process_ready(&mut self, timeout: Duration) -> Result<()> {
         if self.pool.owes_open_message() {
             self.ready_ids.clear();
             self.last_io_ns = timing::time_ns();
-            if self.send_pieces()? {
-                self.pool.flush_reporting(None::<fn(usize, usize, usize)>)?;
-            }
-            self.record_sent();
-            return self.close_write_failures();
+            let driven_sends = self.send_pieces()?;
+            return self.finish_driven_writes(driven_sends);
         }
         let timeout = if self.pool.has_owing() {
             Duration::ZERO
@@ -2109,11 +2206,20 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
 
             // Queued bytes waited for the connection to become writable
             let state = if state.is_write_blocked() {
+                let one_way = state.has_unsent_one_way();
                 self.write_queued(connection_id, state.group_id())?;
                 let Some(state) = self.pool.polled_state(connection_id, snapshot) else {
                     continue;
                 };
-                state
+                if one_way && !state.has_unsent_one_way() && self.window_closed_ns.is_none() {
+                    self.deferred_picks.push(DeferredPick {
+                        pick: self.pool.defer_completion(connection_id),
+                        one_way: true,
+                    });
+                    self.pool.get_state(connection_id).unwrap()
+                } else {
+                    state
+                }
             } else {
                 state
             };
@@ -2206,20 +2312,10 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             // If the connection reached `max_requests_per_connection` and has
             // no pending requests left, drain any deferred TX timestamps or
             // close now so the next scheduled send initiates a fresh TCP connect.
-            if self.pool.get_state(connection_id).is_some_and(|s| s.reached_request_limit()) {
-                if self.pool.get_state(connection_id).is_some_and(|s| s.has_deferred()) {
-                    self.pool.poll_tx_timestamps_for(connection_id)?;
-                    self.record_deferred();
-                }
-                if self.pool.get_state(connection_id).is_some_and(|s| s.has_deferred()) {
-                    self.pool.begin_drain_for_reconnect(connection_id)?;
-                    continue;
-                }
-                let peer_closes = self.protocols.at(protocol_slot).peer_closes();
-                self.pool.retire_for_reconnect(connection_id, peer_closes)?;
-                if self.window_closed_ns.is_some() {
-                    continue;
-                }
+            if self.pool.get_state(connection_id).is_some_and(|s| s.reached_request_limit())
+                && !self.retire_completed(connection_id, protocol_slot)?
+            {
+                continue;
             }
 
             // Reschedule connection if it can send but isn't on heap
@@ -2248,15 +2344,19 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             self.last_io_ns = now_ns;
         }
         // Driven sends answer the peer at once, like the first send of a round
-        if driven_sends {
-            self.pool.flush_reporting(None::<fn(usize, usize, usize)>)?;
-        }
-        // Requests written once their connections became writable
-        self.record_sent();
-        self.close_write_failures()?;
+        self.finish_driven_writes(driven_sends)?;
         self.expire_connects(timing::time_ns())?;
 
         Ok(())
+    }
+
+    fn finish_driven_writes(&mut self, driven_sends: bool) -> Result<()> {
+        let flushed = if driven_sends {
+            self.pool.flush_reporting(None::<fn(usize, usize, usize)>)
+        } else {
+            Ok(())
+        };
+        self.finish_writes(flushed)
     }
 
     /// Log where `connection_id`'s response stream failed with `error`, in
@@ -2386,8 +2486,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// Complete an in-progress non-blocking reconnect once `poll()` reports it ready.
     /// Returns `true` if a request was queued and needs a flush.
     fn handle_connecting_ready(&mut self, connection_id: usize, group_id: usize) -> Result<bool> {
-        let Some((connect_start_ts, intended_ns, abandoned)) =
-            (match self.pool.finish_reconnect(connection_id) {
+        let Some((connect_start_ts, arrival, abandoned)) =
+            (match self.pool.finish_reconnect_for_pick(connection_id) {
                 Ok(outcome) => outcome,
                 Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
                     self.close_failed(connection_id, group_id, e)?;
@@ -2402,19 +2502,59 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             self.pool.close_for_reconnect(connection_id)?;
             return Ok(false);
         }
-        match self.queue_next_request(connection_id, group_id, intended_ns, Some(connect_start_ts))
-        {
-            Ok(_) => {}
-            Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
+        let queued =
+            self.queue_next_request(connection_id, group_id, arrival, Some(connect_start_ts));
+        let one_way = match queued {
+            Ok((_, one_way, is_measured)) => {
+                self.cap_blocked_sends += u64::from(is_measured && arrival.cap_blocked);
+                one_way
+            }
+            Err(QueueError { error: e, consumed }) => {
+                self.record_sent();
+                if !matches!(e, crate::Error::Connection(_) | crate::Error::Closed(..)) {
+                    return Err(e);
+                }
+                if arrival.cap_blocked && consumed == Some(true) {
+                    self.cap_blocked_sends += 1;
+                }
                 self.close_failed(connection_id, group_id, e)?;
                 return Ok(false);
             }
-            Err(e) => return Err(e),
+        };
+        // A threshold write may already have exhausted the socket's capacity.
+        if !self.pool.get_state(connection_id).unwrap().is_write_blocked() {
+            self.write_queued(connection_id, group_id)?;
         }
-        let protocol = self.protocols.get(&group_id).expect("Protocol not found for group_id");
-        self.pool.try_schedule_connection(connection_id, protocol);
-        self.write_queued(connection_id, group_id)?;
+        let state = self.pool.get_state(connection_id).unwrap();
+        // An accepted one-way opening is rescheduled by its completion event.
+        if !state.is_closed() {
+            if one_way && !state.is_write_blocked() {
+                self.deferred_picks.push(DeferredPick {
+                    pick: self.pool.defer_completion(connection_id),
+                    one_way: true,
+                });
+            } else {
+                self.pool
+                    .try_schedule_connection(connection_id, self.protocols.at(state.protocol_slot));
+            }
+        }
         Ok(true)
+    }
+
+    /// A final reply or accepted one-way write ends the socket's lifetime.
+    /// Return whether the next pick can initiate its replacement now.
+    fn retire_completed(&mut self, connection_id: usize, protocol_slot: usize) -> Result<bool> {
+        if self.pool.get_state(connection_id).is_some_and(|s| s.has_deferred()) {
+            self.pool.poll_tx_timestamps_for(connection_id)?;
+            self.record_deferred();
+            if self.pool.get_state(connection_id).is_some_and(|s| s.has_deferred()) {
+                self.pool.begin_drain_for_reconnect(connection_id)?;
+                return Ok(false);
+            }
+        }
+        let peer_closes = self.protocols.at(protocol_slot).peer_closes();
+        self.pool.retire_for_reconnect(connection_id, peer_closes)?;
+        Ok(self.window_closed_ns.is_none())
     }
 
     /// Close and reschedule any `DrainingForReconnect` connections whose last
@@ -2637,9 +2777,16 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 self.stats.record_failed(group_id, connection_id, failed);
             }
             // Requests it had not sent yet never go out
-            let unsent = state.abandon_unsent();
-            if unsent > 0 {
-                self.stats.record_unsent(group_id, connection_id, unsent, false);
+            let abandoned = state.abandon_unsent_with_write_blocked(true);
+            if abandoned.count > 0 {
+                self.cap_blocked_sends += u64::from(abandoned.reconnect_cap_blocked);
+                self.stats.record_unsent_with_write_blocked(
+                    group_id,
+                    connection_id,
+                    abandoned.count,
+                    false,
+                    abandoned.write_blocked_unsent,
+                );
             }
         }
         let _ = self.pool.close(connection_id);
@@ -2809,28 +2956,52 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// reached, and those still queued behind bytes the transport did not
     /// take, which stop counting as sent if they go out later
     fn record_unsent(&mut self, end_ns: u64) {
+        // Check what prevents the next pick before abandonment marks the
+        // queued measurement requests as warmup.
+        let scheduled = self.pool.count_unsent_with_cap(end_ns, UNSENT_WALK_CAP, |state| {
+            let protocol = self.protocols.at(state.protocol_slot);
+            !protocol.is_done()
+                && !protocol.setup_pending(state.connection_id())
+                && protocol.can_send(state.connection_id())
+        });
         let stats = &mut self.stats;
         let write_blocked_sends = &mut self.write_blocked_sends;
-        self.pool.abandon_unsent_with_write_blocked(
-            |connection_id, group_id, unsent, write_blocked| {
-                stats.record_unsent(group_id, connection_id, unsent, false);
-                *write_blocked_sends += write_blocked;
-            },
-        );
-        for (group_id, connection_id, count, capped, cap_blocked) in
-            self.pool.count_unsent_with_cap(end_ns, UNSENT_WALK_CAP)
-        {
-            if capped {
-                tracing::warn!(
+        self.pool
+            .abandon_unsent_with_write_blocked(|connection_id, group_id, abandoned| {
+                stats.record_unsent_with_write_blocked(
+                    group_id,
                     connection_id,
+                    abandoned.count,
+                    false,
+                    abandoned.write_blocked_unsent,
+                );
+                *write_blocked_sends += abandoned.write_blocked;
+                self.cap_blocked_sends += u64::from(abandoned.reconnect_cap_blocked);
+            });
+        for unsent in scheduled {
+            if unsent.capped {
+                tracing::warn!(
+                    connection_id = unsent.connection_id,
                     cap = UNSENT_WALK_CAP,
                     "Unsent request count stopped at its cap; it is a lower bound"
                 );
             }
-            if cap_blocked {
-                self.cap_blocked_sends = self.cap_blocked_sends.saturating_add(count);
-            }
-            self.stats.record_unsent(group_id, connection_id, count, capped);
+            // A full pipeline draining after quota cannot delay another request.
+            let protocol =
+                self.protocols.get(&unsent.group_id).expect("Protocol not found for group_id");
+            let write_blocked = if protocol.is_done() {
+                0
+            } else {
+                self.cap_blocked_sends = self.cap_blocked_sends.saturating_add(unsent.cap_blocked);
+                unsent.write_blocked
+            };
+            stats.record_unsent_with_write_blocked(
+                unsent.group_id,
+                unsent.connection_id,
+                unsent.count,
+                unsent.capped,
+                write_blocked,
+            );
         }
     }
 
@@ -2883,7 +3054,13 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 timed_out += left.unanswered;
             }
             if left.unsent > 0 {
-                self.stats.record_unsent(left.group_id, left.connection_id, left.unsent, false);
+                self.stats.record_unsent_with_write_blocked(
+                    left.group_id,
+                    left.connection_id,
+                    left.unsent,
+                    false,
+                    left.write_blocked_unsent,
+                );
                 self.write_blocked_sends += left.write_blocked;
                 unsent += left.unsent;
             }
@@ -3168,6 +3345,359 @@ mod split_fuzz;
 mod piece_tests;
 
 #[cfg(test)]
+mod backpressure_matrix {
+    use super::*;
+    use crate::scheduler::{
+        FixedRatePolicy, GroupDispatchScheduler, PolicyScheduler, UniformPolicyScheduler,
+    };
+    use crate::stats::SamplingPolicy;
+    use xylem_transport::{RecvOutcome, Result as IoResult, SendProgress, SendReceipt, Timestamp};
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum Case {
+        Cap,
+        GroupCap,
+        Staggered,
+        First,
+        Slow,
+        Boundary,
+        PauseThenBlock,
+        Recovered,
+        Pause,
+        WarmupReblock,
+        GroupWarmupReblock,
+        WarmupCleanReblock,
+        GroupWarmupCleanReblock,
+        WarmupCap,
+        WarmupRecoveredPause,
+    }
+    use Case::*;
+
+    // The peer controls only I/O readiness and the clock. The worker runs its
+    // normal scheduler, pending queue, measurement cutoff and drain.
+    pub struct Peer {
+        case: Case,
+        start: Option<u64>,
+        replies: Vec<Option<Vec<u8>>>,
+        sent: usize,
+        writable: bool,
+        draining: bool,
+    }
+
+    impl TransportFactory for Case {
+        type Group = Peer;
+
+        fn create_group(&self) -> IoResult<Peer> {
+            Ok(Peer {
+                case: *self,
+                start: None,
+                replies: vec![],
+                sent: 0,
+                writable: false,
+                draining: false,
+            })
+        }
+    }
+
+    impl Case {
+        pub fn duration(self) -> Duration {
+            Duration::from_millis(match self {
+                Cap | GroupCap => 50,
+                Staggered => 8,
+                Slow => 16_000,
+                _ if !self.warmup().is_zero() => 4_000,
+                _ => 2_000,
+            })
+        }
+
+        fn warmup_release_us(self) -> Option<u64> {
+            match self {
+                WarmupReblock
+                | GroupWarmupReblock
+                | WarmupCleanReblock
+                | GroupWarmupCleanReblock
+                | WarmupCap => Some(3_998_500),
+                WarmupRecoveredPause => Some(500),
+                _ => None,
+            }
+        }
+
+        pub fn warmup(self) -> Duration {
+            Duration::from_secs(u64::from(self.warmup_release_us().is_some()))
+        }
+
+        pub fn depth(self) -> usize {
+            if matches!(self, WarmupCap) {
+                1
+            } else {
+                2
+            }
+        }
+
+        pub fn group(self) -> bool {
+            matches!(self, GroupCap | Staggered | GroupWarmupReblock | GroupWarmupCleanReblock)
+        }
+
+        pub fn echo(self) -> bool {
+            matches!(self, Cap | GroupCap | Staggered)
+        }
+    }
+
+    impl ConnectionGroup for Peer {
+        fn add_connection(&mut self, _: &SocketAddr) -> IoResult<usize> {
+            self.replies.push(None);
+            Ok(self.len() - 1)
+        }
+
+        fn len(&self) -> usize {
+            self.replies.len()
+        }
+
+        fn open_ntcp_window(&mut self, start: u64) {
+            self.start = Some(start);
+        }
+
+        fn send(&mut self, _: usize, _: &[u8]) -> IoResult<SendReceipt> {
+            unreachable!("stream writes use try_send")
+        }
+
+        fn try_send(&mut self, id: usize, data: &[u8]) -> IoResult<SendProgress> {
+            let accept = self.draining
+                || match self.case {
+                    Cap | GroupCap => self.sent == 0,
+                    Staggered => self.sent < 2,
+                    First => false,
+                    Slow => std::mem::take(&mut self.writable),
+                    Boundary => self.sent < 1999,
+                    PauseThenBlock => self.sent < 1500,
+                    Recovered => self.writable,
+                    Pause => true,
+                    // The first accepted chunk finishes warmup. Allow zero,
+                    // one or 3000 clean measured chunks before blocking again.
+                    WarmupReblock | GroupWarmupReblock | WarmupCap => {
+                        self.writable && self.sent == 0
+                    }
+                    WarmupCleanReblock | GroupWarmupCleanReblock => self.writable && self.sent < 2,
+                    WarmupRecoveredPause => self.writable && self.sent < 3001,
+                };
+            if accept {
+                self.sent += 1;
+                if self.case.echo() {
+                    assert!(self.replies[id].replace(data.to_vec()).is_none());
+                }
+            }
+            let receipt = SendReceipt { timestamp: Timestamp::now(), tx: None };
+            Ok(SendProgress {
+                accepted: if accept { data.len() } else { 0 },
+                receipt,
+            })
+        }
+
+        fn recv(&mut self, id: usize, buf: &mut [u8]) -> IoResult<RecvOutcome> {
+            let Some(bytes) = self.replies[id].take() else {
+                return Ok(RecvOutcome::WouldBlock);
+            };
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            Ok(RecvOutcome::Data {
+                len: bytes.len(),
+                timestamp: Timestamp::now(),
+            })
+        }
+
+        fn poll(&mut self, _: Duration, ready: &mut Vec<usize>) -> IoResult<()> {
+            ready.clear();
+            let Some(start) = self.start else {
+                // No readiness during timed warmup. open_ntcp_window supplies
+                // the measurement epoch, independent of the host clock.
+                timing::test_clock::advance(self.case.warmup());
+                return Ok(());
+            };
+            let elapsed = Duration::from_nanos(timing::time_ns() - start);
+            if elapsed >= self.case.duration() {
+                self.draining = true;
+                ready.extend(0..self.len());
+                return Ok(());
+            }
+            // Poll at each millisecond, except for the earlier replies and
+            // the client pauses. Release conn0 just before the 5 ms arrival
+            // so the clock's per-read ticks cannot move it across that pick.
+            let us = elapsed.as_micros() as u64;
+            let mut next = match (self.case, us) {
+                (Staggered, 1000..1500) => 1500,
+                (Staggered, 4000..4900) => 4900,
+                (Recovered, 0..500) => 500,
+                (PauseThenBlock, 1_499_000..1_500_000) => 1_999_500,
+                (Pause, 1_499_000..1_500_000) => 2_000_000,
+                (WarmupRecoveredPause, 2_999_000..3_000_000) => 3_999_500,
+                // A small clean chunk flushes at the end of the send pass.
+                // Let the next pick block before the final 3999 ms arrival.
+                (WarmupCleanReblock | GroupWarmupCleanReblock, 3_998_500..3_998_750) => 3_998_750,
+                _ => (us / 1000 + 1) * 1000,
+            };
+            if let Some(at) = self.case.warmup_release_us().filter(|&t| us < t && t <= next) {
+                next = at;
+                self.writable = true;
+                ready.push(0);
+            }
+            timing::test_clock::advance(Duration::from_micros(next) - elapsed);
+            match (self.case, next) {
+                (Cap | GroupCap, 11_000) | (Staggered, 4900) => ready.push(0),
+                (Staggered, 1500) => ready.push(1),
+                // One recovery at 0.5 ms, or one chunk every odd millisecond.
+                (Recovered, 500) | (Slow, _) if !next.is_multiple_of(2000) => {
+                    self.writable = true;
+                    ready.push(0);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn close(&mut self, _: usize) -> IoResult<()> {
+            Ok(())
+        }
+
+        fn close_all(&mut self) -> IoResult<()> {
+            Ok(())
+        }
+    }
+
+    pub fn run<P: Protocol>(
+        case: Case,
+        protocol: P,
+        publish: impl Fn(usize, Arc<AtomicU64>, ScanBucket) -> bool + Send + 'static,
+    ) -> Worker<Peer, P> {
+        let _clock = timing::test_clock::TestClock::start();
+        let duration = case.duration();
+        let width = duration / if case.echo() { 16 } else { 4 };
+        let rate = if matches!(case, Cap | GroupCap) {
+            100.0
+        } else {
+            1000.0
+        };
+        let scheduler: Box<dyn PolicyScheduler> = if case.group() {
+            Box::new(GroupDispatchScheduler::new(Box::new(FixedRatePolicy::new(rate))))
+        } else {
+            Box::new(UniformPolicyScheduler::fixed_rate(rate))
+        };
+        let mut worker = Worker::new(
+            &case,
+            protocol,
+            TupleStatsCollector::new(SamplingPolicy::Unlimited, width),
+            WorkerConfig {
+                target: "127.0.0.1:1".parse().unwrap(),
+                duration,
+                conn_count: if matches!(case, Staggered) { 2 } else { 1 },
+                max_pending_per_conn: case.depth(),
+                drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            },
+            scheduler,
+        )
+        .unwrap();
+        worker.set_warmup(case.warmup());
+        if case.echo() {
+            worker.set_max_requests_per_connection(0, Some(2));
+        } else {
+            worker.scanning = true;
+            let deadline = worker.deadline.clone();
+            worker.stream_buckets(
+                width,
+                duration,
+                Box::new(move |k, b| publish(k, deadline.clone(), b)),
+            );
+        }
+        let start = timing::time_ns();
+        worker.run_at(start).unwrap();
+        if !case.warmup().is_zero() {
+            assert_eq!(worker.stats().experiment_start_ns(), start + 1_000_000_000);
+            assert_eq!(worker.stats().measurement_end_ns(), Some(start + 5_000_000_000));
+        }
+        assert!(!worker.drain_exhausted, "{case:?}");
+        assert!(worker.connection_reports().iter().all(|c| !c.stalled));
+        worker
+    }
+
+    #[test]
+    fn cap_release_while_the_last_write_still_holds_the_schedule() {
+        for (case, completed, unsent, blocked, cap) in
+            [(Cap, 1, 4, 4, 0), (GroupCap, 1, 4, 4, 0), (Staggered, 2, 6, 5, 1)]
+        {
+            let worker = run(case, xylem_protocols::XylemEchoProtocol::default(), |_, _, _| true);
+            let q = worker.stats().request_counts_global();
+            assert_eq!((q.sent, q.completed), (completed, completed), "{case:?}");
+            assert_eq!((q.unsent, q.write_blocked_unsent), (unsent, blocked), "{case:?}");
+            assert_eq!(worker.cap_blocked_sends(), cap, "{case:?}");
+            assert_eq!(worker.write_blocked_sends(), completed, "{case:?}");
+        }
+    }
+
+    #[test]
+    fn stream_distinguishes_a_slow_sink_from_a_client_pause_and_a_cutoff_write() {
+        use xylem_protocols::{StreamConfig, StreamProtocol};
+        let config = StreamConfig { chunk_size: 16, ..Default::default() };
+        for (case, sent, unsent, blocked, writes) in [
+            (First, 0, 2000, 2000, 1),
+            (Slow, 8000, 8000, 1, 8001),
+            (Boundary, 1999, 1, 1, 1),
+            (PauseThenBlock, 1500, 500, 1, 1),
+            (Recovered, 2000, 0, 0, 1),
+            (Pause, 1500, 500, 0, 0),
+        ] {
+            let worker = run(case, StreamProtocol::from_config(&config).unwrap(), |_, _, _| true);
+            let q = worker.stats().request_counts_global();
+            assert_eq!((q.sent, q.completed, q.one_way_sent), (0, 0, sent), "{case:?}");
+            assert_eq!((q.unsent, q.write_blocked_unsent), (unsent, blocked), "{case:?}");
+            assert_eq!(q.offered(), sent + unsent);
+            assert_eq!((worker.write_blocked_sends(), worker.cap_blocked_sends()), (writes, 0));
+            assert_eq!(worker.stats().aggregate_global(case.duration()).tx_bytes, sent * 16);
+            assert_eq!(
+                worker.connection_reports()[0].bytes.sent,
+                (sent + u64::from(blocked > 0)) * 16
+            );
+        }
+    }
+
+    #[test]
+    fn timed_warmup_recovery_distinguishes_write_blockage_from_a_later_pause() {
+        use xylem_protocols::{StreamConfig, StreamProtocol};
+        let config = StreamConfig { chunk_size: 16, ..Default::default() };
+        for (case, sent, blocked, cap) in [
+            (WarmupReblock, 0, 4000, 0),
+            (GroupWarmupReblock, 0, 4000, 0),
+            (WarmupCleanReblock, 1, 3999, 0),
+            (GroupWarmupCleanReblock, 1, 3999, 0),
+            (WarmupCap, 0, 0, 4000),
+            (WarmupRecoveredPause, 3000, 1, 0),
+        ] {
+            let worker = run(case, StreamProtocol::from_config(&config).unwrap(), |_, _, _| true);
+            let q = worker.stats().request_counts_global();
+            assert_eq!(
+                (q.sent, q.completed, q.one_way_sent, q.one_way_blocked_late),
+                (0, 0, sent, 0),
+                "{case:?}"
+            );
+            assert_eq!(
+                (q.offered(), q.unsent, q.write_blocked_unsent),
+                (4000, 4000 - sent, blocked),
+                "{case:?}"
+            );
+            assert!(!q.unsent_capped);
+            assert_eq!(
+                (worker.write_blocked_sends(), worker.cap_blocked_sends()),
+                (1, cap),
+                "{case:?}"
+            );
+            // The warmup write completes in-window and the last write in
+            // drain. Only the clean measured chunks contribute to stats.
+            let report = worker.connection_reports()[0];
+            assert_eq!(worker.stats().aggregate_global(case.duration()).tx_bytes, sent * 16);
+            assert_eq!(report.window_bytes.unwrap().sent, (sent + 1) * 16);
+            assert_eq!(report.bytes.sent, (sent + 2) * 16);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
@@ -3202,6 +3732,8 @@ mod tests {
         /// Responses to these requests are error replies of the given kind
         errors: HashMap<u64, &'static str>,
         miss: bool,
+        /// Generate one-way requests after setup and protocol warmup.
+        one_way: bool,
         /// Bytes each request carries after its 8-byte ID
         padding: usize,
         /// Responses are [`tagged`]: the parser fails on any other tag
@@ -3241,6 +3773,9 @@ mod tests {
             }
             let mut data = id.to_le_bytes().to_vec();
             data.resize(8 + self.padding, 0);
+            if self.one_way {
+                return Request::one_way(data, id);
+            }
             Request::measurement(data, id)
         }
 
@@ -4703,6 +5238,7 @@ mod tests {
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.completed), (2, 2));
         assert_eq!((counts.unsent, counts.timed_out, counts.failed), (1, 0, 0));
+        assert_eq!(counts.write_blocked_unsent, 1);
         assert_eq!(worker.write_blocked_sends(), 1);
         // Nothing moved for the whole drain of a second
         assert_eq!(stalled(&worker), [true]);
@@ -4848,6 +5384,7 @@ mod tests {
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.completed), (3, 3));
         assert_eq!((counts.unsent, counts.timed_out, counts.failed), (0, 0, 0));
+        assert_eq!(counts.write_blocked_unsent, 0);
         assert_eq!(worker.write_blocked_sends(), 1);
         assert_eq!(stalled(&worker), [false]);
     }
@@ -4862,6 +5399,8 @@ mod tests {
         worker.process_responses(Duration::ZERO).unwrap();
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.failed, counts.unsent), (1, 1, 1));
+        assert_eq!(counts.write_blocked_unsent, 1);
+        assert_eq!(worker.write_blocked_sends(), 0);
     }
 
     #[test]
@@ -5669,8 +6208,10 @@ mod tests {
 
     #[test]
     fn a_connection_stuck_in_setup_intends_no_sends() {
-        for report_setup in [false, true] {
+        let _clock = timing::test_clock::TestClock::start();
+        for (report_setup, blocked) in [(false, false), (true, false), (true, true)] {
             let factory = FakeFactory::default();
+            factory.0.lock().unwrap().accept_limit = blocked.then_some(0);
             let mut worker =
                 fake_worker(&factory, 100, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
             let protocol = worker.protocols.get_mut(&0).unwrap();
@@ -5684,11 +6225,13 @@ mod tests {
             // Otherwise the setup request takes the unanchored schedule's
             // first slot, due at once
             worker.send_requests().unwrap();
-            assert_eq!(factory.0.lock().unwrap().sent.len(), 1);
+            assert_eq!(worker.pool.get_state(0).unwrap().is_write_blocked(), blocked);
+            assert_eq!(factory.0.lock().unwrap().sent.len(), usize::from(!blocked));
             // The setup reply never arrives
             worker.record_unsent(start + 20_000_000_000);
             let counts = worker.stats.request_counts_global();
             assert_eq!((counts.sent, counts.unsent), (0, 0), "report_setup {report_setup}");
+            assert_eq!((counts.write_blocked_unsent, worker.write_blocked_sends()), (0, 0));
         }
     }
 
@@ -6243,7 +6786,275 @@ mod tests {
         worker.record_unsent(end_ns);
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.unsent, counts.unsent_capped), (1, 49, false));
+        assert_eq!(counts.write_blocked_unsent, 0);
         assert_eq!(worker.stats.request_counts(0).unsent, 49);
+    }
+
+    #[test]
+    fn ordinary_pipelines_count_only_blocked_writes_still_queued_at_cutoff() {
+        let _clock = timing::test_clock::TestClock::start();
+        // Four arrivals. The first completes, possibly after a blocked write.
+        // The others are either queued behind a blocked write or still on the schedule.
+        for (recovered, queued, depth, cap_blocked) in [
+            (true, 0, 4, 0),
+            (true, 1, 4, 0),
+            (false, 1, 4, 0),
+            (false, 3, 4, 0),
+            (false, 1, 1, 2),
+        ] {
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().accept_limit = recovered.then_some(0);
+            let mut worker =
+                fake_worker(&factory, depth, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
+            let start = timing::time_ns();
+            worker.anchor_schedules(start);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            if recovered {
+                let mut io = factory.0.lock().unwrap();
+                (io.accept_limit, io.writable) = (None, true);
+                drop(io);
+                worker.process_responses(Duration::ZERO).unwrap();
+            }
+            reply_to_last(&factory.0, 0);
+            worker.process_responses(Duration::ZERO).unwrap();
+            assert_eq!(worker.write_blocked_sends(), u64::from(recovered));
+
+            factory.0.lock().unwrap().accept_limit = Some(0);
+            for i in 1..=queued {
+                timing::busy_wait_until(start + i * 1_000_000);
+                assert_eq!(worker.send_requests().unwrap(), 1);
+            }
+            let end = start + 4_000_000;
+            timing::busy_wait_until(end);
+            assert_eq!(worker.pool.get_state(0).unwrap().is_write_blocked(), queued > 0);
+            worker.record_unsent(end);
+            let counts = worker.stats.request_counts_global();
+            assert_eq!((counts.sent, counts.completed, counts.unsent), (1, 1, 3));
+            assert!(!counts.unsent_capped);
+            assert_eq!(counts.write_blocked_unsent, queued);
+            assert_eq!(worker.write_blocked_sends(), u64::from(recovered) + queued);
+            assert_eq!(worker.cap_blocked_sends(), cap_blocked);
+        }
+    }
+
+    #[test]
+    fn a_blocked_final_request_holds_back_the_schedule_until_reconnect() {
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().user_stream = true;
+        let mut worker =
+            fake_worker(&factory, 2, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
+        worker.set_max_requests_per_connection(0, Some(1));
+        let start = timing::time_ns();
+        worker.anchor_schedules(start);
+        for i in 0..997 {
+            timing::busy_wait_until(start + i * 1_000_000);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            reply_to_last(&factory.0, 0);
+            worker.process_responses(Duration::ZERO).unwrap();
+        }
+        factory.0.lock().unwrap().accept_limit = Some(0);
+        timing::busy_wait_until(start + 997_000_000);
+        assert_eq!(worker.send_requests().unwrap(), 1);
+        assert_eq!(factory.0.lock().unwrap().reconnect_started.len(), 997);
+        let state = worker.pool.get_state(0).unwrap();
+        assert!(state.is_write_blocked() && !state.can_send() && !state.is_on_heap());
+        assert_eq!(state.pending_count(), 1);
+
+        // The arrivals at 998 and 999 ms cannot initiate their reconnect.
+        let end = start + 1_000_000_000;
+        timing::busy_wait_until(end);
+        assert_eq!(worker.send_requests_before(end, end).unwrap(), 0);
+        worker.record_unsent(end);
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.completed), (997, 997));
+        assert_eq!(worker.stats.window_requests(), 997);
+        assert_eq!((counts.unsent, counts.write_blocked_unsent), (3, 3));
+        assert!(!counts.unsent_capped);
+        assert_eq!((worker.write_blocked_sends(), worker.cap_blocked_sends()), (1, 0));
+    }
+
+    #[test]
+    fn the_final_request_must_still_be_a_blocked_measurement_write() {
+        let _clock = timing::test_clock::TestClock::start();
+        for (warmup, recover, protocol_limit, delay_ms, expected) in [
+            (true, false, None, 0, 0),
+            (false, true, None, 0, 0),
+            (false, false, Some(1), 0, 1),
+            (false, false, None, 0, 3),
+            (false, false, None, 1, 2),
+            (false, false, None, 3, 1),
+        ] {
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().accept_limit = Some(0);
+            let mut worker =
+                fake_worker(&factory, 2, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
+            worker.set_max_requests_per_connection(0, Some(1));
+            let protocol = worker.protocols.get_mut(&0).unwrap();
+            protocol.warmup = u64::from(warmup);
+            protocol.limit = protocol_limit;
+            let start = timing::time_ns();
+            let end = start + 3_000_000;
+            worker.anchor_schedules(start);
+            // A send pass can start late, even after the window closed.
+            timing::test_clock::advance(Duration::from_millis(delay_ms));
+            assert_eq!(worker.send_requests_before(start, end).unwrap(), 1);
+            if recover {
+                let mut io = factory.0.lock().unwrap();
+                (io.accept_limit, io.writable) = (None, true);
+                drop(io);
+                worker.process_responses(Duration::ZERO).unwrap();
+            }
+            let state = worker.pool.get_state(0).unwrap();
+            assert!(!state.can_send() && !state.is_on_heap());
+            assert_eq!(state.is_write_blocked(), !recover);
+            timing::busy_wait_until(end);
+            worker.record_unsent(end);
+            let counts = worker.stats.request_counts_global();
+            let queued = u64::from(!recover && !warmup);
+            assert_eq!((counts.unsent, counts.write_blocked_unsent), (2 + queued, expected));
+            assert_eq!(worker.write_blocked_sends(), u64::from(!warmup));
+            assert_eq!(worker.cap_blocked_sends(), 0);
+        }
+    }
+
+    #[test]
+    fn a_blocked_queue_only_holds_back_arrivals_due_after_the_final_pick() {
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().accept_limit = Some(0);
+        let mut worker =
+            fake_worker(&factory, 3, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
+        worker.set_max_requests_per_connection(0, Some(2));
+        let start = timing::time_ns();
+        worker.anchor_schedules(start);
+        assert_eq!(worker.send_requests().unwrap(), 1);
+        let state = worker.pool.get_state(0).unwrap();
+        assert!(state.is_write_blocked() && state.is_on_heap());
+
+        // The client stalls while the connection still has room for the
+        // 1 ms arrival. By the time it queues it, 2 ms is already overdue.
+        timing::busy_wait_until(start + 2_500_000);
+        assert_eq!(worker.send_requests().unwrap(), 1);
+        let state = worker.pool.get_state(0).unwrap();
+        assert!(state.is_write_blocked() && !state.is_on_heap());
+        assert_eq!(state.pending_count(), 2);
+        timing::busy_wait_until(start + 5_000_000);
+        worker.record_unsent(start + 5_000_000);
+        let counts = worker.stats.request_counts_global();
+        // Both queued requests and the 3 and 4 ms arrivals, out of five.
+        assert_eq!((counts.sent, counts.unsent, counts.write_blocked_unsent), (0, 5, 4));
+        assert_eq!((worker.write_blocked_sends(), worker.cap_blocked_sends()), (2, 0));
+    }
+
+    #[test]
+    fn dispatched_arrivals_require_every_connection_of_their_dispatcher_to_be_blocked() {
+        use crate::scheduler::{FixedRatePolicy, GroupDispatchScheduler};
+        let _clock = timing::test_clock::TestClock::start();
+        // Two dispatchers of the same group, two connections each. Only
+        // the first connection of the first dispatcher gets its write out.
+        // After one round both have an idle connection. After two, only
+        // the second dispatcher is entirely blocked on writes.
+        // If the second pick runs late, only arrivals due after both
+        // members blocked count. The first member alone cannot hold them up.
+        for (second_ms, writes, blocked) in
+            [(None, 1, 1), (Some(1), 3, 5), (Some(2), 3, 4), (Some(3), 3, 3)]
+        {
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().capacity = Some(8);
+            let scheduler =
+                || Box::new(GroupDispatchScheduler::new(Box::new(FixedRatePolicy::new(1000.0))));
+            let mut worker = Worker::new_multi_group(
+                &factory,
+                HashMap::from([(0, FakeProtocol::default())]),
+                TupleStatsCollector::default(),
+                WorkerConfig {
+                    target: "127.0.0.1:1".parse().unwrap(),
+                    duration: Duration::from_millis(4),
+                    conn_count: 4,
+                    max_pending_per_conn: 2,
+                    drain_timeout: FAKE_DRAIN_TIMEOUT,
+                },
+                vec![(0, 2, 2, scheduler()), (0, 2, 2, scheduler())],
+            )
+            .unwrap();
+            worker.set_max_requests_per_connection(0, Some(1));
+            let start = timing::time_ns();
+            worker.anchor_schedules(start);
+            assert_eq!(worker.send_requests().unwrap(), 2);
+            if let Some(ms) = second_ms {
+                timing::busy_wait_until(start + ms * 1_000_000);
+                assert_eq!(worker.send_requests().unwrap(), 2);
+            }
+            let ready = worker
+                .pool
+                .connection_ids()
+                .iter()
+                .filter(|&&id| worker.pool.get_state(id).unwrap().is_on_heap())
+                .count();
+            assert_eq!(ready, if second_ms.is_some() { 0 } else { 2 });
+            let end = start + 4_000_000;
+            timing::busy_wait_until(end);
+            worker.record_unsent(end);
+            let counts = worker.stats.request_counts_global();
+            assert_eq!((counts.sent, counts.unsent, counts.write_blocked_unsent), (1, 7, blocked));
+            assert_eq!((worker.write_blocked_sends(), worker.cap_blocked_sends()), (writes, 0));
+        }
+    }
+
+    #[test]
+    fn write_blocked_unsent_stays_with_its_group_on_a_shared_worker() {
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        // Each write takes group 0's whole request but only half of group 1's.
+        factory.0.lock().unwrap().accept_limit = Some(8);
+        let padded = FakeProtocol { padding: 8, ..Default::default() };
+        let mut worker = Worker::new_multi_group(
+            &factory,
+            HashMap::from([(0, FakeProtocol::default()), (1, padded)]),
+            TupleStatsCollector::default(),
+            WorkerConfig {
+                target: "127.0.0.1:1".parse().unwrap(),
+                duration: Duration::from_millis(3),
+                conn_count: 2,
+                max_pending_per_conn: 4,
+                drain_timeout: FAKE_DRAIN_TIMEOUT,
+            },
+            vec![
+                (1, 1, 4, Box::new(UniformPolicyScheduler::fixed_rate(250.0))),
+                (0, 1, 4, Box::new(UniformPolicyScheduler::fixed_rate(1000.0))),
+            ],
+        )
+        .unwrap();
+        let start = timing::time_ns();
+        worker.anchor_schedules(start);
+        assert_eq!(worker.send_requests().unwrap(), 2);
+
+        // Skip the next two arrivals of group 0. Group 1 is next due at 4 ms.
+        let end = start + 3_000_000;
+        timing::busy_wait_until(end);
+        worker.record_unsent(end);
+        let scheduled = worker.stats.request_counts(0);
+        let blocked = worker.stats.request_counts(1);
+        let total = worker.stats.request_counts_global();
+        assert_eq!((scheduled.sent, scheduled.unsent, scheduled.write_blocked_unsent), (1, 2, 0));
+        assert_eq!((blocked.sent, blocked.unsent, blocked.write_blocked_unsent), (0, 1, 1));
+        assert_eq!((total.sent, total.unsent, total.write_blocked_unsent), (1, 3, 1));
+        assert_eq!(worker.write_blocked_sends(), 1);
+    }
+
+    #[test]
+    fn write_blocked_unsent_excludes_queued_warmup_requests() {
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().accept_limit = Some(0);
+        let mut worker = fake_worker(&factory, 2, Box::new(UniformPolicyScheduler::closed_loop()));
+        worker.protocols.get_mut(&0).unwrap().warmup = 1;
+        worker.config.drain_timeout = Duration::ZERO;
+        assert_eq!(worker.send_requests().unwrap(), 2);
+        worker.drain_responses().unwrap();
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.unsent, counts.write_blocked_unsent), (1, 1));
+        assert_eq!(worker.write_blocked_sends(), 1);
     }
 
     /// Run `worker` at 1000 arrivals/s for 50 ms against a peer that reads 84
@@ -6407,6 +7218,7 @@ mod tests {
         assert_eq!(sent_requests(&factory), 1);
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.unsent, counts.completed, counts.timed_out), (0, 1, 0, 0));
+        assert_eq!((counts.write_blocked_unsent, worker.write_blocked_sends()), (1, 1));
         assert_eq!(worker.verification_coverage(0, 1), Some(0));
     }
 
@@ -6430,7 +7242,9 @@ mod tests {
         assert_eq!((counts.sent, counts.failed, counts.unsent), (1, 1, 1));
         // The failed connection's schedule counts on from after them
         worker.record_unsent(start_ns + 20_000_001);
-        assert_eq!(worker.stats.request_counts_global().unsent, 2);
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.unsent, counts.write_blocked_unsent), (2, 1));
+        assert_eq!(worker.write_blocked_sends(), 0);
     }
 
     /// A worker whose `connections` connections share the arrivals of `policy`
@@ -7757,7 +8571,8 @@ mod tests {
         thread::sleep(Duration::from_millis(10));
         worker.process_responses(Duration::ZERO).unwrap();
         assert!(worker.pool.get_state(0).unwrap().is_closed());
-        assert_eq!(worker.stats.request_counts_global().unsent, 1);
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.unsent, counts.write_blocked_unsent), (1, 0));
         // The peer did not answer the connect in time: the connection is lost
         assert_eq!(lost(&worker), (1, vec![("Connection timeout".into(), 1)]));
     }
@@ -7776,6 +8591,522 @@ mod tests {
             }
             thread::sleep(Duration::from_micros(200));
         }
+    }
+
+    fn check_arrival_counts(
+        worker: &Worker<FakeGroup, FakeProtocol>,
+        intended: u64,
+        counts: (u64, u64, u64),
+        causes: (u64, u64),
+        blocked_writes: u64,
+    ) {
+        let q = worker.stats.request_counts_global();
+        assert!(!q.unsent_capped);
+        assert_eq!(q.offered(), intended);
+        assert_eq!(q.offered(), q.sent + q.one_way_sent + q.unsent);
+        assert_eq!((q.sent, q.one_way_sent, q.unsent), counts);
+        assert_eq!((worker.cap_blocked_sends(), q.write_blocked_unsent), causes);
+        assert_eq!(worker.write_blocked_sends(), blocked_writes);
+    }
+
+    #[test]
+    fn async_reconnect_for_setup_leaves_the_next_arrival_on_the_schedule() {
+        for (reply_ns, cap) in [(1_500_000, 1), (500_000, 0)] {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().reconnect_mode = ReconnectMode::HangAsync;
+            let mut worker =
+                fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
+            worker.set_max_requests_per_connection(0, Some(1));
+            // The final reply releases the slot on the transport's frozen RX clock.
+            let reply = factory.0.lock().unwrap().timestamp.clock_ns();
+            let start = reply - reply_ns;
+            timing::test_clock::advance(Duration::from_nanos(
+                reply.saturating_sub(timing::time_ns()),
+            ));
+            worker.anchor_schedules(start);
+            assert_eq!(worker.send_requests_before(start, start + 1_000_000).unwrap(), 1);
+            let protocol = worker.protocol_mut(0).unwrap();
+            protocol.setup = 2;
+            protocol.report_setup = true;
+            reply_to_last(&factory.0, 0);
+            worker.process_responses(Duration::ZERO).unwrap();
+            let state = worker.pool.get_state(0).unwrap();
+            assert!(state.needs_reconnect());
+            let next = state.intended_send_time();
+            assert_eq!(next, Some(start + 1_000_000));
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            let state = worker.pool.get_state(0).unwrap();
+            assert!(state.is_connecting());
+            let connecting_next = state.intended_send_time();
+            // Cut off before readiness. Only 0 and 1 ms were due, and only
+            // the later reply kept the slot occupied at 1 ms.
+            worker.record_unsent(start + 2_000_000);
+            check_arrival_counts(&worker, 2, (1, 0, 1), (cap, 0), 0);
+            assert_eq!(connecting_next, next);
+        }
+    }
+
+    fn check_one_way_warmup_opening(limit: u64) {
+        use crate::connection::WRITE_BATCH_BYTES;
+        for group in [false, true] {
+            for (padding, blocked) in [(0, false), (WRITE_BATCH_BYTES - 8, false), (0, true)] {
+                let _clock = timing::test_clock::TestClock::start();
+                let factory = FakeFactory::default();
+                // Replies retire the original socket. Switch to one-way
+                // before the warmup pick generates its opening request.
+                let (mut worker, start) = warmup_reconnect(&factory, group, 1, limit, false);
+                let protocol = worker.protocol_mut(0).unwrap();
+                protocol.one_way = true;
+                protocol.padding = padding;
+                let first = start + (limit + 1) * 2_000_000;
+                // In the clean case the first arrival waits only for the
+                // handshake. In the blocked case fill the slot before it is due.
+                let ready = if blocked {
+                    first - 500_000
+                } else {
+                    first + 500_000
+                };
+                timing::busy_wait_until(ready);
+                let mut io = factory.0.lock().unwrap();
+                io.connecting_ready = true;
+                io.accept_limit = blocked.then_some(0);
+                drop(io);
+                worker.process_responses(Duration::ZERO).unwrap();
+                if blocked {
+                    assert!(worker.pool.get_state(0).unwrap().is_write_blocked());
+                    timing::busy_wait_until(first + 500_000);
+                    assert_eq!(worker.send_requests().unwrap(), 0);
+                    let mut io = factory.0.lock().unwrap();
+                    (io.accept_limit, io.writable) = (None, true);
+                    drop(io);
+                    worker.process_responses(Duration::ZERO).unwrap();
+                }
+                let state = worker.pool.get_state(0).unwrap();
+                assert_eq!(state.pending_count(), 0);
+                assert_eq!(state.needs_reconnect(), limit == 1);
+                // At limit one the opening retired its socket. At limit
+                // two the first measured write must retire it instead.
+                for due in [first, first + 2_000_000] {
+                    timing::busy_wait_until(due);
+                    assert_eq!(worker.send_requests().unwrap(), 1);
+                    worker.process_responses(Duration::ZERO).unwrap();
+                    assert_eq!(worker.cap_blocked_sends(), u64::from(blocked));
+                }
+                worker.record_unsent(first + 4_000_000);
+                check_arrival_counts(&worker, 2, (0, 2, 0), (u64::from(blocked), 0), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_write_during_an_async_reconnect_does_not_cap_the_next_arrival() {
+        use crate::connection::WRITE_BATCH_BYTES;
+        use crate::scheduler::FixedRatePolicy;
+        const MS: u64 = 1_000_000;
+        const FULL: usize = WRITE_BATCH_BYTES - 8;
+        for (padding, one_way_opening, blocked) in [
+            (FULL, true, false),
+            (FULL, true, true),
+            (FULL, false, false),
+            (0, true, false),
+            (0, true, true),
+            (0, false, false),
+        ] {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().reconnect_mode = ReconnectMode::Immediate;
+            let mut worker = group_worker(&factory, 2, 1, Box::new(FixedRatePolicy::new(1000.0)));
+            worker.set_max_requests_per_connection(0, Some(2));
+            worker.protocol_mut(0).unwrap().one_way = true;
+            let start = timing::time_ns();
+            worker.anchor_schedules(start);
+            for ms in 0..=4 {
+                timing::busy_wait_until(start + ms * MS);
+                assert_eq!(worker.send_requests().unwrap(), 1);
+            }
+            assert_eq!(factory.0.lock().unwrap().sent_on, [0, 1, 0, 1, 0]);
+            assert!(worker.pool.get_state(1).unwrap().needs_reconnect());
+            assert!(!worker.pool.get_state(0).unwrap().needs_reconnect());
+
+            // The 5 ms pick starts a handshake on 1. The 6 ms write on 0
+            // fails in queue or at flush. Neither leaves a reply outstanding.
+            let protocol = worker.protocol_mut(0).unwrap();
+            protocol.one_way = false;
+            protocol.padding = padding;
+            let mut io = factory.0.lock().unwrap();
+            io.reconnect_mode = ReconnectMode::Async;
+            io.send_error = Some((0, peer_closed));
+            drop(io);
+            let due = start + 7 * MS;
+            timing::busy_wait_until(due + MS / 2);
+            assert_eq!(worker.send_requests().unwrap(), 2);
+            assert!(worker.pool.get_state(0).unwrap().is_closed());
+            assert!(worker.pool.get_state(1).unwrap().is_connecting());
+            let dispatcher = worker.pool.dispatcher_for_test(1);
+            assert_eq!(dispatcher.intended_send_time(), Some(due));
+            assert!(!dispatcher.is_cap_blocked());
+            assert!(!dispatcher.is_arrival_cap_blocked(due), "padding={padding}");
+            assert!(!dispatcher.is_arrival_cap_blocked(0), "padding={padding}");
+
+            timing::busy_wait_until(due + 600_000);
+            worker.protocol_mut(0).unwrap().one_way = one_way_opening;
+            factory.0.lock().unwrap().connecting_ready = true;
+            worker.process_responses(Duration::ZERO).unwrap();
+            worker.protocol_mut(0).unwrap().one_way = false;
+            assert_eq!(factory.0.lock().unwrap().reconnect_finished, [1]);
+            let cutoff = start + 8 * MS;
+            if !one_way_opening {
+                // Only a two-way opening holds the last slot awaiting a reply.
+                assert_eq!(worker.pool.get_state(1).unwrap().pending_count(), 1);
+                assert!(worker.pool.dispatcher_for_test(1).is_cap_blocked());
+                worker.record_unsent(cutoff);
+                check_arrival_counts(&worker, 8, (1, 5, 2), (1, 0), 0);
+                continue;
+            }
+            factory.0.lock().unwrap().accept_limit = blocked.then_some(0);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            worker.record_unsent(cutoff);
+            let b = u64::from(blocked);
+            check_arrival_counts(&worker, 8, (1 - b, 6, 1 + b), (0, b), b);
+        }
+    }
+
+    #[test]
+    fn a_clean_one_way_write_between_async_reconnects_keeps_the_group_below_cap() {
+        use crate::connection::WRITE_BATCH_BYTES;
+        use crate::scheduler::FixedRatePolicy;
+        const MS: u64 = 1_000_000;
+        let outcomes = [0, WRITE_BATCH_BYTES - 8].map(|padding| {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().reconnect_mode = ReconnectMode::Async;
+            let mut worker = group_worker(&factory, 4, 1, Box::new(FixedRatePolicy::new(1000.0)));
+            worker.set_max_requests_per_connection(0, Some(3));
+            let protocol = worker.protocol_mut(0).unwrap();
+            protocol.one_way = true;
+            protocol.padding = padding;
+            let start = timing::time_ns();
+            worker.anchor_schedules(start);
+
+            // Only the 0 ms write blocks. Its socket stays unwritable throughout.
+            factory.0.lock().unwrap().accept_limit = Some(0);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            factory.0.lock().unwrap().accept_limit = None;
+            assert!(worker.pool.get_state(0).unwrap().is_write_blocked());
+
+            // Retire 1, 2, 3 by 9 ms. Finish 1 at 10 ms, 2 and 3 after the
+            // 13 ms send on 1, then 1 again between the retirements of 2 and 3.
+            for ms in 1..=19 {
+                timing::busy_wait_until(start + ms * MS);
+                assert_eq!(worker.send_requests().unwrap(), 1);
+                if matches!(ms, 10 | 13 | 18) {
+                    factory.0.lock().unwrap().connecting_ready = true;
+                    worker.process_responses(Duration::ZERO).unwrap();
+                    factory.0.lock().unwrap().connecting_ready = false;
+                }
+            }
+            // The last three writes put 2, 1 and 3 back on idle in that order.
+            let io = factory.0.lock().unwrap();
+            assert_eq!(io.reconnect_finished, [1, 2, 3, 1]);
+            assert_eq!(&io.sent_on[16..], &[2, 1, 3]);
+            drop(io);
+            assert!(worker.pool.get_state(2).unwrap().needs_reconnect());
+            let clean = worker.pool.get_state(1).unwrap();
+            assert!(clean.can_send() && !clean.needs_reconnect());
+            assert!(worker.pool.get_state(3).unwrap().needs_reconnect());
+            let dispatcher = worker.pool.dispatcher_for_test(0);
+            assert_eq!(dispatcher.idle_count(), 3);
+            assert_eq!(dispatcher.intended_send_time(), Some(start + 20 * MS));
+            assert!(!dispatcher.is_cap_blocked());
+            assert!(!dispatcher.is_arrival_cap_blocked(0));
+
+            // At 20 and 22 ms start handshakes. The 21 ms write on 1 may
+            // still be staged when 3 leaves idle. The 23 ms slot stays available.
+            timing::busy_wait_until(start + 23 * MS + MS / 2);
+            let picks = worker.send_requests().unwrap() + worker.send_requests().unwrap();
+            assert_eq!(picks, 4);
+            let io = factory.0.lock().unwrap();
+            assert_eq!(io.connecting, [2, 3]);
+            assert_eq!(&io.sent_on[19..], &[1, 1]);
+            assert_eq!(io.write_interest, [0]);
+            assert!(io.sent.iter().all(|bytes| bytes.len() == 8 + padding));
+            drop(io);
+
+            // Of 24 arrivals only the original blocked write and the two
+            // pending handshakes remain unsent. Neither clean write waited.
+            worker.record_unsent(start + 24 * MS);
+            let q = worker.stats.request_counts_global();
+            assert!(!q.unsent_capped);
+            assert_eq!(q.offered(), 24);
+            assert_eq!((q.sent, q.one_way_sent, q.unsent), (0, 21, 3));
+            assert_eq!((worker.write_blocked_sends(), q.write_blocked_unsent), (1, 1));
+            let dispatcher = worker.pool.dispatcher_for_test(0);
+            assert!(!dispatcher.is_cap_blocked());
+            (worker.cap_blocked_sends(), !dispatcher.is_arrival_cap_blocked(0))
+        });
+        assert_eq!(outcomes, [(0, true); 2]);
+    }
+
+    #[test]
+    fn one_way_warmup_opening_retires_its_socket_at_request_limit_one() {
+        check_one_way_warmup_opening(1);
+    }
+
+    #[test]
+    fn one_way_warmup_opening_only_caps_arrivals_while_the_write_is_blocked() {
+        check_one_way_warmup_opening(2);
+    }
+
+    #[test]
+    fn staging_a_one_way_write_does_not_cap_an_overdue_arrival() {
+        use crate::connection::WRITE_BATCH_BYTES;
+        use crate::scheduler::FixedRatePolicy;
+        for group in [false, true] {
+            for (padding, blocked, slots) in
+                [(0, false, 2), (WRITE_BATCH_BYTES - 8, false, 2), (0, true, 1), (0, true, 2)]
+            {
+                let _clock = timing::test_clock::TestClock::start();
+                let factory = FakeFactory::default();
+                let mut worker = if group {
+                    group_worker(&factory, 1, 1, Box::new(FixedRatePolicy::new(1000.0)))
+                } else {
+                    fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)))
+                };
+                let protocol = worker.protocol_mut(0).unwrap();
+                protocol.one_way = true;
+                protocol.padding = padding;
+                let start = timing::time_ns();
+                worker.anchor_schedules(start);
+                if blocked {
+                    // The 0 ms write itself waits on transport. Only the 1 ms
+                    // arrival waits on the full slot. Check both prefixes.
+                    factory.0.lock().unwrap().accept_limit = Some(0);
+                    assert_eq!(worker.send_requests().unwrap(), 1);
+                    worker.record_unsent(start + slots * 1_000_000);
+                    check_arrival_counts(&worker, slots, (0, 0, slots), (slots - 1, 1), 1);
+                } else {
+                    // Both 0 and 1 ms are already due. A staged request may
+                    // need a second send round after the first round flushes.
+                    timing::busy_wait_until(start + 1_500_000);
+                    let picks = worker.send_requests().unwrap() + worker.send_requests().unwrap();
+                    assert_eq!(picks, 2);
+                    worker.record_unsent(start + 2_000_000);
+                    check_arrival_counts(&worker, 2, (0, 2, 0), (0, 0), 0);
+                }
+            }
+        }
+    }
+
+    // The 0 ms request retires the original socket. The 2 ms pick has
+    // consumed its arrival but is still connecting when the window opens.
+    fn connecting_at_window_start(
+        factory: &FakeFactory,
+        group: bool,
+        depth: usize,
+    ) -> (Worker<FakeGroup, FakeProtocol>, u64) {
+        warmup_reconnect(factory, group, depth, 1, false)
+    }
+
+    fn warmup_reconnect(
+        factory: &FakeFactory,
+        group: bool,
+        depth: usize,
+        limit: u64,
+        finish_early: bool,
+    ) -> (Worker<FakeGroup, FakeProtocol>, u64) {
+        use crate::scheduler::FixedRatePolicy;
+        factory.0.lock().unwrap().reconnect_mode = ReconnectMode::Async;
+        let mut worker = if group {
+            group_worker(factory, 1, depth, Box::new(FixedRatePolicy::new(500.0)))
+        } else {
+            fake_worker(factory, depth, Box::new(UniformPolicyScheduler::fixed_rate(500.0)))
+        };
+        worker.set_max_requests_per_connection(0, Some(limit));
+        worker.set_connect_timeout(Duration::from_millis(4));
+        // Keep the original socket's reply timestamps before the measured picks.
+        let reply = factory.0.lock().unwrap().timestamp.clock_ns();
+        timing::test_clock::advance(Duration::from_nanos(reply.saturating_sub(timing::time_ns())));
+        let start = timing::time_ns();
+        worker.anchor_schedules(start);
+        worker.in_warmup = true;
+        for i in 0..limit {
+            timing::busy_wait_until(start + i * 2_000_000);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            reply_to_last(&factory.0, 0);
+            worker.process_responses(Duration::ZERO).unwrap();
+        }
+        assert!(worker.pool.get_state(0).unwrap().needs_reconnect());
+        let opening = start + limit * 2_000_000;
+        timing::busy_wait_until(opening);
+        assert_eq!(worker.send_requests().unwrap(), 1);
+        assert!(worker.pool.get_state(0).unwrap().is_connecting());
+
+        let measure = opening + 1_000_000;
+        if finish_early {
+            timing::busy_wait_until(measure - 500_000);
+            factory.0.lock().unwrap().connecting_ready = true;
+            worker.process_responses(Duration::ZERO).unwrap();
+        }
+        timing::busy_wait_until(measure);
+        worker.in_warmup = false;
+        worker.pool.finish_warmup(measure);
+        worker.reschedule_all_connections();
+        worker.stats.start_measurement(measure);
+        worker.send_lag.start(measure, Some(Duration::from_millis(5)));
+        factory.0.lock().unwrap().live_timestamps = true;
+        (worker, start)
+    }
+
+    #[test]
+    fn warmup_reconnect_at_the_window_boundary_caps_the_next_arrivals() {
+        // Replies at 0 and 2 ms retire the socket. Complete the 4 ms opening
+        // on either side of 5 ms and hold its reply through the 10 ms cutoff.
+        for (group, early) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (depth, sent, cap) in [(1, 0, 2), (2, 1, 1)] {
+                let _clock = timing::test_clock::TestClock::start();
+                let factory = FakeFactory::default();
+                let (mut worker, start) = warmup_reconnect(&factory, group, depth, 2, early);
+                if !early {
+                    timing::busy_wait_until(start + 5_500_000);
+                    factory.0.lock().unwrap().connecting_ready = true;
+                    worker.process_responses(Duration::ZERO).unwrap();
+                }
+                assert_eq!(sent_requests(&factory), 3);
+                let state = worker.pool.get_state(0).unwrap();
+                assert_eq!((state.pending_count(), state.measured_pending_count()), (1, 0));
+                // Only depth two has room at 6 ms. Both are full at 8 ms.
+                timing::busy_wait_until(start + 6_000_000);
+                assert_eq!(worker.send_requests().unwrap(), sent);
+                timing::busy_wait_until(start + 8_000_000);
+                assert_eq!(worker.send_requests().unwrap(), 0);
+                worker.record_unsent(start + 10_000_000);
+                let q = worker.stats.request_counts_global();
+                assert_eq!((q.sent, q.unsent, q.offered()), (sent as u64, 2 - sent as u64, 2));
+                assert_eq!((worker.cap_blocked_sends(), q.write_blocked_unsent), (cap, 0));
+                assert_eq!(worker.stats.send_lag_global().sample_count, sent as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_warmup_reconnect_attributes_each_arrival_to_cap_or_write() {
+        for group in [false, true] {
+            for (depth, cap, write) in [(1, 2, 0), (2, 0, 2)] {
+                let _clock = timing::test_clock::TestClock::start();
+                let factory = FakeFactory::default();
+                let (mut worker, start) = connecting_at_window_start(&factory, group, depth);
+                let mut io = factory.0.lock().unwrap();
+                (io.accept_limit, io.connecting_ready) = (Some(0), true);
+                drop(io);
+                worker.process_responses(Duration::ZERO).unwrap();
+                assert!(worker.pool.get_state(0).unwrap().is_write_blocked());
+                // The blocked 2 ms opening is warmup. Only 4 and 6 ms count.
+                worker.record_unsent(start + 8_000_000);
+                let q = worker.stats.request_counts_global();
+                assert_eq!((q.sent, q.unsent, q.offered()), (0, 2, 2));
+                assert_eq!((worker.cap_blocked_sends(), q.write_blocked_unsent), (cap, write));
+                assert_eq!(worker.stats.send_lag_global().sample_count, 0);
+            }
+        }
+    }
+
+    fn reply_to_warmup_opening(factory: &FakeFactory, start: u64) {
+        // RX releases the cap on the transport clock. Keep scheduler time at
+        // 5 ms even if the host takes longer to reach that timestamp.
+        timing::busy_wait_until(start + 5_000_000);
+        while xylem_transport::time_ns() < start + 5_000_000 {
+            std::hint::spin_loop();
+        }
+        reply_to_last(&factory.0, 0);
+    }
+
+    #[test]
+    fn timed_warmup_reconnect_keeps_its_slot_without_measuring_the_request() {
+        for (group, depth) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            let (mut worker, start) = connecting_at_window_start(&factory, group, depth);
+            factory.0.lock().unwrap().connecting_ready = true;
+            worker.process_responses(Duration::ZERO).unwrap();
+            assert_eq!(sent_requests(&factory), 2);
+            let state = worker.pool.get_state(0).unwrap();
+            assert_eq!((state.pending_count(), state.measured_pending_count()), (1, 0));
+            assert!(!state.can_send() && !state.is_on_heap());
+            assert_eq!(worker.stats.send_lag_global().sample_count, 0);
+            assert!(worker.send_lag_summary().is_none());
+
+            // The 4 ms arrival must wait for the warmup reply even at depth 2.
+            timing::busy_wait_until(start + 5_000_000);
+            assert_eq!(worker.send_requests().unwrap(), 0);
+            reply_to_warmup_opening(&factory, start);
+            worker.process_responses(Duration::ZERO).unwrap();
+            assert_eq!(worker.stats.request_counts_global().completed, 0);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            assert!(worker.pool.get_state(0).unwrap().is_connecting());
+            assert_eq!(worker.cap_blocked_sends(), 0);
+            worker.process_responses(Duration::ZERO).unwrap();
+            assert_eq!(worker.stats.send_lag_global().sample_count, 1);
+            assert_eq!(worker.cap_blocked_sends(), u64::from(depth == 1));
+
+            // At depth one the 4 ms pick waited for warmup, then held up 6 ms.
+            worker.record_unsent(start + 8_000_000);
+            let counts = worker.stats.request_counts_global();
+            assert_eq!((counts.sent, counts.unsent, counts.offered()), (1, 1, 2));
+            assert_eq!(worker.cap_blocked_sends(), 2 * u64::from(depth == 1));
+            assert_eq!(counts.write_blocked_unsent, 0);
+        }
+    }
+
+    #[test]
+    fn unfinished_timed_warmup_reconnect_is_never_measured_as_unsent() {
+        use ReconnectMode::{Async, FailFinish};
+        for (group, depth) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+            for mode in [None, Some(Async), Some(FailFinish(peer_closed))] {
+                let _clock = timing::test_clock::TestClock::start();
+                let factory = FakeFactory::default();
+                let (mut worker, start) = connecting_at_window_start(&factory, group, depth);
+                // No readiness, a successful handshake still awaiting its
+                // reply, or a peer refusing the connection before cutoff.
+                if let Some(mode) = mode {
+                    let mut io = factory.0.lock().unwrap();
+                    io.reconnect_mode = mode;
+                    io.connecting_ready = true;
+                    drop(io);
+                    worker.process_responses(Duration::ZERO).unwrap();
+                }
+                let end = start + 5_000_000;
+                timing::busy_wait_until(end);
+                worker.window_closed_ns = Some(end);
+                worker.record_unsent(end);
+                if matches!(mode, Some(Async)) {
+                    reply_to_last(&factory.0, 0);
+                }
+                worker.drain_responses().unwrap();
+                assert!(!worker.pool.get_state(0).unwrap().is_connecting());
+                assert_eq!(lost(&worker).0, u64::from(matches!(mode, Some(FailFinish(_)))));
+                let counts = worker.stats.request_counts_global();
+                assert_eq!((counts.sent, counts.completed, counts.failed), (0, 0, 0));
+                assert_eq!((counts.unsent, counts.offered()), (1, 1), "{mode:?}");
+                assert_eq!(worker.stats.send_lag_global().sample_count, 0);
+                let full = depth == 1 && matches!(mode, Some(Async));
+                assert_eq!(worker.cap_blocked_sends(), u64::from(full));
+            }
+        }
+    }
+
+    #[test]
+    fn timed_warmup_connect_timeout_loses_the_socket_but_no_measured_request() {
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        let (mut worker, start) = connecting_at_window_start(&factory, true, 1);
+        timing::busy_wait_until(worker.pool.next_connect_deadline().unwrap());
+        worker.process_responses(Duration::ZERO).unwrap();
+        assert_eq!(lost(&worker), (1, vec![("Connection timeout".into(), 1)]));
+        assert_eq!(worker.stats.request_counts_global().unsent, 0);
+        worker.record_unsent(start + 8_000_000);
+        assert_eq!(worker.stats.request_counts_global().offered(), 2);
+        assert_eq!(worker.cap_blocked_sends(), 0);
     }
 
     #[test]
@@ -7833,7 +9164,9 @@ mod tests {
             worker.record_unsent(end_ns);
             worker.drain_responses().unwrap();
             assert!(!worker.pool.get_state(0).unwrap().is_connecting());
-            assert!(worker.stats.request_counts_global().unsent >= 1, "{scheduler_kind}");
+            let counts = worker.stats.request_counts_global();
+            assert!(counts.unsent >= 1, "{scheduler_kind}");
+            assert_eq!(counts.write_blocked_unsent, 0, "{scheduler_kind}");
         }
     }
 
@@ -7901,6 +9234,171 @@ mod tests {
     }
 
     #[test]
+    fn a_write_from_timed_warmup_can_hold_the_measurement_schedule() {
+        use crate::scheduler::{FixedRatePolicy, GroupDispatchScheduler};
+        let _clock = timing::test_clock::TestClock::start();
+        for (group, depth, warmup_ms) in [
+            (false, 2, 4),
+            (true, 2, 4),
+            (false, 1, 4),
+            (true, 1, 4),
+            (true, 2, UNSENT_WALK_CAP + 4),
+        ] {
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().accept_limit = Some(0);
+            let scheduler: Box<dyn PolicyScheduler> = if group {
+                Box::new(GroupDispatchScheduler::new(Box::new(FixedRatePolicy::new(1000.0))))
+            } else {
+                Box::new(UniformPolicyScheduler::fixed_rate(1000.0))
+            };
+            let connections = if group { 2 } else { 1 };
+            let mut worker = Worker::new(
+                &factory,
+                OneWayProtocol { chunk_size: 8, ..Default::default() },
+                TupleStatsCollector::default(),
+                WorkerConfig {
+                    target: "127.0.0.1:1".parse().unwrap(),
+                    duration: Duration::from_millis(5),
+                    conn_count: connections,
+                    max_pending_per_conn: depth,
+                    drain_timeout: FAKE_DRAIN_TIMEOUT,
+                },
+                scheduler,
+            )
+            .unwrap();
+            worker.set_warmup(Duration::from_millis(warmup_ms));
+            let io = Arc::clone(&factory.0);
+            let resume = move || {
+                let mut io = io.lock().unwrap();
+                assert!(io.sent.is_empty());
+                assert_eq!(io.write_interest.len(), connections);
+                (io.accept_limit, io.writable) = (None, true);
+            };
+            let hook = MeasurementHook::new(1, || Ok(()), resume);
+            worker.set_measurement_hook(Some(Arc::new(hook)));
+            worker.run_at(timing::time_ns()).unwrap();
+            assert!(!worker.drain_exhausted);
+            assert_eq!(sent_requests(&factory), connections);
+            // The five slots from the window start count, even with more
+            // than a full walk of warmup slots overdue. The warmup chunks
+            // finish in drain and contribute no measured bytes.
+            let counts = worker.stats.request_counts_global();
+            let cap = if depth == 1 { 5 } else { 0 };
+            assert_eq!((counts.sent, counts.one_way_sent, counts.unsent), (0, 0, 5));
+            assert_eq!(counts.write_blocked_unsent, 5 - cap);
+            assert_eq!((worker.write_blocked_sends(), worker.cap_blocked_sends()), (0, cap));
+            assert_eq!(worker.stats.aggregate_global(Duration::from_secs(1)).tx_bytes, 0);
+            assert!(!counts.unsent_capped);
+        }
+    }
+
+    #[test]
+    fn a_protocol_warmup_pick_at_measurement_start_does_not_hold_measured_arrivals() {
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().accept_limit = Some(0);
+        let mut worker = striped_worker(&factory);
+        worker.set_max_requests_per_connection(0, Some(1));
+        worker.protocols.get_mut(&0).unwrap().warmup = 1;
+        // The first slot at 25 ms is protocol warmup. The 125 ms slot
+        // remains on the schedule and the 225 ms slot is outside the window.
+        worker.set_warmup(Duration::from_millis(25));
+        worker.config.duration = Duration::from_millis(200);
+        let io = Arc::clone(&factory.0);
+        let resume = move || {
+            let mut io = io.lock().unwrap();
+            (io.accept_limit, io.writable, io.echo) = (None, true, true);
+        };
+        let hook = MeasurementHook::new(1, || Ok(()), resume);
+        worker.set_measurement_hook(Some(Arc::new(hook)));
+        worker.run_at(timing::time_ns()).unwrap();
+        assert!(!worker.drain_exhausted);
+        assert_eq!(sent_requests(&factory), 1);
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.unsent, counts.write_blocked_unsent), (0, 1, 0));
+        assert_eq!((worker.write_blocked_sends(), worker.cap_blocked_sends()), (0, 0));
+    }
+
+    #[test]
+    fn a_blocked_one_way_write_holds_back_the_schedule_below_the_pending_cap() {
+        use crate::scheduler::{FixedRatePolicy, GroupDispatchScheduler};
+        let _clock = timing::test_clock::TestClock::start();
+        for (group, depth, clean, later) in [
+            (false, 2, 500, 1499),
+            (true, 2, 1, 1000),
+            (false, 1, 1, 1000),
+            (true, 1, 1, 1000),
+            (false, 2, 1, UNSENT_WALK_CAP + 1),
+        ] {
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().capacity = Some(8 * clean as usize);
+            let scheduler: Box<dyn PolicyScheduler> = if group {
+                Box::new(GroupDispatchScheduler::new(Box::new(FixedRatePolicy::new(1000.0))))
+            } else {
+                Box::new(UniformPolicyScheduler::fixed_rate(1000.0))
+            };
+            let mut worker = Worker::new(
+                &factory,
+                OneWayProtocol {
+                    chunk_size: 8,
+                    in_measurement: true,
+                    ..Default::default()
+                },
+                TupleStatsCollector::default(),
+                WorkerConfig {
+                    target: "127.0.0.1:1".parse().unwrap(),
+                    duration: Duration::from_millis(clean + 1 + later),
+                    conn_count: 1,
+                    max_pending_per_conn: depth,
+                    drain_timeout: FAKE_DRAIN_TIMEOUT,
+                },
+                scheduler,
+            )
+            .unwrap();
+            let start = timing::time_ns();
+            worker.anchor_schedules(start);
+            for i in 0..=clean {
+                timing::busy_wait_until(start + i * 1_000_000);
+                assert_eq!(worker.send_requests().unwrap(), 1);
+            }
+            let state = worker.pool.get_state(0).unwrap();
+            assert!(state.is_write_blocked() && !state.can_send() && !state.is_on_heap());
+            assert_eq!(state.pending_count(), 1);
+
+            // Repeated writable notifications that accept zero or a prefix
+            // of the message must not restart the wait for the last byte.
+            for accepted in [0, 2, 0, 1] {
+                timing::test_clock::advance(Duration::from_millis(100));
+                let mut io = factory.0.lock().unwrap();
+                (io.capacity, io.writable) = (Some(accepted), true);
+                drop(io);
+                worker.process_responses(Duration::ZERO).unwrap();
+                assert!(worker.pool.get_state(0).unwrap().is_write_blocked());
+            }
+            assert_eq!(worker.connection_reports()[0].bytes.sent, 8 * clean + 3);
+            let end = start + (clean + 1 + later) * 1_000_000;
+            timing::test_clock::advance(Duration::from_nanos(end - timing::time_ns()));
+            assert_eq!(worker.send_requests_before(end, end).unwrap(), 0);
+            worker.window_closed_ns = Some(end);
+            worker.record_unsent(end);
+            factory.0.lock().unwrap().capacity = None;
+            worker.drain_responses().unwrap();
+            assert!(!worker.pool.get_state(0).unwrap().is_write_blocked());
+            let counts = worker.stats.request_counts_global();
+            let walked = later.min(UNSENT_WALK_CAP);
+            let cap = if depth == 1 { walked } else { 0 };
+            assert_eq!(worker.stats.aggregate_global(Duration::from_secs(1)).tx_bytes, 8 * clean);
+            assert_eq!(counts.one_way_sent, clean);
+            assert_eq!(counts.unsent_capped, later > UNSENT_WALK_CAP);
+            assert_eq!(
+                (counts.sent, counts.unsent, counts.write_blocked_unsent),
+                (0, 1 + walked, 1 + walked - cap)
+            );
+            assert_eq!((worker.write_blocked_sends(), worker.cap_blocked_sends()), (1, cap));
+        }
+    }
+
+    #[test]
     fn one_way_request_completes_without_pending_map_and_reschedules_under_backpressure() {
         let factory = FakeFactory::default();
         let io = factory.0.clone();
@@ -7961,7 +9459,8 @@ mod tests {
         worker.send_requests().unwrap();
         assert!(worker.all_protocols_done());
         assert_eq!(worker.stats.aggregate_global(Duration::from_secs(1)).tx_bytes, 32);
-        assert_eq!(worker.stats.request_counts_global().sent, 0);
+        let q = worker.stats.request_counts_global();
+        assert_eq!((q.sent, q.one_way_sent, q.one_way_blocked_late), (0, 0, 0));
     }
 
     #[test]
@@ -9202,6 +10701,825 @@ mod tests {
                 worker.cap_blocked_sends()
             );
         }
+    }
+
+    fn group_with_one_idle_reconnect(
+        factory: &FakeFactory,
+    ) -> (Worker<FakeGroup, FakeProtocol>, u64) {
+        use crate::scheduler::FixedRatePolicy;
+        let mut worker = group_worker(factory, 2, 1, Box::new(FixedRatePolicy::new(1000.0)));
+        worker.set_max_requests_per_connection(0, Some(1));
+        let start = timing::time_ns();
+        worker.anchor_schedules(start);
+        timing::busy_wait_until(start + 1_000_000);
+        assert_eq!(worker.send_requests().unwrap(), 2);
+        reply_to_last(&factory.0, 1);
+        worker.process_responses(Duration::ZERO).unwrap();
+        assert!(worker.pool.get_state(1).unwrap().needs_reconnect());
+        (worker, start)
+    }
+
+    #[test]
+    fn cap_blocked_sends_when_the_last_idle_pick_leaves_without_rescheduling() {
+        use crate::connection::WRITE_BATCH_BYTES;
+        use ReconnectMode::{Async, FailStart, Immediate};
+
+        for (mode, padding, poll, cap) in [
+            (Some(Async), 0, false, 1),
+            (Some(FailStart(peer_closed)), 0, false, 2),
+            (Some(Immediate), WRITE_BATCH_BYTES, false, 1),
+            (Some(Immediate), WRITE_BATCH_BYTES, true, 1),
+            (Some(Immediate), 0, true, 1),
+            (None, 0, false, 0),
+        ] {
+            let factory = FakeFactory::default();
+            let clock = timing::test_clock::TestClock::start();
+            let (mut worker, start) = group_with_one_idle_reconnect(&factory);
+
+            // Connection 0 stays full. Connection 1 leaves the idle list on
+            // a pending handshake, a failed connect or write, or protocol quota.
+            match mode {
+                Some(Immediate) => {
+                    worker.protocol_mut(0).unwrap().padding = padding;
+                    factory.0.lock().unwrap().send_error = Some((1, peer_closed));
+                }
+                Some(mode) => factory.0.lock().unwrap().reconnect_mode = mode,
+                None => worker.protocol_mut(0).unwrap().quota = Some(2),
+            }
+            timing::busy_wait_until(start + 2_000_000);
+            let connecting = matches!(mode, Some(Async));
+            let picked = matches!(mode, Some(Async | Immediate));
+            assert_eq!(worker.send_requests().unwrap(), usize::from(picked));
+            let state = worker.pool.get_state(1).unwrap();
+            assert!(!state.is_on_heap());
+            assert_eq!(state.is_connecting(), connecting);
+            assert_eq!(state.is_closed(), mode.is_some() && !connecting);
+            assert_eq!(worker.cap_blocked_sends(), 0);
+
+            // Failed writes and pending handshakes took the 2 ms arrival.
+            // Release the remaining slot after the 3 ms arrival in some cases.
+            if poll {
+                // The reply releases the cap at its transport timestamp. Wait on
+                // that same clock once the deterministic picks are complete.
+                assert_eq!(worker.pool.peek_next_ready_time(), None);
+                drop(clock);
+                factory.0.lock().unwrap().live_timestamps = true;
+                timing::busy_wait_until(start + 3_500_000);
+                reply_to_last(&factory.0, 0);
+                worker.process_responses(Duration::ZERO).unwrap();
+                assert!(worker.pool.get_state(0).unwrap().needs_reconnect());
+                assert_eq!(worker.pool.peek_next_ready_time(), Some(start + 3_000_000));
+            }
+            worker.record_unsent(start + 4_000_000);
+            let counts = worker.stats.request_counts_global();
+            assert_eq!((counts.sent, counts.unsent, counts.offered()), (2, 2, 4));
+            assert_eq!(worker.cap_blocked_sends(), cap, "{mode:?} {padding} {poll}");
+        }
+    }
+
+    #[test]
+    fn a_failed_datagram_does_not_retry_the_arrival_on_an_idle_member() {
+        use crate::scheduler::FixedRatePolicy;
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().datagram = true;
+        let mut worker = group_worker(&factory, 2, 1, Box::new(FixedRatePolicy::new(1000.0)));
+        factory.0.lock().unwrap().send_error = Some((0, peer_closed));
+        let start = timing::time_ns();
+        worker.anchor_schedules(start);
+        assert_eq!(worker.send_requests().unwrap(), 1);
+        assert!(factory.0.lock().unwrap().sent.is_empty());
+        assert_eq!(worker.pool.peek_next_ready_time(), Some(start + 1_000_000));
+        timing::busy_wait_until(start + 1_000_000);
+        assert_eq!(worker.send_requests().unwrap(), 1);
+        assert_eq!(factory.0.lock().unwrap().sent_on, [1]);
+        worker.record_unsent(start + 2_000_000);
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.unsent, counts.offered()), (1, 1, 2));
+        assert_eq!(worker.cap_blocked_sends(), 0);
+    }
+
+    #[test]
+    fn a_datagram_accepted_before_write_interest_fails_consumes_its_arrival() {
+        use crate::scheduler::FixedRatePolicy;
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        factory.0.lock().unwrap().datagram = true;
+        let mut worker = group_worker(&factory, 2, 1, Box::new(FixedRatePolicy::new(1000.0)));
+        let start = timing::time_ns();
+        worker.anchor_schedules(start);
+
+        // Block on driven bytes, then accept them and the entire first request.
+        factory.0.lock().unwrap().capacity = Some(0);
+        worker.pool.send_driven(0, b"x").unwrap();
+        {
+            let mut io = factory.0.lock().unwrap();
+            io.capacity = None;
+            io.writable = true;
+            io.clear_interest_error = Some(peer_closed);
+        }
+        assert_eq!(worker.send_requests().unwrap(), 1);
+        assert_eq!(factory.0.lock().unwrap().sent_on, [0]);
+        assert_eq!(worker.pool.peek_next_ready_time(), Some(start + 1_000_000));
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.failed, counts.unsent), (1, 1, 0));
+    }
+
+    #[test]
+    fn a_failed_final_two_way_flush_does_not_cap_a_single_member() {
+        use crate::connection::WRITE_BATCH_BYTES;
+        use crate::scheduler::FixedRatePolicy;
+        enum Outcome {
+            Accepted,
+            WouldBlock,
+            PeerClosed,
+        }
+        use Outcome::*;
+
+        let check = |group, padding, depth, limit, slots: usize, cap| {
+            for write in [Accepted, WouldBlock, PeerClosed] {
+                let _clock = timing::test_clock::TestClock::start();
+                let factory = FakeFactory::default();
+                let mut worker = if group {
+                    group_worker(&factory, 1, depth, Box::new(FixedRatePolicy::new(1000.0)))
+                } else {
+                    let scheduler = UniformPolicyScheduler::fixed_rate(1000.0);
+                    fake_worker(&factory, depth, Box::new(scheduler))
+                };
+                worker.set_max_requests_per_connection(0, limit);
+                worker.protocol_mut(0).unwrap().padding = padding;
+                let start = timing::time_ns();
+                worker.anchor_schedules(start);
+                // Keep the schedule's identity for the history check without
+                // consuming its first arrival, then put the sole member back.
+                let pick = worker.pool.pick_send_at(start).unwrap();
+                worker.reschedule_all_connections();
+                let (sent, cap, writes) = match write {
+                    Accepted => (slots as u64, cap, 0),
+                    WouldBlock => {
+                        factory.0.lock().unwrap().accept_limit = Some(0);
+                        (0, cap, slots as u64)
+                    }
+                    PeerClosed => {
+                        factory.0.lock().unwrap().send_error = Some((0, peer_closed));
+                        (0, 0, 0)
+                    }
+                };
+                timing::busy_wait_until(start + 2_500_000);
+                // Only an immediate peer error stops the second pick at depth two.
+                let closed = matches!(write, PeerClosed);
+                let picks = if closed && padding != 0 { 1 } else { slots };
+                assert_eq!(worker.send_requests().unwrap(), picks);
+                let state = worker.pool.get_state(0).unwrap();
+                assert_eq!(state.is_closed(), closed);
+                assert_eq!(state.is_write_blocked(), matches!(write, WouldBlock));
+                assert_eq!(state.pending_count(), if closed { 0 } else { slots });
+                assert_eq!(factory.0.lock().unwrap().sent.is_empty(), sent == 0);
+                worker.record_unsent(start + 3_000_000);
+                assert_eq!(worker.stats.request_counts_global().failed, 0);
+                check_arrival_counts(&worker, 3, (sent, 0, 3 - sent), (cap, writes), writes);
+                assert!(!worker.pool.is_pick_cap_blocked(pick, 0));
+            }
+        };
+        for group in [false, true] {
+            for padding in [WRITE_BATCH_BYTES - 8, 0] {
+                check(group, padding, 1, None, 1, 2);
+                check(group, padding, 2, None, 2, 1);
+                // The request limit holds the schedule below cap. Both later
+                // arrivals were already due when the 0 ms write blocked.
+                check(group, padding, 2, Some(1), 1, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn retiring_an_accepted_one_way_write_does_not_cap_the_next_arrival() {
+        use crate::connection::WRITE_BATCH_BYTES;
+        use crate::scheduler::FixedRatePolicy;
+        // The small write waits for flush. The threshold write is accepted in queue.
+        for padding in [0, WRITE_BATCH_BYTES - 8] {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            let mut worker = group_worker(&factory, 2, 1, Box::new(FixedRatePolicy::new(1000.0)));
+            worker.set_max_requests_per_connection(0, Some(1));
+            let protocol = worker.protocol_mut(0).unwrap();
+            protocol.one_way = true;
+            protocol.padding = padding;
+            let start = timing::time_ns();
+            worker.anchor_schedules(start);
+            factory.0.lock().unwrap().accept_limit = Some(0);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            assert!(worker.pool.get_state(0).unwrap().is_write_blocked());
+            assert_eq!(worker.pool.dispatcher_for_test(0).idle_count(), 1);
+
+            // The 1 ms write retires member 1. The 2 ms arrival is still due
+            // when that member returns to idle at the end of the round.
+            factory.0.lock().unwrap().accept_limit = None;
+            timing::busy_wait_until(start + 2_500_000);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            assert!(worker.pool.get_state(1).unwrap().needs_reconnect());
+            assert_eq!(factory.0.lock().unwrap().sent_on, [1]);
+            worker.record_unsent(start + 3_000_000);
+            check_arrival_counts(&worker, 3, (0, 1, 2), (0, 1), 1);
+            let dispatcher = worker.pool.dispatcher_for_test(1);
+            assert_eq!(dispatcher.idle_count(), 1);
+            assert!(!dispatcher.is_arrival_cap_blocked(0), "padding={padding}");
+        }
+    }
+
+    #[test]
+    fn a_blocked_one_way_flush_does_not_cap_the_member_already_picked() {
+        use crate::connection::WRITE_BATCH_BYTES;
+        use crate::scheduler::FixedRatePolicy;
+        // The threshold write blocks before the next pick. The small write
+        // blocks in the flush after member 1 has left the idle list.
+        for padding in [WRITE_BATCH_BYTES - 8, 0] {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            let mut worker = group_worker(&factory, 2, 1, Box::new(FixedRatePolicy::new(1000.0)));
+            let protocol = worker.protocol_mut(0).unwrap();
+            protocol.one_way = true;
+            protocol.padding = padding;
+            let start = timing::time_ns();
+            worker.anchor_schedules(start);
+            // Only member 0's transport returns WouldBlock on its first write.
+            factory.0.lock().unwrap().write_interest.push(0);
+            timing::busy_wait_until(start + 2_500_000);
+            // Member 1 can take both later arrivals. A staged write may
+            // need the second round before it can take the 2 ms arrival.
+            let picks = worker.send_requests().unwrap() + worker.send_requests().unwrap();
+            assert_eq!(picks, 3);
+            assert!(worker.pool.get_state(0).unwrap().is_write_blocked());
+            assert_eq!(factory.0.lock().unwrap().sent_on, [1, 1]);
+            worker.record_unsent(start + 3_000_000);
+            check_arrival_counts(&worker, 3, (0, 2, 1), (0, 1), 1);
+            let dispatcher = worker.pool.dispatcher_for_test(1);
+            assert_eq!(dispatcher.idle_count(), 1);
+            assert!(!dispatcher.is_arrival_cap_blocked(0), "padding={padding}");
+        }
+    }
+
+    #[test]
+    fn a_failed_two_way_flush_does_not_cap_the_member_already_picked() {
+        use crate::connection::WRITE_BATCH_BYTES;
+        use crate::scheduler::FixedRatePolicy;
+        const MS: u64 = 1_000_000;
+        for padding in [WRITE_BATCH_BYTES - 8, 0] {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            let mut worker = group_worker(&factory, 3, 2, Box::new(FixedRatePolicy::new(1000.0)));
+            let start = timing::time_ns();
+            worker.anchor_schedules(start);
+            for i in 0..4 {
+                timing::busy_wait_until(start + i * MS);
+                assert_eq!(worker.send_requests().unwrap(), 1);
+            }
+            assert_eq!(factory.0.lock().unwrap().sent_on, [0, 1, 2, 0]);
+            reply_to_last(&factory.0, 2);
+            worker.process_responses(Duration::ZERO).unwrap();
+            assert_eq!(worker.pool.get_state(0).unwrap().pending_count(), 2);
+            assert_eq!(worker.pool.get_state(2).unwrap().pending_count(), 0);
+            let dispatcher = worker.pool.dispatcher_for_test(2);
+            assert_eq!(dispatcher.idle_count(), 2);
+            assert!(!dispatcher.is_arrival_cap_blocked(0));
+
+            // Member 1 loses its previous request and cannot send the 4 ms
+            // arrival. The threshold write fails before the pick of member 2,
+            // the small write during that pick. Both of member 2's slots are free.
+            worker.protocol_mut(0).unwrap().padding = padding;
+            factory.0.lock().unwrap().send_error = Some((1, peer_closed));
+            timing::busy_wait_until(start + 6 * MS + MS / 2);
+            assert_eq!(worker.send_requests().unwrap(), 3);
+            assert!(worker.pool.get_state(1).unwrap().is_closed());
+            assert_eq!(worker.pool.get_state(2).unwrap().pending_count(), 2);
+            worker.record_unsent(start + 7 * MS);
+            assert_eq!(worker.stats.request_counts_global().failed, 1);
+            check_arrival_counts(&worker, 7, (6, 0, 1), (0, 0), 0);
+            // Only now is the group full. No earlier cap wait ended.
+            let dispatcher = worker.pool.dispatcher_for_test(2);
+            assert!(dispatcher.is_cap_blocked());
+            assert!(!dispatcher.is_arrival_cap_blocked(0), "padding={padding}");
+        }
+    }
+
+    #[test]
+    fn a_failed_one_way_write_never_returns_the_last_member_to_idle() {
+        use crate::scheduler::{FixedRatePolicy, GroupDispatchScheduler};
+        // A small stream write fails in flush, a datagram fails in queue.
+        // Only the final datagram is accepted before clearing interest fails.
+        for (datagram, accepted) in [(false, false), (true, false), (true, true)] {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().datagram = datagram;
+            let mut protocol = OneWayProtocol { chunk_size: 8, ..Default::default() };
+            protocol.on_measurement_start();
+            let mut stats = TupleStatsCollector::default();
+            stats.register_group_policy(0, SamplingPolicy::None);
+            let mut worker = Worker::new(
+                &factory,
+                protocol,
+                stats,
+                WorkerConfig {
+                    target: "127.0.0.1:1".parse().unwrap(),
+                    duration: Duration::from_millis(3),
+                    conn_count: 2,
+                    max_pending_per_conn: 1,
+                    drain_timeout: FAKE_DRAIN_TIMEOUT,
+                },
+                Box::new(GroupDispatchScheduler::new(Box::new(FixedRatePolicy::new(1000.0)))),
+            )
+            .unwrap();
+            let start = timing::time_ns();
+            worker.anchor_schedules(start);
+            factory.0.lock().unwrap().accept_limit = Some(0);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            assert!(worker.pool.get_state(0).unwrap().is_write_blocked());
+            assert_eq!(worker.pool.dispatcher_for_test(0).idle_count(), 1);
+
+            if accepted {
+                // Block driven bytes on the remaining idle member. Its next
+                // datagram clears the entire queue before the peer error.
+                worker.pool.send_driven(1, b"x").unwrap();
+                let mut io = factory.0.lock().unwrap();
+                assert!(io.write_interest.contains(&1));
+                io.writable = true;
+                io.clear_interest_error = Some(peer_closed);
+            } else {
+                factory.0.lock().unwrap().send_error = Some((1, peer_closed));
+            }
+            factory.0.lock().unwrap().accept_limit = None;
+            timing::busy_wait_until(start + 1_000_000);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            let state = worker.pool.get_state(1).unwrap();
+            assert!(state.is_closed() && !state.is_on_heap());
+            let dispatcher = worker.pool.dispatcher_for_test(1);
+            assert_eq!(dispatcher.idle_count(), 0);
+            assert!(dispatcher.is_cap_blocked());
+            assert_eq!(worker.pool.get_state(0).unwrap().pending_count(), 1);
+            // Invalidation itself removes idle entries. Check the earlier
+            // state too, before cleanup can mask a spurious reschedule.
+            assert_eq!(state.on_heap_at_close, Some(false));
+            let io = factory.0.lock().unwrap();
+            if accepted {
+                assert_eq!(io.sent_on, [1]);
+                assert_eq!(io.sent[0].as_slice(), b"xZZZZZZZZ");
+                assert!(io.clear_interest_error.is_none());
+            } else {
+                assert!(io.sent.is_empty());
+            }
+            drop(io);
+
+            // 0 ms waits on its write, 1 ms was picked, 2 ms waits on the cap.
+            worker.record_unsent(start + 3_000_000);
+            let q = worker.stats.request_counts_global();
+            let sent = u64::from(accepted);
+            assert_eq!((q.sent, q.one_way_sent, q.unsent), (0, sent, 3 - sent));
+            assert_eq!(q.offered(), q.sent + q.one_way_sent + q.unsent);
+            assert_eq!(q.offered(), 3);
+            assert_eq!((worker.cap_blocked_sends(), q.write_blocked_unsent), (1, 1));
+            assert_eq!(worker.write_blocked_sends(), 1 + sent);
+        }
+    }
+
+    #[test]
+    fn a_failed_async_opening_preserves_the_other_members_cap_wait() {
+        use crate::connection::WRITE_BATCH_BYTES;
+        use crate::scheduler::FixedRatePolicy;
+        const MS: u64 = 1_000_000;
+        // The small opening waits for write_queued, the padded control fails in queue.
+        for padding in [0, WRITE_BATCH_BYTES] {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().reconnect_mode = ReconnectMode::Async;
+            let mut worker = group_worker(&factory, 2, 2, Box::new(FixedRatePolicy::new(500.0)));
+            worker.set_max_requests_per_connection(0, Some(2));
+            worker.set_connect_timeout(Duration::from_millis(4));
+            let start = timing::time_ns();
+            worker.anchor_schedules(start);
+            worker.in_warmup = true;
+            // Alternate four warmup picks. Only member 1 gets replies, so
+            // it retires while member 0 stays full through measurement.
+            for i in 0..4 {
+                timing::busy_wait_until(start + i * 2 * MS);
+                assert_eq!(worker.send_requests().unwrap(), 1);
+                if i % 2 == 1 {
+                    reply_to_last(&factory.0, 1);
+                    worker.process_responses(Duration::ZERO).unwrap();
+                }
+            }
+            assert_eq!(factory.0.lock().unwrap().sent_on, [0, 1, 0, 1]);
+            assert!(worker.pool.get_state(1).unwrap().needs_reconnect());
+            timing::busy_wait_until(start + 8 * MS);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            assert!(worker.pool.get_state(1).unwrap().is_connecting());
+            let measure = start + 9 * MS;
+            timing::busy_wait_until(measure);
+            worker.in_warmup = false;
+            worker.pool.finish_warmup(measure);
+            worker.reschedule_all_connections();
+            worker.stats.start_measurement(measure);
+            let dispatcher = worker.pool.dispatcher_for_test(1);
+            assert!(dispatcher.is_cap_blocked());
+            // The last genuine release was the second reply at 6 ms.
+            assert!(dispatcher.is_arrival_cap_blocked(start + 5 * MS));
+            assert!(!dispatcher.is_arrival_cap_blocked(measure));
+
+            timing::busy_wait_until(measure + MS / 2);
+            worker.protocol_mut(0).unwrap().padding = padding;
+            {
+                let mut io = factory.0.lock().unwrap();
+                io.connecting_ready = true;
+                io.send_error = Some((1, peer_closed));
+            }
+            worker.process_responses(Duration::ZERO).unwrap();
+            assert_eq!(factory.0.lock().unwrap().reconnect_finished, [1]);
+            assert_eq!(worker.pool.get_state(0).unwrap().pending_count(), 2);
+            let state = worker.pool.get_state(1).unwrap();
+            assert!(state.is_closed() && !state.is_on_heap());
+            let dispatcher = worker.pool.dispatcher_for_test(1);
+            assert_eq!(dispatcher.idle_count(), 0);
+            assert!(dispatcher.is_cap_blocked());
+            // An idle insertion would have ended the wait at 9.5 ms, even
+            // though removing the member at close restores is_cap_blocked().
+            assert!(dispatcher.is_arrival_cap_blocked(start + 5 * MS));
+            assert!(!dispatcher.is_arrival_cap_blocked(measure), "padding={padding}");
+            assert_eq!(state.on_heap_at_close, Some(false));
+
+            // Only 10 and 12 ms belong to the measured window [9, 14) ms.
+            worker.record_unsent(start + 14 * MS);
+            let q = worker.stats.request_counts_global();
+            assert_eq!((q.sent, q.one_way_sent, q.unsent), (0, 0, 2));
+            assert_eq!(q.offered(), q.sent + q.one_way_sent + q.unsent);
+            assert_eq!(q.offered(), 2);
+            assert_eq!((worker.cap_blocked_sends(), q.write_blocked_unsent), (2, 0));
+        }
+    }
+
+    #[test]
+    fn only_a_measured_pick_counts_its_cap_wait_when_the_write_fails() {
+        let _clock = timing::test_clock::TestClock::start();
+        for warmup in [false, true] {
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().datagram = true;
+            let mut worker =
+                fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
+            worker.protocol_mut(0).unwrap().unexpected_warmup = warmup.then_some(1);
+            let start = timing::time_ns();
+            worker.anchor_schedules(start);
+            worker.send_requests().unwrap();
+            timing::busy_wait_until(start + 1_500_000);
+            reply_to_last(&factory.0, 0);
+            worker.process_responses(Duration::ZERO).unwrap();
+            factory.0.lock().unwrap().send_error = Some((0, peer_closed));
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            worker.record_unsent(start + 2_000_000);
+            assert_eq!(worker.stats.request_counts_global().unsent, u64::from(!warmup));
+            assert_eq!(worker.cap_blocked_sends(), u64::from(!warmup));
+        }
+    }
+
+    #[test]
+    fn a_full_connection_draining_after_quota_causes_no_cap_wait() {
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        let mut worker =
+            fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
+        worker.protocol_mut(0).unwrap().quota = Some(1);
+        let start = timing::time_ns();
+        worker.anchor_schedules(start);
+        worker.send_requests().unwrap();
+        worker.record_unsent(start + 4_000_000);
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.unsent, worker.cap_blocked_sends()), (1, 3, 0));
+    }
+
+    fn draining_tx_timestamp(window_ns: u64) -> (Worker<FakeGroup, FakeProtocol>, u64) {
+        use crate::scheduler::FixedRatePolicy;
+        let factory = FakeFactory::default();
+        let mut worker = group_worker(&factory, 1, 1, Box::new(FixedRatePolicy::new(1000.0)));
+        worker.set_max_requests_per_connection(0, Some(1));
+        let reply = (window_ns > 1_500_000)
+            .then(|| xylem_transport::Timestamp::now().with_kernel(sw_stamp(6_000)));
+        let start = reply.map_or_else(timing::time_ns, |ts| ts.clock_ns() - 1_500_000);
+        worker.anchor_schedules(start);
+        assert_eq!(worker.send_requests().unwrap(), 1);
+        if let Some(reply) = reply {
+            factory.0.lock().unwrap().timestamp = reply;
+            reply_to_last(&factory.0, 0);
+            worker.process_responses(Duration::ZERO).unwrap();
+            assert!(worker.pool.get_state(0).unwrap().is_draining_for_reconnect());
+        }
+        (worker, start)
+    }
+
+    #[test]
+    fn cap_blocked_sends_end_at_the_reply_while_reconnect_drains_a_tx_timestamp() {
+        let (mut worker, start) = draining_tx_timestamp(4_000_000);
+        // Only the 1 ms arrival waited for the reply. The 2 and 3 ms
+        // arrivals wait solely for the outstanding TX timestamp.
+        worker.record_unsent(start + 4_000_000);
+        assert_eq!(worker.stats.request_counts_global().unsent, 3);
+        assert_eq!(worker.cap_blocked_sends(), 1);
+    }
+
+    #[test]
+    fn cap_blocked_sends_match_for_staged_and_immediate_group_writes() {
+        use crate::connection::WRITE_BATCH_BYTES;
+        use crate::scheduler::FixedRatePolicy;
+        const MS: u64 = 1_000_000;
+
+        let run = |n: usize, one_way: bool, limit: u64, capped: bool, padding: usize| {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            let mut worker = group_worker(&factory, n, 1, Box::new(FixedRatePolicy::new(1000.0)));
+            worker.set_max_requests_per_connection(0, Some(limit));
+            let protocol = worker.protocol_mut(0).unwrap();
+            protocol.one_way = one_way;
+            protocol.padding = padding;
+            let start = timing::time_ns();
+            worker.anchor_schedules(start);
+            // A staged send may need another round at the same cutoff.
+            let drive = |worker: &mut Worker<FakeGroup, FakeProtocol>, slots: u64| {
+                let end = start + slots * MS;
+                timing::busy_wait_until(end - MS / 2);
+                while worker.send_requests_before(timing::time_ns(), end).unwrap() != 0 {}
+                assert_eq!(worker.pool.dispatcher_for_test(0).intended_send_time(), Some(end));
+            };
+
+            // Retire every member through actual writes and, for two-way traffic, replies.
+            let mut slots = n as u64 * limit;
+            for i in 0..slots {
+                drive(&mut worker, i + 1);
+                if !one_way {
+                    reply_to_last(&factory.0, i as usize % n);
+                    worker.process_responses(Duration::ZERO).unwrap();
+                }
+            }
+            assert!((0..n).all(|id| worker.pool.get_state(id).unwrap().needs_reconnect()));
+            let blocked = if capped { n } else { n - 1 };
+            factory.0.lock().unwrap().accept_limit = Some(0);
+            slots += blocked as u64;
+            drive(&mut worker, slots);
+            assert!((0..blocked).all(|id| worker.pool.get_state(id).unwrap().is_write_blocked()));
+            assert_eq!(factory.0.lock().unwrap().reconnect_started.len(), blocked);
+            assert_eq!(worker.pool.dispatcher_for_test(0).is_cap_blocked(), capped);
+            factory.0.lock().unwrap().accept_limit = None;
+            if one_way && !capped {
+                // The last member can retire and reopen even with its peers full.
+                slots += limit + 1;
+                drive(&mut worker, slots);
+            }
+
+            // Release after one more arrival falls due. Only the all-full control
+            // waited on the cap. Otherwise fail the last member with 0 now spare.
+            timing::busy_wait_until(start + slots * MS + MS / 2);
+            factory.0.lock().unwrap().writable = true;
+            worker.process_responses(Duration::ZERO).unwrap();
+            if !one_way {
+                reply_to_last(&factory.0, 0);
+                worker.process_responses(Duration::ZERO).unwrap();
+            }
+            if !capped {
+                factory.0.lock().unwrap().send_error = Some((n - 1, peer_closed));
+            }
+            slots += 1;
+            drive(&mut worker, slots);
+            let dispatcher = worker.pool.dispatcher_for_test(0);
+            if capped {
+                assert!(dispatcher.is_arrival_cap_blocked(start + (slots - 1) * MS));
+            } else {
+                assert!(worker.pool.get_state(n - 1).unwrap().is_closed());
+                assert!(dispatcher.idle_count() > 0);
+                assert!(
+                    !dispatcher.is_arrival_cap_blocked(0),
+                    "n={n} one_way={one_way} limit={limit} padding={padding}"
+                );
+            }
+            worker.record_unsent(start + slots * MS);
+            let unsent = u64::from(!capped);
+            let sent = slots - unsent;
+            let counts = if one_way {
+                (0, sent, unsent)
+            } else {
+                (sent, 0, unsent)
+            };
+            check_arrival_counts(&worker, slots, counts, (u64::from(capped), 0), blocked as u64);
+            let q = worker.stats.request_counts_global();
+            (q.offered(), q.sent, q.one_way_sent, q.unsent, worker.cap_blocked_sends())
+        };
+
+        for n in 2..=4 {
+            for one_way in [false, true] {
+                for (limit, capped) in (1..=3).flat_map(|i| [(i, false), (i, true)]) {
+                    let check = |padding| run(n, one_way, limit, capped, padding);
+                    assert_eq!(check(0), check(WRITE_BATCH_BYTES - 8));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cap_blocked_sends_and_write_waits_partition_intended_arrivals_across_transitions() {
+        use super::backpressure_matrix::{run, Case};
+        use crate::connection::WRITE_BATCH_BYTES;
+        const MS: u64 = 1_000_000;
+
+        // Replay each cutoff on a fresh worker. Adjacent prefixes isolate one
+        // intended arrival, so an overlap cannot hide behind an unassigned slot.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Slot {
+            Sent,
+            SentCap,
+            OneWay,
+            Cap,
+            Write,
+            Neither,
+        }
+        use Slot::*;
+        fn check<G: ConnectionGroup, P: Protocol>(
+            case: &str,
+            worker: &Worker<G, P>,
+            slots: &[Slot],
+        ) {
+            let q = worker.stats().request_counts_global();
+            let intended_arrivals = slots.len() as u64;
+            let count = |slot| slots.iter().filter(|&&s| s == slot).count() as u64;
+            assert!(!q.unsent_capped, "{case}");
+            assert_eq!(q.offered(), q.sent + q.one_way_sent + q.unsent, "{case}");
+            assert_eq!(q.offered(), intended_arrivals, "{case}");
+            assert_eq!(q.sent, count(Sent) + count(SentCap), "{case}");
+            assert_eq!(q.one_way_sent, count(OneWay), "{case}");
+            assert_eq!(q.unsent, count(Cap) + count(Write) + count(Neither), "{case}");
+            assert_eq!(
+                (worker.cap_blocked_sends(), q.write_blocked_unsent),
+                (count(Cap) + count(SentCap), count(Write)),
+                "{case}, first {intended_arrivals} arrivals"
+            );
+        }
+
+        // The final warmup write fills the pipeline. Skip 2 ms. A reply at
+        // 3.5 ms frees a slot. If the write completes at 4.5 ms, the 5 ms
+        // arrival waits only for a reply. Probe the same history at each cutoff.
+        for (case, unblock, slots) in [
+            ("finish_warmup", false, [Cap, Write, Write]),
+            ("late_warmup_unblock", true, [Cap, Write, Neither]),
+        ] {
+            for n in 1..=slots.len() {
+                let _clock = timing::test_clock::TestClock::start();
+                let factory = FakeFactory::default();
+                let mut worker =
+                    fake_worker(&factory, 2, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
+                worker.set_max_requests_per_connection(0, Some(2));
+                let start = timing::time_ns();
+                worker.anchor_schedules(start);
+                worker.in_warmup = true;
+                assert_eq!(worker.send_requests().unwrap(), 1);
+                factory.0.lock().unwrap().accept_limit = Some(0);
+                timing::busy_wait_until(start + MS);
+                assert_eq!(worker.send_requests().unwrap(), 1);
+                let measure = start + 3 * MS;
+                timing::busy_wait_until(measure);
+                worker.in_warmup = false;
+                worker.pool.finish_warmup(measure);
+                worker.reschedule_all_connections();
+                worker.stats.start_measurement(measure);
+                let cutoff = measure + n as u64 * MS;
+                let unblock_ns = measure + 3 * MS / 2;
+                // With the write still blocked, rescheduling observes the
+                // open slot on the controlled clock at the 3.5 ms poll.
+                assert_eq!(worker.pool.get_state(0).unwrap().pending_count(), 2);
+                timing::busy_wait_until(measure + MS / 2);
+                reply_to_last(&factory.0, 0);
+                worker.process_responses(Duration::ZERO).unwrap();
+                let state = worker.pool.get_state(0).unwrap();
+                assert_eq!(state.pending_count(), 1);
+                assert!(state.is_write_blocked());
+                if unblock && unblock_ns < cutoff {
+                    timing::busy_wait_until(unblock_ns);
+                    let mut io = factory.0.lock().unwrap();
+                    (io.accept_limit, io.writable) = (None, true);
+                    drop(io);
+                    worker.process_responses(Duration::ZERO).unwrap();
+                    assert!(!worker.pool.get_state(0).unwrap().is_write_blocked());
+                }
+                worker.record_unsent(cutoff);
+                check(case, &worker, &slots[..n]);
+            }
+        }
+
+        // The failed write consumes the 2 ms arrival on the last idle
+        // member. Only the 3 ms arrival waits for the full member.
+        for n in 3..=4 {
+            let factory = FakeFactory::default();
+            let _clock = timing::test_clock::TestClock::start();
+            let (mut worker, start) = group_with_one_idle_reconnect(&factory);
+            worker.protocol_mut(0).unwrap().padding = WRITE_BATCH_BYTES;
+            factory.0.lock().unwrap().send_error = Some((1, peer_closed));
+            timing::busy_wait_until(start + 2 * MS);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            assert!(worker.pool.get_state(1).unwrap().is_closed());
+            worker.record_unsent(start + n as u64 * MS);
+            check("immediate_close", &worker, &[Sent, Sent, Neither, Cap][..n]);
+        }
+
+        // The 2 ms warmup opening caps 4 ms until its reply. The measured
+        // 4 ms reconnect sends, then caps the still-unsent 6 ms arrival.
+        for n in 1..=2 {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            let (mut worker, start) = connecting_at_window_start(&factory, true, 1);
+            factory.0.lock().unwrap().connecting_ready = true;
+            worker.process_responses(Duration::ZERO).unwrap();
+            reply_to_warmup_opening(&factory, start);
+            worker.process_responses(Duration::ZERO).unwrap();
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            assert!(worker.pool.get_state(0).unwrap().is_connecting());
+            assert_eq!(worker.cap_blocked_sends(), 0);
+            worker.process_responses(Duration::ZERO).unwrap();
+            worker.record_unsent(start + (4 + 2 * n as u64) * MS);
+            check("async_reconnect", &worker, &[SentCap, Cap][..n]);
+        }
+
+        // The queued write blocked, but the protocol would refuse the next pick.
+        for n in 1..=2 {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().accept_limit = Some(0);
+            let mut worker =
+                fake_worker(&factory, 2, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
+            worker.set_max_requests_per_connection(0, Some(1));
+            worker.protocol_mut(0).unwrap().limit = Some(1);
+            let start = timing::time_ns();
+            worker.anchor_schedules(start);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            assert!(!worker.protocols.at(0).can_send(0));
+            worker.record_unsent(start + n as u64 * MS);
+            check("protocol_unready", &worker, &[Write, Neither][..n]);
+        }
+
+        for n in 1..=3 {
+            let (mut worker, start) = draining_tx_timestamp(n as u64 * MS);
+            worker.record_unsent(start + n as u64 * MS);
+            check("drain_for_reconnect", &worker, &[Sent, Cap, Neither][..n]);
+        }
+
+        // At depth one the warmup write caps every arrival. The first
+        // measured pick then blocks on the transport as a separate event.
+        let protocol = OneWayProtocol { chunk_size: 8, ..Default::default() };
+        let worker = run(Case::WarmupCap, protocol, |_, _, _| true);
+        check("warmup_cap", &worker, &[Cap; 4000]);
+        assert_eq!(worker.write_blocked_sends(), 1);
+
+        // The 0 ms request holds the only slot until the 1.5 ms reply.
+        // The 1 ms arrival hits both limits, even across an async handshake.
+        for (case, group, reconnect) in [
+            ("connection", false, false),
+            ("group", true, false),
+            ("async_reconnect", true, true),
+        ] {
+            use crate::scheduler::FixedRatePolicy;
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            let mut worker = if group {
+                group_worker(&factory, 1, 1, Box::new(FixedRatePolicy::new(1000.0)))
+            } else {
+                fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)))
+            };
+            if reconnect {
+                worker.set_max_requests_per_connection(0, Some(1));
+                factory.0.lock().unwrap().reconnect_mode = ReconnectMode::Async;
+            }
+            // Reconnect releases the cap at the fake transport's RX timestamp.
+            let reply = factory.0.lock().unwrap().timestamp.clock_ns();
+            let start = reply - 3 * MS / 2;
+            timing::test_clock::advance(Duration::from_nanos(
+                reply.saturating_sub(timing::time_ns()),
+            ));
+            worker.anchor_schedules(start);
+            assert_eq!(worker.send_requests_before(start, start + MS).unwrap(), 1);
+            assert_eq!(worker.send_requests().unwrap(), 0);
+            reply_to_last(&factory.0, 0);
+            worker.process_responses(Duration::ZERO).unwrap();
+            assert_eq!(worker.cap_blocked_sends(), 0);
+            factory.0.lock().unwrap().accept_limit = Some(0);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+            if reconnect {
+                assert!(worker.pool.get_state(0).unwrap().is_connecting());
+                assert_eq!(worker.cap_blocked_sends(), 0);
+                factory.0.lock().unwrap().connecting_ready = true;
+                worker.process_responses(Duration::ZERO).unwrap();
+            }
+            assert_eq!(worker.cap_blocked_sends(), 1);
+            assert!(worker.pool.get_state(0).unwrap().is_write_blocked());
+            worker.record_unsent(start + 2 * MS);
+            check(case, &worker, &[Sent, Cap]);
+            assert_eq!(worker.write_blocked_sends(), 1, "{case}");
+        }
+
+        // A recovered write contributes to one_way_sent, never to unsent waits.
+        let protocol = OneWayProtocol { chunk_size: 8, ..Default::default() };
+        let worker = run(Case::Recovered, protocol, |_, _, _| true);
+        check("recovered", &worker, &[OneWay; 2000]);
     }
 
     #[test]

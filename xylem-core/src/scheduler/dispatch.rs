@@ -19,14 +19,65 @@
 
 use super::policy::{ClosedLoopPolicy, Policy, PolicyScheduler};
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::time::Duration;
+
+/// Intersect members' write waits at cutoff. Each member contributes at most
+/// one gap between its timed-warmup write and a write still blocked at cutoff.
+/// Without a recovered warmup write, this is just the latest blocking time.
+#[derive(Clone, Default)]
+pub(crate) struct WriteWaits {
+    since_ns: u64,
+    gaps: Vec<Range<u64>>,
+}
+
+impl WriteWaits {
+    pub(crate) fn include_member(&mut self, warmup: Range<u64>, active_since: Option<u64>) {
+        let active = active_since.unwrap_or(u64::MAX);
+        let since = if warmup.is_empty() {
+            active
+        } else {
+            if warmup.end < active {
+                self.gaps.push(warmup.end..active);
+            }
+            warmup.start
+        };
+        self.since_ns = self.since_ns.max(since);
+    }
+
+    pub(crate) fn count(
+        mut self,
+        policy: &mut dyn Policy,
+        end_ns: u64,
+        cap: u64,
+        cap_until_ns: u64,
+    ) -> (u64, bool, u64, u64) {
+        let mut from = self.since_ns;
+        if self.gaps.is_empty() || from >= end_ns {
+            let since = (from < end_ns).then_some(from);
+            return policy.count_intended_by_cause(end_ns, cap, cap_until_ns, since);
+        }
+        // Subtract the union of the gaps, reusing their storage. A member
+        // that did not block again excludes everything after its release.
+        self.gaps.sort_unstable_by_key(|gap| gap.start);
+        self.gaps.retain_mut(|gap| {
+            let wait = from..gap.start.min(end_ns);
+            from = from.max(gap.end);
+            *gap = wait;
+            !gap.is_empty()
+        });
+        if from < end_ns {
+            self.gaps.push(from..end_ns);
+        }
+        policy.count_intended_with_waits(end_ns, cap, cap_until_ns, &self.gaps)
+    }
+}
 
 /// One thread's share of a traffic group's arrival process, and the group's
 /// connections on that thread that can take an arrival
 ///
-/// The dispatcher does not check connections itself: the connection pool adds
-/// a connection with [`Self::push_idle`] when it becomes idle, and filters out
-/// the connections that closed while idle when it takes one.
+/// The connection pool adds a connection with [`Self::push_idle`] when it
+/// becomes idle and removes it if its socket closes while idle.
 pub struct GroupDispatcher {
     group_id: usize,
     /// The arrival process; its intended times are the group's
@@ -36,11 +87,15 @@ pub struct GroupDispatcher {
     /// When the next arrival is due, or the policy wants to refresh its rate;
     /// valid while a connection is idle. Zero means at once.
     wake_ns: u64,
-    /// Whether `idle` became empty because connections hit their pending cap
+    /// Count every full member, including one that filled while others were idle.
+    capped_members: usize,
+    /// Members off idle while the worker resolves a pick or a one-way write.
+    /// They can still return without waiting for a slot to open.
+    unresolved: usize,
+    /// No member returned to idle after a pick, and at least one is at cap.
     cap_blocked: bool,
-    /// Timestamp when `idle` transitioned from empty back to non-empty while
-    /// an arrival was already due (`intended_send_time <= current_time_ns`)
-    blocked_until_ns: Option<u64>,
+    /// Arrivals due strictly before this release waited on the cap.
+    blocked_until_ns: u64,
 }
 
 impl GroupDispatcher {
@@ -51,8 +106,10 @@ impl GroupDispatcher {
             policy,
             idle: VecDeque::new(),
             wake_ns: 0,
+            capped_members: 0,
+            unresolved: 0,
             cap_blocked: false,
-            blocked_until_ns: None,
+            blocked_until_ns: 0,
         }
     }
 
@@ -71,11 +128,56 @@ impl GroupDispatcher {
         self.idle.len()
     }
 
-    /// Note that a connection of this dispatcher could not be re-added to
-    /// `idle` because it hit its pending cap
+    /// A close can remove the last idle member before the next arrival is due.
+    pub(crate) fn remove_idle(&mut self, connection_id: usize) {
+        self.idle.retain(|&id| id != connection_id);
+        self.note_unavailable();
+    }
+
+    pub(crate) fn clear_idle(&mut self) {
+        self.idle.clear();
+        self.unresolved = 0;
+    }
+
+    /// A flush or another member's pick can change the group before the
+    /// worker knows whether this member stays off idle. An existing wait
+    /// still ends only on a real release or idle insertion.
+    pub(crate) fn begin_pick(&mut self) {
+        self.unresolved += 1;
+    }
+
+    pub(crate) fn finish_pick(&mut self) {
+        debug_assert!(self.unresolved > 0);
+        self.unresolved -= 1;
+        self.note_unavailable();
+    }
+
+    /// Called once per member entering its pending cap.
     pub fn note_cap_full(&mut self) {
-        if self.idle.is_empty() {
+        self.capped_members += 1;
+        self.note_unavailable();
+    }
+
+    /// A pick temporarily takes a member off the idle list. Only decide that
+    /// the group is blocked once the member cannot be put back. The last pick
+    /// may itself be below cap while a different member is full.
+    pub(crate) fn note_unavailable(&mut self) {
+        if self.idle.is_empty() && self.unresolved == 0 && self.capped_members > 0 {
             self.cap_blocked = true;
+        }
+    }
+
+    /// A slot opened, possibly behind a write that still prevents another pick.
+    pub(crate) fn note_cap_released(&mut self, current_time_ns: u64) {
+        self.capped_members -= 1;
+        if self.capped_members == 0 {
+            self.end_cap_wait(current_time_ns);
+        }
+    }
+
+    fn end_cap_wait(&mut self, current_time_ns: u64) {
+        if std::mem::take(&mut self.cap_blocked) {
+            self.blocked_until_ns = current_time_ns;
         }
     }
 
@@ -87,7 +189,7 @@ impl GroupDispatcher {
     /// Whether an arrival intended at `intended_ns` was waiting on the pending
     /// cap when an idle slot finally opened
     pub fn is_arrival_cap_blocked(&self, intended_ns: u64) -> bool {
-        self.blocked_until_ns.is_some_and(|until| intended_ns <= until)
+        intended_ns < self.blocked_until_ns
     }
 
     /// Add an idle connection at the back of the idle list. The first
@@ -96,12 +198,7 @@ impl GroupDispatcher {
     pub fn push_idle(&mut self, connection_id: usize, current_time_ns: u64) {
         if self.idle.is_empty() {
             self.refresh(current_time_ns);
-            if self.cap_blocked {
-                self.cap_blocked = false;
-                if self.policy.intended_send_time().is_some_and(|t| t <= current_time_ns) {
-                    self.blocked_until_ns = Some(current_time_ns);
-                }
-            }
+            self.end_cap_wait(current_time_ns);
         }
         self.idle.push_back(connection_id);
     }
@@ -134,6 +231,7 @@ impl GroupDispatcher {
                 return Some(connection_id);
             }
         }
+        self.note_unavailable();
         None
     }
 
@@ -160,13 +258,35 @@ impl GroupDispatcher {
         self.policy.count_intended_before(end_ns, cap)
     }
 
+    pub(crate) fn count_intended_by_cause(
+        &mut self,
+        end_ns: u64,
+        cap: u64,
+        waits: WriteWaits,
+    ) -> (u64, bool, u64, u64) {
+        let until = if self.is_cap_blocked() {
+            end_ns
+        } else {
+            self.blocked_until_ns
+        };
+        waits.count(&mut *self.policy, end_ns, cap, until)
+    }
+
+    pub(crate) fn finish_warmup(&mut self, start_ns: u64) {
+        self.policy.finish_warmup(start_ns);
+        if !self.idle.is_empty() {
+            self.refresh(start_ns);
+        }
+    }
+
     /// Anchor the arrival schedule at `start_ns` (see [`Policy::anchor`]) and
     /// empty the idle list; the pool adds its idle connections again
     pub fn anchor(&mut self, start_ns: u64) {
         self.policy.anchor(start_ns);
-        self.idle.clear();
+        self.clear_idle();
+        self.capped_members = 0;
         self.cap_blocked = false;
-        self.blocked_until_ns = None;
+        self.blocked_until_ns = 0;
     }
 
     fn refresh(&mut self, current_time_ns: u64) {
@@ -213,6 +333,12 @@ mod tests {
     use std::sync::Arc;
 
     const MS: u64 = 1_000_000;
+
+    fn blocked_since(since_ns: u64) -> WriteWaits {
+        let mut waits = WriteWaits::default();
+        waits.include_member(0..0, Some(since_ns));
+        waits
+    }
 
     fn take(dispatcher: &mut GroupDispatcher, now: u64) -> Option<(usize, u64)> {
         let connection_id = dispatcher.pop_due(now, |_| true)?;
@@ -277,6 +403,148 @@ mod tests {
         assert_eq!(dispatcher.next_wakeup(), Some(4 * MS));
         // Arrivals before the end of the window that never went out are unsent
         assert_eq!(dispatcher.count_intended_before(6 * MS + 1, u64::MAX), (3, false));
+    }
+
+    #[test]
+    fn shared_write_waits_exclude_gaps_after_each_member_recovers() {
+        // Member A recovers at 3 ms and blocks again at 5 ms. Member B
+        // does so at 7 and 8 ms. Only their common waits can delay a pick.
+        for reverse in [false, true] {
+            let mut members = [(0..3 * MS, Some(5 * MS)), (0..7 * MS, Some(8 * MS))];
+            if reverse {
+                members.reverse();
+            }
+            let mut waits = WriteWaits::default();
+            for (warmup, active) in members {
+                waits.include_member(warmup, active);
+            }
+            let count = |waits: WriteWaits| {
+                let mut policy = FixedRatePolicy::new(1000.0);
+                policy.next_send_time(0);
+                waits.count(&mut policy, 10 * MS, 10, 2 * MS)
+            };
+            // Cap owns 0 and 1. Writes own 2, 5, 6, 8 and 9.
+            assert_eq!(count(waits.clone()), (10, false, 2, 5));
+            // A third member was idle until it blocked at 6 ms.
+            waits.include_member(0..0, Some(6 * MS));
+            assert_eq!(count(waits.clone()), (10, false, 2, 3));
+            // A fourth member recovered at 7 ms and stayed idle.
+            waits.include_member(0..7 * MS, None);
+            assert_eq!(count(waits.clone()), (10, false, 2, 1));
+            waits.include_member(0..0, None);
+            assert_eq!(count(waits), (10, false, 2, 0));
+        }
+    }
+
+    #[test]
+    fn a_mixed_group_keeps_the_cap_prefix_in_either_member_order() {
+        fn released(cap_first: bool) -> GroupDispatcher {
+            let mut dispatcher = GroupDispatcher::new(0, Box::new(FixedRatePolicy::new(1000.0)));
+            dispatcher.anchor(0);
+            for id in 0..2 {
+                dispatcher.push_idle(id, 0);
+            }
+            for id in 0..2 {
+                let now = id as u64 * MS;
+                assert_eq!(take(&mut dispatcher, now), Some((id, now)));
+                dispatcher.push_idle(id, now);
+            }
+            for (ms, full) in [(2, cap_first), (3, !cap_first)] {
+                assert!(take(&mut dispatcher, ms * MS).is_some());
+                if full {
+                    dispatcher.note_cap_full();
+                } else {
+                    dispatcher.note_unavailable();
+                }
+                assert_eq!(dispatcher.is_cap_blocked(), ms == 3);
+            }
+            dispatcher.note_cap_released(5 * MS);
+            assert!(!dispatcher.is_cap_blocked());
+            assert_eq!(dispatcher.next_wakeup(), None);
+            dispatcher
+        }
+        for cap_first in [true, false] {
+            assert_eq!(
+                released(cap_first).count_intended_by_cause(8 * MS, 4, blocked_since(5 * MS)),
+                (4, false, 1, 3)
+            );
+            // Reopening later must not extend the old cap interval. The first
+            // waiting arrival still gets its cap attribution when picked.
+            let mut dispatcher = released(cap_first);
+            dispatcher.push_idle(0, 7 * MS);
+            for ms in 4..=7 {
+                let (_, intended) = take(&mut dispatcher, 7 * MS).unwrap();
+                assert_eq!(intended, ms * MS);
+                assert_eq!(dispatcher.is_arrival_cap_blocked(intended), ms == 4);
+                dispatcher.push_idle(0, 7 * MS);
+            }
+        }
+    }
+
+    #[test]
+    fn one_full_member_does_not_delay_arrivals_while_another_can_take_them() {
+        let mut dispatcher = GroupDispatcher::new(0, Box::new(FixedRatePolicy::new(1000.0)));
+        dispatcher.anchor(0);
+        dispatcher.push_idle(0, 0);
+        dispatcher.push_idle(1, 0);
+        assert_eq!(take(&mut dispatcher, 0), Some((0, 0)));
+        dispatcher.note_cap_full();
+        // Picking the last idle member empties the list only temporarily.
+        assert_eq!(take(&mut dispatcher, 4 * MS), Some((1, MS)));
+        dispatcher.push_idle(1, 4 * MS);
+        dispatcher.note_cap_released(5 * MS);
+        assert!(!dispatcher.is_arrival_cap_blocked(2 * MS));
+        assert_eq!(
+            dispatcher.count_intended_by_cause(6 * MS, 4, blocked_since(u64::MAX)),
+            (4, false, 0, 0)
+        );
+    }
+
+    #[test]
+    fn repeated_unavailability_preserves_the_full_member_count_and_idle_order() {
+        let mut dispatcher = GroupDispatcher::new(0, Box::new(FixedRatePolicy::new(1000.0)));
+        dispatcher.anchor(0);
+        for id in 0..3 {
+            dispatcher.push_idle(id, 0);
+        }
+        for id in 0..2 {
+            assert_eq!(dispatcher.pop_due(0, |_| true), Some(id));
+            dispatcher.note_cap_full();
+            dispatcher.note_unavailable();
+            assert_eq!(dispatcher.capped_members, id + 1);
+            assert!(!dispatcher.is_cap_blocked());
+        }
+        assert_eq!(dispatcher.pop_due(0, |_| true), Some(2));
+        assert!(!dispatcher.is_cap_blocked());
+        for remaining in (0..=2).rev() {
+            dispatcher.note_unavailable();
+            dispatcher.note_unavailable();
+            assert_eq!(dispatcher.capped_members, remaining);
+            assert_eq!(dispatcher.is_cap_blocked(), remaining > 0);
+            if remaining > 0 {
+                dispatcher.note_cap_released(MS);
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_full_member_ends_a_shared_cap_wait_even_without_an_idle_member() {
+        let mut dispatcher = GroupDispatcher::new(0, Box::new(FixedRatePolicy::new(1000.0)));
+        dispatcher.anchor(0);
+        dispatcher.push_idle(0, 0);
+        dispatcher.push_idle(1, 0);
+        assert_eq!(take(&mut dispatcher, 0), Some((0, 0)));
+        dispatcher.note_cap_full();
+        assert_eq!(take(&mut dispatcher, MS), Some((1, MS)));
+        dispatcher.note_cap_full();
+        dispatcher.note_cap_released(3 * MS);
+        assert!(dispatcher.is_cap_blocked());
+        dispatcher.note_cap_released(5 * MS);
+        assert!(!dispatcher.is_cap_blocked());
+        assert_eq!(
+            dispatcher.count_intended_by_cause(8 * MS, 4, blocked_since(5 * MS)),
+            (4, true, 3, 1)
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! Uses `ConnectionGroup` internally for efficient I/O multiplexing - a single
 //! poll syscall checks all connections in the pool.
 
+use crate::scheduler::dispatch::WriteWaits;
 use crate::scheduler::ready_heap::SlotKey;
 use crate::scheduler::{GroupDispatcher, Policy, ReadyHeap};
 use crate::stats::{LatencyBreakdown, MAX_ERROR_KINDS, MAX_ERROR_KIND_LEN, OTHER_ERROR_KIND};
@@ -442,11 +443,52 @@ pub(crate) struct Unfinished {
     pub unsent: u64,
     /// Of `unsent`, those that hit transport write backpressure
     pub write_blocked: u64,
+    /// Of `write_blocked`, those not already attributed to the pending cap
+    pub write_blocked_unsent: u64,
     /// The other requests under way, which are in no count: those from before
     /// the window, and an open loop's that were given up at its end
     pub unmeasured: u64,
     /// See [`ConnectionReport::stalled`]
     pub stalled: bool,
+}
+
+/// Measured arrivals abandoned on one connection.
+#[derive(Default)]
+pub(crate) struct Abandoned {
+    pub count: u64,
+    /// A connecting arrival has not yet reported its cap wait at queue time.
+    pub reconnect_cap_blocked: bool,
+    /// Physical backpressure, including arrivals delayed by the pending cap.
+    pub write_blocked: u64,
+    /// Only writes whose arrival was not already counted against the cap.
+    pub write_blocked_unsent: u64,
+}
+
+/// Arrivals still on a schedule at cutoff, separate from queued requests.
+pub(crate) struct ScheduledUnsent {
+    pub group_id: usize,
+    pub connection_id: usize,
+    pub count: u64,
+    pub capped: bool,
+    /// Arrivals due while the pending cap held the schedule, including any
+    /// that stayed on it after a slot opened.
+    pub cap_blocked: u64,
+    pub write_blocked: u64,
+}
+
+pub(crate) type QueueResult<T> = std::result::Result<T, QueueError>;
+
+pub(crate) struct QueueError {
+    pub error: crate::Error,
+    /// Some(measured) if a scheduled arrival entered the queue, even if
+    /// the transport already took its last byte before the write failed.
+    pub consumed: Option<bool>,
+}
+
+impl From<crate::Error> for QueueError {
+    fn from(error: crate::Error) -> Self {
+        Self { error, consumed: None }
+    }
 }
 
 /// Metadata for a request being queued onto a connection
@@ -474,6 +516,8 @@ struct QueuedRequest<ReqId> {
     expects_response: bool,
     connect_start_ts: Option<Timestamp>,
     write_blocked: bool,
+    /// This measured arrival already counted against the cap at pick time.
+    cap_blocked: bool,
     operation: Option<u8>,
 }
 
@@ -497,6 +541,14 @@ struct PendingRequest {
     operation: Option<u8>,
 }
 
+/// Keep the original schedule's decision through an asynchronous handshake.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PickedArrival {
+    pub intended_ns: Option<u64>,
+    pub timed_warmup: bool,
+    pub cap_blocked: bool,
+}
+
 /// Connection lifecycle state for `max_requests_per_connection` reconnects
 #[derive(Debug, Clone, Copy)]
 enum ReconnectState {
@@ -509,7 +561,7 @@ enum ReconnectState {
     Connecting {
         connect_start_ts: Timestamp,
         deadline_ns: u64,
-        intended_ns: Option<u64>,
+        arrival: PickedArrival,
         abandoned: bool,
     },
 }
@@ -632,6 +684,9 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     /// dispatcher's idle list
     /// Invariant: on_heap == true ⟺ connection can accept more requests
     on_heap: bool,
+    /// Observe scheduling before socket invalidation removes any idle entry.
+    #[cfg(test)]
+    pub(crate) on_heap_at_close: Option<bool>,
     /// Index of the pool's group dispatcher that sends on this connection;
     /// `None` when the connection follows its own policy
     dispatcher: Option<usize>,
@@ -694,18 +749,25 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     /// The transport took fewer bytes than queued: the rest waits for the
     /// connection to become writable, with write interest set
     write_blocked: bool,
+    /// When a blocked one-way or final write first prevented another pick.
+    /// Only meaningful while that request is still queued and write-blocked.
+    schedule_blocked_since_ns: Option<u64>,
     /// Lifecycle state for periodic connection reconnects
     reconnect_state: ReconnectState,
     /// Maximum requests per connection before closing and reconnecting
     max_requests_per_connection: Option<u64>,
     /// Measurement/warmup requests queued on the current underlying connection
     requests_sent_on_conn: u64,
-    /// Whether this connection stayed off the ready heap because it hit its
-    /// pending cap
+    /// Whether this connection has reported hitting its pending cap, also
+    /// counted in its dispatcher until the first slot opens.
     cap_blocked: bool,
-    /// Timestamp when this connection left the cap-blocked state while an
-    /// arrival was already due
-    blocked_until_ns: Option<u64>,
+    /// On a connection schedule, arrivals before this release waited on the cap.
+    blocked_until_ns: u64,
+    /// Lower bound for attributing writes across a timed warmup.
+    measure_start_ns: u64,
+    /// The one timed-warmup write that held this schedule into measurement.
+    /// Empty until its last byte goes out. A later pick may still be overdue.
+    warmup_write_wait: std::ops::Range<u64>,
 }
 
 impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
@@ -742,6 +804,8 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             policy,
             group_id,
             on_heap: false,
+            #[cfg(test)]
+            on_heap_at_close: None,
             dispatcher: None,
             in_setup: false,
             request_timeout: None,
@@ -768,11 +832,14 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             unsent_one_way: 0,
             staged: false,
             write_blocked: false,
+            schedule_blocked_since_ns: None,
             reconnect_state: ReconnectState::Connected,
             max_requests_per_connection: None,
             requests_sent_on_conn: 0,
             cap_blocked: false,
-            blocked_until_ns: None,
+            blocked_until_ns: 0,
+            measure_start_ns: 0,
+            warmup_write_wait: 0..0,
         }
     }
 
@@ -781,6 +848,33 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         !self.closed
             && matches!(self.reconnect_state, ReconnectState::Connected)
             && self.pending_count() >= self.max_pending_requests
+    }
+
+    fn release_cap(&mut self, dispatchers: &mut [GroupDispatcher], now_ns: u64) {
+        if std::mem::take(&mut self.cap_blocked) {
+            if let Some(index) = self.dispatcher {
+                dispatchers[index].note_cap_released(now_ns);
+            } else {
+                self.blocked_until_ns = now_ns;
+            }
+        }
+    }
+
+    /// After the final write, a reply or expiry can open a slot without
+    /// returning the connection to idle. Even the last reply may leave it
+    /// draining TX timestamps before reconnect. End the cap wait here.
+    fn release_cap_waiting_for_replies(
+        &mut self,
+        dispatchers: &mut [GroupDispatcher],
+        now_ns: impl FnOnce() -> u64,
+    ) {
+        if self.cap_blocked
+            && !self.write_blocked
+            && self.holds_schedule()
+            && self.pending_count() < self.max_pending_requests
+        {
+            self.release_cap(dispatchers, now_ns());
+        }
     }
 
     /// Check if this connection can accept more requests (or initiate a reconnect)
@@ -794,11 +888,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         }
         match self.reconnect_state {
             ReconnectState::Connected => {
-                self.pending_count() < max_pending
-                    && self.unsent_one_way == 0
-                    && self
-                        .max_requests_per_connection
-                        .is_none_or(|limit| self.requests_sent_on_conn < limit)
+                self.pending_count() < max_pending && !self.holds_schedule()
             }
             ReconnectState::NeedsReconnect => self.pending_count() == 0,
             ReconnectState::DrainingForReconnect | ReconnectState::Connecting { .. } => false,
@@ -868,7 +958,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         self.unsent_one_way = 0;
         self.staged = false;
         self.requests_sent_on_conn = 0;
-        self.cap_blocked = false;
+        self.schedule_blocked_since_ns = None;
         self.reconnect_state = next_state;
     }
 
@@ -899,6 +989,27 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// responses, and requests queued but not yet taken by the transport
     pub fn pending_count(&self) -> usize {
         self.requests.depth()
+    }
+
+    /// A setup or preload pick runs outside the arrival schedule.
+    pub(crate) fn in_setup(&self) -> bool {
+        self.in_setup
+    }
+
+    /// A queued request that would stop further picks must survive its
+    /// first write before it can expose the cap. A threshold write can
+    /// leave a stale flush entry after accepting the entire queue.
+    pub(crate) fn defer_scheduling(&self, one_way: bool) -> bool {
+        (self.staged
+            && !self.write_blocked
+            && self.has_queued_writes()
+            && (self.is_at_pending_cap() || self.holds_schedule()))
+            // An immediately accepted final one-way write still needs retirement.
+            || (one_way && self.reached_request_limit())
+    }
+
+    pub(crate) fn has_unsent_one_way(&self) -> bool {
+        self.unsent_one_way > 0
     }
 
     /// Whether queued bytes wait for the connection to become writable
@@ -1006,11 +1117,20 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     ///
     /// While a message goes out in pieces, `data` waits for its end.
     fn queue(&mut self, data: &[u8], request: Option<QueueMeta<ReqId>>) {
+        self.queue_with_cap(data, request, false);
+    }
+
+    fn queue_with_cap(
+        &mut self,
+        data: &[u8],
+        request: Option<QueueMeta<ReqId>>,
+        cap_blocked: bool,
+    ) {
         self.out.extend_from_slice(data);
         if self.rest == Rest::OpenMessage {
             self.held += data.len();
         }
-        self.queue_metadata(data.len(), request);
+        self.queue_metadata(data.len(), request, cap_blocked);
     }
 
     /// Put a piece of driven bytes before the bytes that wait for its
@@ -1036,7 +1156,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         }
     }
 
-    fn queue_metadata(&mut self, len: usize, request: Option<QueueMeta<ReqId>>) {
+    fn queue_metadata(&mut self, len: usize, request: Option<QueueMeta<ReqId>>, cap_blocked: bool) {
         self.queued_bytes += len as u64;
         if let Some(meta) = request {
             if !meta.is_setup {
@@ -1055,6 +1175,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 expects_response: meta.expects_response,
                 connect_start_ts: meta.connect_start_ts,
                 write_blocked: self.write_blocked,
+                cap_blocked: cap_blocked && !meta.is_warmup,
                 operation: meta.operation,
             });
         }
@@ -1063,12 +1184,58 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// Mark queued requests whose last byte the transport has not taken yet as
     /// having hit transport write backpressure.
     fn mark_unsent_write_blocked(&mut self) {
+        // A writable notification may still leave a blocked tail. Keep
+        // its original timestamp until the last byte goes out.
+        if !self.write_blocked {
+            self.note_blocked_write();
+        }
         for request in self.requests.queued_mut().rev() {
             if request.write_blocked {
                 break;
             }
             request.write_blocked = true;
         }
+    }
+
+    /// At cap a blocked write counts for its queued requests only. A later
+    /// reply or timeout can open a slot without enabling the next pick.
+    fn note_blocked_write(&mut self) {
+        if self.holds_schedule() && self.pending_count() < self.max_pending_requests {
+            self.schedule_blocked_since_ns = Some(crate::timing::time_ns());
+        }
+    }
+
+    /// The two queue limits below the ordinary pending cap in `can_send_with_limit`.
+    fn holds_schedule(&self) -> bool {
+        self.unsent_one_way > 0
+            || self
+                .max_requests_per_connection
+                .is_some_and(|n| self.requests_sent_on_conn >= n)
+    }
+
+    /// A blocked write normally leaves room to queue more arrivals. Only
+    /// a one-way write or the final request before a reconnect can prevent
+    /// the next pick below the cap. In both cases it is the last request.
+    fn schedule_blocked_since(&mut self) -> Option<u64> {
+        if !self.write_blocked
+            || self.is_on_heap()
+            || self.closed
+            || self.in_setup
+            || !matches!(self.reconnect_state, ReconnectState::Connected)
+            || self.pending_count() >= self.max_pending_requests
+            || !self.holds_schedule()
+        {
+            return None;
+        }
+        let since_ns = self.schedule_blocked_since_ns?;
+        let last = self.requests.queued_mut().next_back()?;
+        // A scheduled chunk from timed warmup can still hold back measured
+        // arrivals. Protocol warmup within the window remains excluded.
+        let intended = last.intended_ns?;
+        (last.write_blocked
+            && !last.is_setup
+            && (!last.is_warmup || intended < self.measure_start_ns))
+            .then_some(since_ns.max(self.measure_start_ns))
     }
 
     /// Stop measuring the queued measurement requests whose last byte the
@@ -1079,7 +1246,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// responses count. Also counts an open-loop arrival waiting on an
     /// in-flight async reconnect.
     pub fn abandon_unsent(&mut self) -> u64 {
-        self.abandon_unsent_with_write_blocked(true).0
+        self.abandon_unsent_with_write_blocked(true).count
     }
 
     /// Like [`Self::abandon_unsent`], also returning how many of the abandoned
@@ -1089,35 +1256,37 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     /// intended time, stay measured: they count if they still go out. Its
     /// one-way requests are never counted, as they are in no count when they
     /// do go out.
-    fn abandon_unsent_with_write_blocked(&mut self, closed_loop: bool) -> (u64, u64) {
-        let mut abandoned = 0;
-        let mut abandoned_write_blocked = 0;
+    pub(crate) fn abandon_unsent_with_write_blocked(&mut self, closed_loop: bool) -> Abandoned {
+        let mut abandoned = Abandoned::default();
         for request in self.requests.queued_mut() {
             let counted =
                 request.intended_ns.is_some() || (closed_loop && request.expects_response);
             if counted && !request.is_warmup && !request.is_setup {
                 request.is_warmup = true;
-                abandoned += 1;
+                abandoned.count += 1;
                 if request.write_blocked {
-                    abandoned_write_blocked += 1;
+                    abandoned.write_blocked += 1;
+                    abandoned.write_blocked_unsent += u64::from(!request.cap_blocked);
                 }
             }
         }
-        if let ReconnectState::Connecting {
-            intended_ns: Some(_), abandoned: flag, ..
-        } = &mut self.reconnect_state
+        if let ReconnectState::Connecting { arrival, abandoned: flag, .. } =
+            &mut self.reconnect_state
         {
-            if !*flag {
+            if !*flag && !self.in_setup && !arrival.timed_warmup && arrival.intended_ns.is_some() {
                 *flag = true;
-                abandoned += 1;
+                abandoned.count += 1;
+                abandoned.reconnect_cap_blocked = arrival.cap_blocked;
             }
         }
-        (abandoned, abandoned_write_blocked)
+        abandoned
     }
 
     /// Mark the connection closed and drop its pending and queued requests
     fn close(&mut self) {
         self.closed = true;
+        self.on_heap = false;
+        self.schedule_blocked_since_ns = None;
         self.requests.clear();
         self.unsent_one_way = 0;
         self.out.clear();
@@ -1156,8 +1325,24 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         let receipt = progress.receipt;
         while let Some(request) = self.requests.take_accepted(self.sent_bytes) {
             self.requests_sent += 1;
+            // Only the last queued request can hold the schedule below cap.
+            // End its wait on acceptance, even if driven bytes remain queued.
+            if request.is_warmup
+                && request.write_blocked
+                && !request.is_setup
+                && request.intended_ns.is_some_and(|t| t < self.measure_start_ns)
+                && self.requests.queued_mut().next_back().is_none()
+            {
+                if let Some(since) = self.schedule_blocked_since_ns.take() {
+                    self.warmup_write_wait =
+                        since.max(self.measure_start_ns)..crate::timing::time_ns();
+                }
+            }
             if !request.expects_response {
                 self.unsent_one_way = self.unsent_one_way.saturating_sub(1);
+                if self.unsent_one_way == 0 {
+                    self.schedule_blocked_since_ns = None;
+                }
             }
             let (lag, sent_ns) = match request.intended_ns {
                 Some(intended) => {
@@ -2375,6 +2560,17 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         connection_id: usize,
         intended_ns: Option<u64>,
     ) -> Result<Option<Timestamp>> {
+        self.start_reconnect_for_pick(
+            connection_id,
+            PickedArrival { intended_ns, ..Default::default() },
+        )
+    }
+
+    pub(crate) fn start_reconnect_for_pick(
+        &mut self,
+        connection_id: usize,
+        arrival: PickedArrival,
+    ) -> Result<Option<Timestamp>> {
         let target = self
             .connection_states
             .get(&connection_id)
@@ -2409,7 +2605,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             state.reset_io_for_reconnect(ReconnectState::Connecting {
                 connect_start_ts,
                 deadline_ns,
-                intended_ns,
+                arrival,
                 abandoned: false,
             });
             self.connecting_deadlines.push_back((deadline_ns, connection_id));
@@ -2425,6 +2621,15 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         &mut self,
         connection_id: usize,
     ) -> Result<Option<(Timestamp, Option<u64>, bool)>> {
+        Ok(self
+            .finish_reconnect_for_pick(connection_id)?
+            .map(|(ts, arrival, abandoned)| (ts, arrival.intended_ns, abandoned)))
+    }
+
+    pub(crate) fn finish_reconnect_for_pick(
+        &mut self,
+        connection_id: usize,
+    ) -> Result<Option<(Timestamp, PickedArrival, bool)>> {
         if !self.group.finish_reconnect(connection_id)? {
             return Ok(None);
         }
@@ -2433,9 +2638,8 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             .connection_states
             .get_mut(&connection_id)
             .ok_or_else(|| crate::Error::Connection("Connection not found".to_string()))?;
-        let ReconnectState::Connecting {
-            connect_start_ts, intended_ns, abandoned, ..
-        } = state.reconnect_state
+        let ReconnectState::Connecting { connect_start_ts, arrival, abandoned, .. } =
+            state.reconnect_state
         else {
             return Ok(None);
         };
@@ -2452,7 +2656,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             }
             self.connecting_deadlines.pop_front();
         }
-        Ok(Some((connect_start_ts, intended_ns, abandoned)))
+        Ok(Some((connect_start_ts, arrival, abandoned)))
     }
 
     /// Close the underlying socket for `connection_id` and mark the slot as
@@ -2554,6 +2758,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             };
             let (expired, measured) = state.expire_requests_at(now_ns);
             if expired > 0 {
+                state.release_cap_waiting_for_replies(&mut self.dispatchers, || now_ns);
                 on_expired(connection_id, state.group_id, expired, measured);
             }
             next = match (next, state.next_deadline()) {
@@ -2701,6 +2906,9 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             state.mark_unsent_write_blocked();
         }
         if blocked != state.write_blocked {
+            if !blocked {
+                state.schedule_blocked_since_ns = None;
+            }
             state.write_blocked = blocked;
             group.set_write_interest(state.connection_id, blocked)?;
         }
@@ -2726,29 +2934,41 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         connection_id: usize,
         data: &[u8],
         request: Option<QueueMeta<ReqId>>,
-    ) -> Result<()> {
+        cap_blocked: bool,
+    ) -> QueueResult<()> {
         let preloading = self.preloading;
         let state = self
             .connection_states
             .get_mut(&connection_id)
             .ok_or_else(|| crate::Error::Connection("Connection not found".to_string()))?;
-        if request.is_some()
+        let is_request = request.is_some();
+        if is_request
             && (!matches!(state.reconnect_state, ReconnectState::Connected)
                 || !Self::can_send_state(preloading, state))
         {
             return Err(crate::Error::Connection(
                 "Connection cannot accept more requests".to_string(),
-            ));
+            )
+            .into());
         }
-        state.queue(data, request);
-        // Datagrams keep their boundaries: one write each
-        if self.datagram {
-            return self.write_queued(connection_id);
-        }
-        // The peer starts on a long round's first requests while the rest
-        // are built
-        if !state.write_blocked && state.ready_bytes().len() >= WRITE_BATCH_BYTES {
-            return self.write_queued(connection_id);
+        let consumed = request.as_ref().and_then(|meta| meta.intended_ns.map(|_| !meta.is_warmup));
+        state.queue_with_cap(data, request, cap_blocked);
+        // Datagrams keep their boundaries. For streams the peer can start
+        // on a long round's first requests while the rest are built.
+        let write_now = if state.write_blocked {
+            // Until this request joined the blocked queue there was still
+            // room to pick another arrival.
+            if is_request {
+                state.note_blocked_write();
+            }
+            self.datagram
+        } else {
+            self.datagram || state.ready_bytes().len() >= WRITE_BATCH_BYTES
+        };
+        if write_now {
+            return self
+                .write_queued(connection_id)
+                .map_err(|error| QueueError { error, consumed });
         }
         if !state.staged {
             state.staged = true;
@@ -2830,19 +3050,19 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         connect_start_ts: Option<Timestamp>,
         operation: Option<u8>,
     ) -> Result<()> {
-        self.queue(
+        self.queue_picked_request(
             connection_id,
             data,
-            Some(QueueMeta {
-                req_id,
-                intended_ns,
+            req_id,
+            xylem_common::RequestMeta {
                 is_warmup,
-                is_setup: false,
-                expects_response: true,
-                connect_start_ts,
                 operation,
-            }),
+                ..Default::default()
+            },
+            PickedArrival { intended_ns, ..Default::default() },
+            connect_start_ts,
         )
+        .map_err(|e| e.error)
     }
 
     /// The pick reserved this slot's sole credit. Move the generated frame
@@ -2869,6 +3089,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                 connect_start_ts: None,
                 operation,
             }),
+            false,
         );
         if len >= WRITE_BATCH_BYTES {
             return self.write_queued(id);
@@ -2893,18 +3114,43 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         intended_ns: Option<u64>,
         connect_start_ts: Option<Timestamp>,
     ) -> Result<()> {
+        self.queue_picked_request(
+            connection_id,
+            data,
+            req_id,
+            xylem_common::RequestMeta {
+                is_warmup,
+                ..xylem_common::RequestMeta::one_way()
+            },
+            PickedArrival { intended_ns, ..Default::default() },
+            connect_start_ts,
+        )
+        .map_err(|e| e.error)
+    }
+
+    pub(crate) fn queue_picked_request(
+        &mut self,
+        connection_id: usize,
+        data: &[u8],
+        req_id: ReqId,
+        meta: xylem_common::RequestMeta,
+        arrival: PickedArrival,
+        connect_start_ts: Option<Timestamp>,
+    ) -> QueueResult<()> {
+        debug_assert!(!meta.is_setup);
         self.queue(
             connection_id,
             data,
             Some(QueueMeta {
                 req_id,
-                intended_ns,
-                is_warmup,
+                intended_ns: arrival.intended_ns,
+                is_warmup: meta.is_warmup,
                 is_setup: false,
-                expects_response: false,
+                expects_response: meta.expects_response,
                 connect_start_ts,
-                operation: None,
+                operation: meta.operation,
             }),
+            arrival.cap_blocked,
         )
     }
 
@@ -2934,7 +3180,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             "driven bytes for connection {connection_id} would land inside a message"
         );
         if !state.ready_bytes().is_empty() {
-            return self.queue(connection_id, data, None);
+            return self.queue(connection_id, data, None, false).map_err(|e| e.error);
         }
         // The transport counts these bytes in its TX ranges too, so later
         // requests' ranges stay right. This send's own TX timestamp ends past
@@ -3079,7 +3325,9 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                 connect_start_ts: None,
                 operation: None,
             }),
-        )?;
+            false,
+        )
+        .map_err(|e| e.error)?;
         if let Some(state) = self.connection_states.get_mut(&connection_id) {
             state.policy.reset();
         }
@@ -3146,13 +3394,8 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
 
         // The transport reads straight into the state's buffer, after any
         // partial frame left by earlier reads.
-        let parsed = match self.group.recv(connection_id, state.recv_spare())? {
-            RecvOutcome::Data { len, timestamp } if self.datagram => {
-                state.process_datagram(len, timestamp, accepts_unsolicited, responses, process_fn)
-            }
-            RecvOutcome::Data { len, timestamp } => {
-                state.process_received(len, timestamp, accepts_unsolicited, responses, process_fn)
-            }
+        let (len, timestamp) = match self.group.recv(connection_id, state.recv_spare())? {
+            RecvOutcome::Data { len, timestamp } => (len, timestamp),
             RecvOutcome::WouldBlock => return Ok(()),
             RecvOutcome::Eof => {
                 return Err(crate::Error::Closed(
@@ -3161,10 +3404,16 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                 ))
             }
         };
+        let parsed = if self.datagram {
+            state.process_datagram(len, timestamp, accepts_unsolicited, responses, process_fn)
+        } else {
+            state.process_received(len, timestamp, accepts_unsolicited, responses, process_fn)
+        };
         if let Err(error) = parsed {
             responses.clear();
             return Err(error);
         }
+        state.release_cap_waiting_for_replies(&mut self.dispatchers, || timestamp.clock_ns());
         let timeout_ns = self.tx_timestamp_timeout_ns;
         for (seq, received_ns) in state.newly_deferred.drain(..) {
             let deadline_ns = received_ns.saturating_add(timeout_ns);
@@ -3195,6 +3444,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             if let Some(state) = self.connection_states.get_mut(&connection_id) {
                 if !state.closed && state.write_blocked {
                     state.write_blocked = false;
+                    state.schedule_blocked_since_ns = None;
                     let _ = self.group.set_write_interest(connection_id, false);
                 }
             }
@@ -3374,6 +3624,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         if let Some(state) = self.connection_states.get_mut(&id) {
             self.generation = self.generation.checked_add(1).expect("socket generation exhausted");
             state.generation = self.generation;
+            if state.on_heap && !state.in_setup {
+                if let Some(index) = state.dispatcher {
+                    self.dispatchers[index].remove_idle(id);
+                }
+            }
             state.on_heap = false;
             if std::mem::take(&mut state.staged) {
                 self.staged.retain(|entry| entry.id != id);
@@ -3409,7 +3664,6 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         let states = &mut self.connection_states;
         for (index, dispatcher) in self.dispatchers.iter_mut().enumerate() {
             let picked = dispatcher.pop_due(current_time_ns, |connection_id| {
-                // A connection closed while idle stays off the list for good
                 states.get_mut(&connection_id).is_some_and(|state| {
                     state.set_on_heap(false);
                     Self::can_send_state(preloading, state)
@@ -3420,6 +3674,43 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             }
         }
         None
+    }
+
+    /// Only worker picks can span a flush that changes other members.
+    pub(crate) fn begin_pick(&mut self, pick: Pick) {
+        if let Some(index) = pick.dispatcher {
+            self.dispatchers[index].begin_pick();
+        }
+    }
+
+    pub(crate) fn finish_pick(&mut self, pick: Pick) {
+        if let Some(index) = pick.dispatcher {
+            self.dispatchers[index].finish_pick();
+        }
+    }
+
+    /// The opening write or a previously blocked write completed during poll.
+    /// Its scheduling decision still waits for the worker's write pass.
+    pub(crate) fn defer_completion(&mut self, connection_id: usize) -> Pick {
+        let state = self.connection_states.get_mut(&connection_id).unwrap();
+        let pick = Pick {
+            connection_id,
+            dispatcher: state.dispatcher,
+        };
+        // A final one-way write can open a slot while earlier replies or
+        // deferred TX timestamps still prevent the socket's retirement.
+        if state.cap_blocked && state.holds_schedule() && !state.is_at_pending_cap() {
+            state.release_cap(&mut self.dispatchers, crate::timing::time_ns());
+        }
+        self.begin_pick(pick);
+        pick
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_unavailable(&mut self, pick: Pick) {
+        if let Some(index) = pick.dispatcher {
+            self.dispatchers[index].note_unavailable();
+        }
     }
 
     /// Intended send time of the request sent on `pick`: the due arrival of
@@ -3522,27 +3813,51 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             return false;
         }
 
-        // Can't send (pipeline full or closed)
+        // A reply or timeout may open a slot while the final queued write
+        // still prevents a pick. End cap attribution at that observation and
+        // start the write interval there, without advancing the schedule.
         if !Self::can_send_state(preloading, state) {
-            if !preloading
-                && !state.in_setup
-                && state.is_at_pending_cap()
-                && !protocol.setup_pending(connection_id)
-            {
-                if let Some(dispatcher) = state.dispatcher {
-                    self.dispatchers[dispatcher].note_cap_full();
-                } else {
-                    state.cap_blocked = true;
+            if preloading || state.in_setup {
+                return false;
+            }
+            let at_cap = state.is_at_pending_cap();
+            if at_cap && state.cap_blocked {
+                return false;
+            }
+            if at_cap && !protocol.setup_pending(connection_id) {
+                state.cap_blocked = true;
+                if let Some(index) = state.dispatcher {
+                    self.dispatchers[index].note_cap_full();
+                }
+            } else {
+                if state.cap_blocked && state.write_blocked && state.holds_schedule() {
+                    let now_ns = pass_ns.unwrap_or_else(crate::timing::time_ns);
+                    state.release_cap(&mut self.dispatchers, now_ns);
+                    state.schedule_blocked_since_ns = Some(now_ns);
+                }
+                if let Some(index) = state.dispatcher {
+                    self.dispatchers[index].note_unavailable();
                 }
             }
             return false;
         }
 
-        // Check protocol readiness (e.g., handshake not done)
+        // An open slot ends the cap wait even if the protocol is not ready.
         if !protocol.can_send(connection_id) {
+            if state.cap_blocked {
+                state.release_cap(
+                    &mut self.dispatchers,
+                    pass_ns.unwrap_or_else(crate::timing::time_ns),
+                );
+            }
+            if let Some(index) = state.dispatcher {
+                self.dispatchers[index].note_unavailable();
+            }
             return false;
         }
+
         let current_time_ns = pass_ns.unwrap_or_else(crate::timing::time_ns);
+        state.release_cap(&mut self.dispatchers, current_time_ns);
 
         // Add to heap regardless of next_send_time
         // - Connection setup or closed-loop (None): ready immediately
@@ -3553,21 +3868,18 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             // Held until the measured run starts
             return false;
         }
-        if let (Some(dispatcher), false) = (state.dispatcher, state.in_setup) {
-            state.set_on_heap(true);
-            self.dispatchers[dispatcher].push_idle(connection_id, current_time_ns);
-            return true;
+        if let Some(index) = state.dispatcher {
+            if !state.in_setup {
+                state.set_on_heap(true);
+                self.dispatchers[index].push_idle(connection_id, current_time_ns);
+                return true;
+            }
+            self.dispatchers[index].note_unavailable();
         }
         let next_send_time = if state.in_setup {
             None
         } else {
-            let next_send_time = state.next_send_time(current_time_ns);
-            if std::mem::take(&mut state.cap_blocked)
-                && next_send_time.is_some_and(|t| t <= current_time_ns)
-            {
-                state.blocked_until_ns = Some(current_time_ns);
-            }
-            next_send_time
+            state.next_send_time(current_time_ns)
         };
         state.set_on_heap(true);
         self.ready_heap.push_slot(state.key(), next_send_time);
@@ -3613,6 +3925,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             state.requests_sent = 0;
             state.error_replies.kinds.clear();
             state.stalled = false;
+            state.cap_blocked = false;
+            state.blocked_until_ns = 0;
+            state.schedule_blocked_since_ns = None;
+            state.measure_start_ns = 0;
+            state.warmup_write_wait = 0..0;
         }
         let mut ids = self.connection_ids.iter();
         for (index, (group_id, group)) in groups.iter().enumerate() {
@@ -3644,7 +3961,31 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             state.set_on_heap(false);
             state.in_setup = false;
             state.cap_blocked = false;
-            state.blocked_until_ns = None;
+            state.blocked_until_ns = 0;
+            state.schedule_blocked_since_ns = None;
+            state.measure_start_ns = 0;
+            state.warmup_write_wait = 0..0;
+        }
+    }
+
+    /// Drop overdue warmup arrivals, keeping the original phases, idle
+    /// order and pending-cap waits. Rebuild wakeups for the advanced picks.
+    pub(crate) fn finish_warmup(&mut self, start_ns: u64) {
+        self.ready_heap.clear();
+        for dispatcher in &mut self.dispatchers {
+            dispatcher.finish_warmup(start_ns);
+        }
+        for state in self.connection_states.values_mut() {
+            state.measure_start_ns = start_ns;
+            state.policy.finish_warmup(start_ns);
+            if state.is_on_heap() && (state.in_setup || state.dispatcher.is_none()) {
+                let wake = if state.in_setup {
+                    None
+                } else {
+                    state.next_send_time(start_ns)
+                };
+                self.ready_heap.push_slot(state.key(), wake);
+            }
         }
     }
 
@@ -3652,9 +3993,9 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     pub(crate) fn is_pick_cap_blocked(&self, pick: Pick, intended_ns: u64) -> bool {
         match pick.dispatcher {
             Some(dispatcher) => self.dispatchers[dispatcher].is_arrival_cap_blocked(intended_ns),
-            None => self.get_state(pick.connection_id).is_some_and(|state| {
-                state.blocked_until_ns.is_some_and(|until| intended_ns <= until)
-            }),
+            None => self
+                .get_state(pick.connection_id)
+                .is_some_and(|state| intended_ns < state.blocked_until_ns),
         }
     }
 
@@ -3673,25 +4014,19 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// with some. A closed loop's may still go out, and count, until the
     /// drain ends.
     pub fn abandon_unsent(&mut self, mut on_abandoned: impl FnMut(usize, usize, u64)) {
-        self.abandon_unsent_with_write_blocked(|connection_id, group_id, abandoned, _| {
-            on_abandoned(connection_id, group_id, abandoned);
+        self.abandon_unsent_with_write_blocked(|connection_id, group_id, abandoned| {
+            on_abandoned(connection_id, group_id, abandoned.count);
         });
     }
 
     pub(crate) fn abandon_unsent_with_write_blocked(
         &mut self,
-        mut on_abandoned: impl FnMut(usize, usize, u64, u64),
+        mut on_abandoned: impl FnMut(usize, usize, Abandoned),
     ) {
         for state in self.connection_states.values_mut() {
-            let (abandoned, abandoned_write_blocked) =
-                state.abandon_unsent_with_write_blocked(false);
-            if abandoned > 0 {
-                on_abandoned(
-                    state.connection_id,
-                    state.group_id,
-                    abandoned,
-                    abandoned_write_blocked,
-                );
+            let abandoned = state.abandon_unsent_with_write_blocked(false);
+            if abandoned.count > 0 {
+                on_abandoned(state.connection_id, state.group_id, abandoned);
             }
         }
     }
@@ -3718,7 +4053,8 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                 continue;
             };
             let unanswered = state.measured_pending_count() as u64;
-            let (unsent, write_blocked) = state.abandon_unsent_with_write_blocked(true);
+            let abandoned = state.abandon_unsent_with_write_blocked(true);
+            let unsent = abandoned.count;
             let unmeasured = state.pending_count() as u64 - unanswered - unsent;
             let silent_since = |edge: Option<ConnectionBytes>| edge == Some(state.bytes);
             state.stalled = (unmeasured > 0 && start_long_ago && silent_since(state.window_start))
@@ -3730,7 +4066,8 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                     local_addr: state.local_addr,
                     unanswered,
                     unsent,
-                    write_blocked,
+                    write_blocked: abandoned.write_blocked,
+                    write_blocked_unsent: abandoned.write_blocked_unsent,
                     unmeasured,
                     stalled: state.stalled,
                 });
@@ -3749,11 +4086,9 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// to the dispatcher as a whole. Consumes the schedules, so call it only
     /// once the connections stop sending.
     pub fn count_unsent(&mut self, end_ns: u64, cap: u64) -> Vec<(usize, usize, u64, bool)> {
-        self.count_unsent_with_cap(end_ns, cap)
+        self.count_unsent_with_cap(end_ns, cap, |_| false)
             .into_iter()
-            .map(|(group_id, connection_id, count, capped, _)| {
-                (group_id, connection_id, count, capped)
-            })
+            .map(|u| (u.group_id, u.connection_id, u.count, u.capped))
             .collect()
     }
 
@@ -3761,37 +4096,66 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         &mut self,
         end_ns: u64,
         cap: u64,
-    ) -> Vec<(usize, usize, u64, bool, bool)> {
-        let mut dispatcher_connections = vec![usize::MAX; self.dispatchers.len()];
-        let mut unsent: Vec<_> = self
-            .connection_states
-            .values_mut()
-            .filter_map(|state| {
-                if let Some(dispatcher) = state.dispatcher {
-                    let lowest = &mut dispatcher_connections[dispatcher];
-                    *lowest = (*lowest).min(state.connection_id);
-                }
-                let cap_blocked = state.cap_blocked && !state.is_on_heap();
-                let (count, capped) = state.policy.count_intended_before(end_ns, cap);
-                (count > 0).then_some((
-                    state.group_id,
-                    state.connection_id,
+        protocol_ready: impl Fn(&ConnectionState<ReqId>) -> bool,
+    ) -> Vec<ScheduledUnsent> {
+        // Several dispatchers may belong to one group. A shared schedule
+        // waits on writes only from the time its last usable member blocked.
+        let mut members = vec![(usize::MAX, WriteWaits::default()); self.dispatchers.len()];
+        let mut unsent = Vec::new();
+        for state in self.connection_states.values_mut() {
+            let until = if state.cap_blocked && !state.is_on_heap() {
+                end_ns
+            } else {
+                state.blocked_until_ns
+            };
+            let mut since = state.schedule_blocked_since();
+            let mut warmup = state.warmup_write_wait.clone();
+            if (since.is_some() || !warmup.is_empty()) && !protocol_ready(state) {
+                since = None;
+                warmup = 0..0;
+            }
+            if let Some(dispatcher) = state.dispatcher {
+                let (lowest, waits) = &mut members[dispatcher];
+                *lowest = (*lowest).min(state.connection_id);
+                waits.include_member(warmup, since);
+                continue;
+            }
+            let mut waits = WriteWaits::default();
+            waits.include_member(warmup, since);
+            let (count, capped, cap_blocked, write_blocked) =
+                waits.count(&mut *state.policy, end_ns, cap, until);
+            if count > 0 {
+                unsent.push(ScheduledUnsent {
+                    group_id: state.group_id,
+                    connection_id: state.connection_id,
                     count,
                     capped,
                     cap_blocked,
-                ))
-            })
-            .collect();
-        for (dispatcher, connection_id) in self.dispatchers.iter_mut().zip(dispatcher_connections) {
-            let cap_blocked = dispatcher.is_cap_blocked();
-            let (count, capped) = dispatcher.count_intended_before(end_ns, cap);
-            if count > 0 {
-                unsent.push((dispatcher.group_id(), connection_id, count, capped, cap_blocked));
+                    write_blocked,
+                });
             }
         }
+        for (dispatcher, (connection_id, waits)) in self.dispatchers.iter_mut().zip(members) {
+            let (count, capped, cap_blocked, write_blocked) =
+                dispatcher.count_intended_by_cause(end_ns, cap, waits);
+            if count > 0 {
+                unsent.push(ScheduledUnsent {
+                    group_id: dispatcher.group_id(),
+                    connection_id,
+                    count,
+                    capped,
+                    cap_blocked,
+                    write_blocked,
+                });
+            }
+        }
+        unsent.sort_unstable_by_key(|u| (u.group_id, u.connection_id));
         unsent
-            .sort_unstable_by_key(|&(group_id, connection_id, _, _, _)| (group_id, connection_id));
-        unsent
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispatcher_for_test(&self, connection_id: usize) -> &GroupDispatcher {
+        &self.dispatchers[self.get_state(connection_id).unwrap().dispatcher.unwrap()]
     }
 
     /// Get connection state by ID
@@ -3897,12 +4261,23 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// Its deferred responses stop waiting for their TX timestamps, as in
     /// [`Self::give_up_deferred`].
     pub fn close(&mut self, connection_id: usize) -> Result<()> {
+        #[cfg(test)]
+        if let Some(state) = self.get_state_mut(connection_id) {
+            state.on_heap_at_close = Some(state.is_on_heap());
+        }
         self.invalidate_socket(connection_id);
         if let Some(state) = self.connection_states.get_mut(&connection_id) {
             if state.is_draining_for_reconnect() {
                 self.draining_for_reconnect -= 1;
             }
             state.give_up_all_deferred(&mut self.deferred_samples);
+            if state.cap_blocked {
+                state.release_cap(&mut self.dispatchers, crate::timing::time_ns());
+            }
+            // A failed pick or opening write may never have rejoined idle.
+            if let Some(index) = state.dispatcher {
+                self.dispatchers[index].note_unavailable();
+            }
             state.close();
         }
         // Remove from connection_ids to prevent drain_iteration from waiting on it
@@ -3917,7 +4292,13 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         self.leave_steady();
         self.give_up_deferred();
         for state in self.connection_states.values_mut() {
+            if state.cap_blocked {
+                state.release_cap(&mut self.dispatchers, crate::timing::time_ns());
+            }
             state.close();
+        }
+        for dispatcher in &mut self.dispatchers {
+            dispatcher.clear_idle();
         }
         self.draining_for_reconnect = 0;
         self.connecting_deadlines.clear();
@@ -5076,6 +5457,299 @@ mod tests {
         assert_eq!(factory.0.lock().unwrap().sent.len(), writes);
     }
 
+    fn pool_with_first_member_full(
+        factory: &test_support::FakeFactory,
+        group: bool,
+        members: usize,
+        request_limit: Option<u64>,
+    ) -> ConnectionPool<test_support::FakeGroup, u64> {
+        use crate::scheduler::{FixedRatePolicy, GroupDispatchScheduler, UniformPolicyScheduler};
+        use xylem_protocols::xylem_echo::XylemEchoProtocol;
+
+        let scheduler: Box<dyn crate::scheduler::PolicyScheduler> = if group {
+            Box::new(GroupDispatchScheduler::new(Box::new(FixedRatePolicy::new(1000.0))))
+        } else {
+            Box::new(UniformPolicyScheduler::fixed_rate(1000.0))
+        };
+        let mut pool =
+            ConnectionPool::new(factory, "127.0.0.1:1".parse().unwrap(), members, 1, scheduler, 0)
+                .unwrap();
+        let start = factory.0.lock().unwrap().timestamp.clock_ns();
+        let protocol = XylemEchoProtocol::new(0);
+        pool.set_max_requests_per_connection(0, request_limit);
+        pool.set_request_timeout(0, Some(Duration::from_millis(5)));
+        pool.anchor_schedules(start);
+        for id in 0..members {
+            assert!(pool.try_schedule_connection_with_time(id, &protocol, Some(start)));
+        }
+        let pick = pool.pick_send_at(start).unwrap();
+        assert_eq!(pick.connection_id, 0);
+        pool.queue_request(0, b"data", 0, false, Some(start)).unwrap();
+        pool.on_request_sent(pick, start);
+        pool.flush().unwrap();
+        for _ in 0..2 {
+            assert!(!pool.try_schedule_connection_with_time(0, &protocol, Some(start)));
+        }
+        assert!(pool.get_state(0).unwrap().cap_blocked);
+        pool
+    }
+
+    #[test]
+    fn a_reply_releases_the_cap_even_when_the_protocol_cannot_send() {
+        use xylem_protocols::{StreamConfig, StreamDirection, StreamProtocol};
+
+        let config = StreamConfig {
+            direction: StreamDirection::Recv,
+            ..Default::default()
+        };
+        let unready = StreamProtocol::from_config(&config).unwrap();
+        assert!(!unready.can_send(0));
+        for group in [false, true] {
+            let factory = test_support::FakeFactory::default();
+            let mut pool = pool_with_first_member_full(&factory, group, 1, None);
+            let now = factory.0.lock().unwrap().timestamp.clock_ns() + 4_000_000;
+            factory.0.lock().unwrap().responses.push_back(Ok(frame(0, 8)));
+            assert_eq!(pool.recv_responses(0, parse_frame).unwrap().len(), 1);
+            assert!(!pool.try_schedule_connection_with_time(0, &unready, Some(now)));
+            assert!(!pool.get_state(0).unwrap().cap_blocked);
+            let rows = pool.count_unsent_with_cap(now + 3_000_000, u64::MAX, |_| false);
+            assert_eq!((rows[0].count, rows[0].cap_blocked), (6, 3));
+        }
+    }
+
+    #[test]
+    fn an_unready_protocol_without_a_cap_wait_does_not_read_the_clock() {
+        use crate::timing::{test_clock, time_ns};
+        use xylem_protocols::{StreamConfig, StreamDirection, StreamProtocol};
+
+        let _clock = test_clock::TestClock::start();
+        let unready = StreamProtocol::from_config(&StreamConfig {
+            direction: StreamDirection::Recv,
+            ..Default::default()
+        })
+        .unwrap();
+        let factory = test_support::FakeFactory::default();
+        let mut pool = pool_with_first_member_full(&factory, false, 1, None);
+        factory.0.lock().unwrap().responses.push_back(Ok(frame(0, 8)));
+        assert_eq!(pool.recv_responses(0, parse_frame).unwrap().len(), 1);
+        assert!(!pool.try_schedule_connection(0, &unready));
+        let now = time_ns();
+        assert!(!pool.try_schedule_connection(0, &unready));
+        assert_eq!(time_ns(), now + test_clock::TICK_NS);
+    }
+
+    #[test]
+    fn setup_on_the_last_idle_member_exposes_the_group_cap() {
+        let config = serde_json::from_str(r#"{"query":"SELECT 1"}"#).unwrap();
+        let setup = xylem_protocols::ClickHouseProtocol::from_config(&config, None).unwrap();
+        for at_cap in [false, true] {
+            let factory = test_support::FakeFactory::default();
+            let mut pool = pool_with_first_member_full(&factory, true, 2, None);
+            let now = factory.0.lock().unwrap().timestamp.clock_ns() + 1_000_000;
+            assert_eq!(pool.pick_send_at(now).unwrap().connection_id, 1);
+            if at_cap {
+                pool.queue_request(1, b"data", 1, false, Some(now)).unwrap();
+            }
+            assert_eq!(pool.try_schedule_connection_with_time(1, &setup, Some(now)), !at_cap);
+            assert!(pool.dispatchers[0].is_cap_blocked());
+            assert!(!pool.get_state(1).unwrap().cap_blocked);
+        }
+    }
+
+    #[test]
+    fn expiring_the_only_request_releases_the_cap_before_reconnect() {
+        for group in [false, true] {
+            let factory = test_support::FakeFactory::default();
+            let mut pool = pool_with_first_member_full(&factory, group, 1, Some(1));
+            let deadline = pool.next_request_deadline().unwrap();
+            pool.expire_requests_at(deadline, |_, _, n, _| assert_eq!(n, 1));
+            let state = pool.get_state(0).unwrap();
+            assert!(state.reached_request_limit());
+            assert!(!state.cap_blocked);
+            let rows = pool.count_unsent_with_cap(deadline + 3_000_000, u64::MAX, |_| true);
+            assert_eq!((rows[0].count, rows[0].cap_blocked), (7, 4));
+        }
+    }
+
+    #[test]
+    fn closing_the_last_idle_member_exposes_the_cap_before_another_pick() {
+        for picked in [false, true] {
+            let factory = test_support::FakeFactory::default();
+            let mut pool = pool_with_first_member_full(&factory, true, 2, None);
+            let now = factory.0.lock().unwrap().timestamp.clock_ns() + 1_000_000;
+            let pick = picked.then(|| pool.pick_send_at(now).unwrap());
+            assert!(!pool.dispatchers[0].is_cap_blocked());
+            pool.close(1).unwrap();
+            if let Some(pick) = pick {
+                pool.note_unavailable(pick);
+            }
+            assert_eq!(pool.dispatchers[0].idle_count(), 0);
+            assert!(pool.dispatchers[0].is_cap_blocked());
+            pool.close(0).unwrap();
+            assert!(!pool.dispatchers[0].is_cap_blocked());
+        }
+    }
+
+    #[test]
+    fn only_arrivals_due_during_the_warmup_write_or_the_later_block_count() {
+        use crate::scheduler::{FixedRatePolicy, GroupDispatchScheduler, UniformPolicyScheduler};
+        use crate::timing::{test_clock, time_ns};
+        use xylem_protocols::xylem_echo::XylemEchoProtocol;
+
+        const MS: u64 = 1_000_000;
+        let _clock = test_clock::TestClock::start();
+        let protocol = XylemEchoProtocol::new(0);
+        for group in [false, true] {
+            for offset in [3 * MS - 1, 3 * MS, 3 * MS + 1] {
+                let factory = test_support::FakeFactory::default();
+                let scheduler: Box<dyn crate::scheduler::PolicyScheduler> = if group {
+                    Box::new(GroupDispatchScheduler::new(Box::new(FixedRatePolicy::new(1000.0))))
+                } else {
+                    Box::new(UniformPolicyScheduler::fixed_rate(1000.0))
+                };
+                let mut pool = ConnectionPool::<_, u64>::new(
+                    &factory,
+                    "127.0.0.1:1".parse().unwrap(),
+                    1,
+                    2,
+                    scheduler,
+                    0,
+                )
+                .unwrap();
+                let start = time_ns();
+                let measure = start + 2 * MS;
+                let release = measure + offset;
+                pool.anchor_schedules(start);
+                let send = |pool: &mut ConnectionPool<test_support::FakeGroup, u64>,
+                            now,
+                            warmup,
+                            limit| {
+                    let pick = pool.pick_send_at(now).unwrap();
+                    let intended = pool.intended_send_time(pick);
+                    pool.queue_one_way(0, b"data", 0, warmup, intended, None).unwrap();
+                    pool.on_request_sent(pick, now);
+                    factory.0.lock().unwrap().accept_limit = limit;
+                    pool.flush().unwrap();
+                };
+                assert!(pool.try_schedule_connection_with_time(0, &protocol, Some(start)));
+                send(&mut pool, start, true, Some(0));
+                pool.finish_warmup(measure);
+                // A partial acceptance does not end the inherited wait.
+                {
+                    let mut io = factory.0.lock().unwrap();
+                    (io.writable, io.accept_limit) = (true, Some(2));
+                }
+                pool.write_queued(0).unwrap();
+                test_clock::advance(Duration::from_nanos(
+                    release - time_ns() - test_clock::TICK_NS,
+                ));
+                pool.write_queued(0).unwrap();
+                assert!(pool.try_schedule_connection_with_time(0, &protocol, Some(release)));
+                // Pick slot 0 cleanly, pause, then pick slot 1 and block again.
+                send(&mut pool, release, false, None);
+                assert!(pool.try_schedule_connection_with_time(0, &protocol, Some(release)));
+                crate::timing::busy_wait_until(measure + 5 * MS + MS / 2);
+                send(&mut pool, time_ns(), false, Some(0));
+                let rows = pool.count_unsent_with_cap(measure + 8 * MS, u64::MAX, |_| true);
+                assert_eq!(rows.len(), 1);
+                let row = &rows[0];
+                // Slot 2, possibly 3, and 6 and 7. Slots 4 and 5 were a client pause.
+                assert_eq!((row.count, row.cap_blocked), (6, 0));
+                assert_eq!(row.write_blocked, 3 + u64::from(offset > 3 * MS));
+            }
+        }
+    }
+
+    #[test]
+    fn an_inherited_blocked_write_starts_holding_the_schedule_only_after_cap_release() {
+        use crate::scheduler::{FixedRatePolicy, GroupDispatchScheduler, UniformPolicyScheduler};
+        use xylem_protocols::xylem_echo::XylemEchoProtocol;
+
+        const MS: u64 = 1_000_000;
+        for (group, timeout, recovered) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let factory = test_support::FakeFactory::default();
+            let start = factory.0.lock().unwrap().timestamp.clock_ns();
+            let scheduler: Box<dyn crate::scheduler::PolicyScheduler> = if group {
+                Box::new(GroupDispatchScheduler::new(Box::new(FixedRatePolicy::new(1000.0))))
+            } else {
+                Box::new(UniformPolicyScheduler::fixed_rate(1000.0))
+            };
+            let mut pool = ConnectionPool::<_, u64>::new(
+                &factory,
+                "127.0.0.1:1".parse().unwrap(),
+                1,
+                3,
+                scheduler,
+                0,
+            )
+            .unwrap();
+            let protocol = XylemEchoProtocol::new(0);
+            pool.set_max_requests_per_connection(0, Some(3));
+            pool.set_request_timeout(0, timeout.then_some(Duration::from_millis(5)));
+            pool.anchor_schedules(start);
+            assert!(pool.try_schedule_connection_with_time(0, &protocol, Some(start)));
+            // The first request goes out. The second blocks and the third
+            // inherits the blocked queue, filling the last pending slot.
+            for id in 0..3 {
+                let now = start + id * MS;
+                let pick = pool.pick_send_at(now).unwrap();
+                pool.queue_request(0, b"data", id, false, Some(now)).unwrap();
+                pool.on_request_sent(pick, now);
+                assert_eq!(pool.try_schedule_connection_with_time(0, &protocol, Some(now)), id < 2);
+                factory.0.lock().unwrap().accept_limit = (id > 0).then_some(0);
+                pool.flush().unwrap();
+                pool.set_request_timeout(0, None);
+            }
+            for ms in [3, 4] {
+                pool.write_queued(0).unwrap();
+                assert!(!pool.try_schedule_connection_with_time(
+                    0,
+                    &protocol,
+                    Some(start + ms * MS)
+                ));
+                let state = pool.get_state(0).unwrap();
+                assert!(state.cap_blocked && state.write_blocked);
+                assert_eq!(state.schedule_blocked_since_ns, None);
+            }
+            if recovered {
+                let mut io = factory.0.lock().unwrap();
+                (io.accept_limit, io.writable) = (None, true);
+                drop(io);
+                pool.write_queued(0).unwrap();
+            }
+            if timeout {
+                pool.expire_requests_at(start + 5 * MS, |_, _, n, _| assert_eq!(n, 1));
+            } else {
+                factory.0.lock().unwrap().responses.push_back(Ok(frame(0, 8)));
+                assert_eq!(pool.recv_responses(0, parse_frame).unwrap().len(), 1);
+            }
+            for ms in [5, 6] {
+                assert!(!pool.try_schedule_connection_with_time(
+                    0,
+                    &protocol,
+                    Some(start + ms * MS)
+                ));
+                pool.write_queued(0).unwrap();
+                let state = pool.get_state_mut(0).unwrap();
+                assert!(!state.cap_blocked);
+                assert_eq!(state.schedule_blocked_since(), (!recovered).then_some(start + 5 * MS));
+            }
+            // The cap held 3 and 4 ms. Only a write still blocked at the
+            // release holds 5 through 7 ms. A reply wait alone does not.
+            let rows = pool.count_unsent_with_cap(start + 8 * MS, u64::MAX, |_| true);
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!((row.count, row.cap_blocked), (5, 2));
+            assert_eq!(row.write_blocked, if recovered { 0 } else { 3 });
+            assert!(!row.capped);
+        }
+    }
+
     #[test]
     fn requests_sharing_a_write_end_at_their_own_bytes_of_its_tx_range() {
         let mut state = state();
@@ -5756,6 +6430,7 @@ pub(crate) mod test_support {
         /// Connections with write interest: `poll` reports them, and
         /// `try_send` takes bytes on them, only while `writable` is set
         pub write_interest: Vec<usize>,
+        pub clear_interest_error: Option<fn() -> xylem_transport::Error>,
         pub writable: bool,
         /// `add_connection` fails with this, as a transport fails to set a
         /// socket up
@@ -5863,6 +6538,7 @@ pub(crate) mod test_support {
                 accept_limit: None,
                 capacity: None,
                 write_interest: Vec::new(),
+                clear_interest_error: None,
                 writable: false,
                 connect_error: None,
                 connect_error_after: 0,
@@ -6019,6 +6695,11 @@ pub(crate) mod test_support {
         ) -> xylem_transport::Result<()> {
             self.check(conn_id)?;
             let mut io = self.io.lock().unwrap();
+            if !interested {
+                if let Some(error) = io.clear_interest_error.take() {
+                    return Err(error());
+                }
+            }
             io.write_interest.retain(|&id| id != conn_id);
             if interested {
                 io.write_interest.push(conn_id);

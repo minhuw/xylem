@@ -226,8 +226,8 @@ pub struct ValidityConfig {
     /// invalid.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// Largest fraction of a group's intended sends (`sent + unsent`) that may
-    /// remain unsent at the end of the window (default 0.001)
+    /// Largest fraction of a group's intended sends (`sent + one_way_sent + unsent`)
+    /// that may remain unsent at the end of the window (default 0.001)
     #[serde(default = "default_max_unsent_ratio")]
     pub max_unsent_ratio: f64,
     /// Largest fraction of a group's sent requests that may lag their
@@ -441,7 +441,10 @@ fn probe_stats() -> (Value, Value) {
         failed: 0,
         late_sends: 0,
         unblocked_late_sends: 0,
+        one_way_sent: 0,
+        one_way_blocked_late: 0,
         unsent: 0,
+        write_blocked_unsent: 0,
         unsent_capped: false,
     };
     let send_lag = SendLagStats {
@@ -1326,7 +1329,7 @@ fn check_group_validity(
         return outcome(None, Some("the group recorded no requests".into()));
     };
     let (count, total) = match check {
-        ValidityCheck::Unsent => (requests.unsent, requests.sent + requests.unsent),
+        ValidityCheck::Unsent => (requests.unsent, requests.offered()),
         ValidityCheck::LateSends => (requests.late_sends, requests.sent),
         ValidityCheck::RequestsSent
         | ValidityCheck::KernelSplit
@@ -1463,7 +1466,6 @@ impl crate::config::OutcomeConfig {
         let req = &r.global.requests;
         let groups = &r.traffic_groups;
         let duration = r.experiment.measured_duration_secs;
-        let offered = |q: &RequestCounts| q.sent + q.unsent;
         let policy = |id: usize| &config.traffic_groups[id].traffic_policy;
         let open = groups.iter().filter(|g| !matches!(policy(g.id), PolicyConfig::ClosedLoop));
         let replies = |id: usize| !matches!(config.protocol_configs[id], ProtocolConfig::Stream(_));
@@ -1472,7 +1474,7 @@ impl crate::config::OutcomeConfig {
             .filter(|g| replies(g.id))
             .map(|g| {
                 let (start, end) = stats.measurement_window_ns()?;
-                let rate = offered(&g.stats.requests) as f64 / duration;
+                let rate = g.stats.requests.offered() as f64 / duration;
                 growth(stats, g.id, start, end, rate)
             })
             .collect();
@@ -1487,7 +1489,7 @@ impl crate::config::OutcomeConfig {
         let hit = |name, reason, value, limit| result(name, reason, Some(value), Some(limit));
         let busy = groups
             .iter()
-            .filter(|g| offered(&g.stats.requests) >= 10 * g.connections as u64);
+            .filter(|g| replies(g.id) && g.stats.requests.offered() >= 10 * g.connections as u64);
         let verified = groups.iter().filter_map(|g| g.verification.as_ref());
         let lost = groups.iter().filter_map(|g| g.lost_connections.as_ref());
         let conns = groups.iter().flat_map(|g| &g.connection_addrs);
@@ -1550,24 +1552,37 @@ impl crate::config::OutcomeConfig {
         if req.timed_out > 0 {
             return hit("fault", "timed out requests", req.timed_out as f64, 0.0);
         }
+        let write_blocked = |ratio, limit| hit("failed", "write-blocked sends", ratio, limit);
+        let v = &config.validity;
         let mut late = 0.0_f64;
         for g in open {
-            let workers = r.worker_threads.iter().filter(|w| g.threads.contains(&w.thread_id));
-            let writes: u64 = workers.map(|w| w.write_blocked_sends).sum();
             let q = &g.stats.requests;
-            let sent = q.sent as f64;
-            let total = offered(q) as f64;
-            let v = &config.validity;
-            let blocked = q.late_sends - q.unblocked_late_sends;
-            let behind = blocked as f64 / sent > v.max_late_send_ratio;
-            if behind || (writes > 0 && q.unsent as f64 / total > v.max_unsent_ratio) {
-                return hit("failed", "write-blocked sends", writes as f64, 0.0);
+            let total = q.offered() as f64;
+            if total == 0.0 {
+                continue;
+            }
+            let sent = q.sent + q.one_way_sent;
+            if sent > 0 {
+                let blocked = q.late_sends - q.unblocked_late_sends + q.one_way_blocked_late;
+                let blocked_late = blocked as f64 / sent as f64;
+                if blocked_late > v.max_late_send_ratio {
+                    return write_blocked(blocked_late, v.max_late_send_ratio);
+                }
+            }
+            if q.sent > 0 {
+                late = late.max(q.unblocked_late_sends as f64 / q.sent as f64);
+            }
+            // A capped unsent count gives only a lower bound on the denominator.
+            if !q.unsent_capped {
+                let blocked_unsent = q.write_blocked_unsent as f64 / total;
+                if blocked_unsent > v.max_unsent_ratio {
+                    return write_blocked(blocked_unsent, v.max_unsent_ratio);
+                }
             }
             let ratio = g.stats.total_requests as f64 / total;
             if replies(g.id) && ratio < self.min_throughput_ratio {
                 return hit("failed", "throughput", ratio, self.min_throughput_ratio);
             }
-            late = late.max(q.unblocked_late_sends as f64 / sent);
         }
         if late > self.max_unblocked_late_ratio {
             return hit("invalid", "unblocked late sends", late, self.max_unblocked_late_ratio);
@@ -1892,6 +1907,205 @@ file = "unused"
         r.traffic_groups[0].stats.total_requests = 970;
         let invalid = r.validity.iter().find(|v| !v.ok).unwrap();
         assert_eq!(judge(&limits, &r).reason, *invalid.reason.as_ref().unwrap());
+    }
+
+    #[test]
+    fn outcome_does_not_borrow_blocked_writes_from_a_closed_loop() {
+        let (mut c, stats, mut r) = measured([1000; 10], SamplingPolicy::Unlimited);
+        c.traffic_groups[1].threads = vec![0];
+        c.validate().unwrap();
+        r.traffic_groups[1].threads = vec![0];
+        r.worker_threads.truncate(1);
+        r.worker_threads[0].write_blocked_sends = 1;
+        r.traffic_groups[0].stats.requests.unsent = 1;
+        let batch = &mut r.traffic_groups[1].stats.requests;
+        (batch.unsent, batch.write_blocked_unsent) = (1, 1);
+        (r.global.requests.unsent, r.global.requests.write_blocked_unsent) = (2, 1);
+        assert_eq!(evaluate(&mut r, &c), Verdict::InvalidRun);
+        let o = c.outcome.as_ref().unwrap().classify(&r, &c, &stats, &[0, 0]);
+        assert_eq!(o.name, "invalid", "{o:?}");
+        assert_eq!((o.observed, o.limit), (Some(1.0 / 951.0), Some(0.001)));
+    }
+
+    #[test]
+    fn outcome_isolates_two_open_groups_on_one_worker_in_either_order() {
+        use xylem_core::stats::{LatencyBreakdown, ReceivedAt};
+        let (mut c, mut stats, _) = measured([1000; 10], SamplingPolicy::Unlimited);
+        c.traffic_groups[1].traffic_policy = c.traffic_groups[0].traffic_policy.clone();
+        c.traffic_groups[1].threads = vec![0];
+        c.validate().unwrap();
+        // The second group also needs a measured backlog now that it is open-loop.
+        let latency = Duration::from_millis(1);
+        let split = LatencyBreakdown::user_space(latency);
+        for k in 1..10 {
+            let at = ReceivedAt { ns: k * BUCKET, drained: false };
+            stats.record_response_at(1, 0, 1, latency, &split, at);
+        }
+        let mut r = results_of(&c, &stats);
+        r.worker_threads = workers_with_close_timeouts(&[None]);
+        for gap in [0_usize, 1] {
+            let cases = [(5, "invalid", 10.0 / 960.0), (11, "failed", 11.0 / 10_000.0)];
+            for (blocked, name, observed) in cases {
+                r.worker_threads[0].write_blocked_sends = blocked;
+                for (id, sent, unsent, writes) in
+                    [(gap, 950, 10, 0), (1 - gap, 10_000 - blocked, blocked, blocked)]
+                {
+                    let group = &mut r.traffic_groups[id].stats;
+                    group.total_requests = sent;
+                    let q = &mut group.requests;
+                    (q.sent, q.completed) = (sent, sent);
+                    (q.unsent, q.write_blocked_unsent) = (unsent, writes);
+                }
+                r.global.requests = r.traffic_groups[0].stats.requests.clone();
+                r.global.requests.merge(&r.traffic_groups[1].stats.requests);
+                r.global.total_requests = r.global.requests.completed;
+                assert_eq!(evaluate(&mut r, &c), Verdict::InvalidRun);
+                let o = c.outcome.as_ref().unwrap().classify(&r, &c, &stats, &[0, 0]);
+                assert_eq!(o.name, name, "gap group {gap}, {blocked} blocked: {o:?}");
+                assert_eq!((o.observed, o.limit), (Some(observed), Some(0.001)));
+                if name == "failed" {
+                    assert_eq!(o.reason, "write-blocked sends");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stream_unsent_uses_all_offers_and_blocked_late_uses_accepted_writes() {
+        let mut c = profile(
+            r#"
+[stats]
+include_records = true
+bucket_duration = "100ms"
+[outcome]
+max_backlog_growth = 0.001
+[thresholds]
+"requests.one_way_blocked_late" = [">= 0"]
+"requests.one_way_sent{group=api}" = [">= 0"]
+"requests.write_blocked_unsent{group=api}" = [">= 0"]
+"#,
+        )
+        .unwrap();
+        c.traffic_groups.truncate(1);
+        c.traffic_groups[0].protocol = "stream".into();
+        c.validate().unwrap();
+        let run = |sent: u64, unsent, blocked, late, capped| {
+            let mut stats =
+                TupleStatsCollector::new(SamplingPolicy::Unlimited, c.stats.bucket_duration);
+            if sent > 0 {
+                stats.record_tx_bytes(0, 0, sent as usize * 65_536);
+            }
+            let q = stats.request_counts_mut(0);
+            (q.one_way_sent, q.one_way_blocked_late) = (sent, late);
+            (q.unsent, q.write_blocked_unsent, q.unsent_capped) = (unsent, blocked, capped);
+            let mut r = DetailedExperimentResults::from_tuple_stats(
+                "stream".into(),
+                None,
+                None,
+                "host".into(),
+                "stream".into(),
+                "tcp".into(),
+                Duration::from_secs(1),
+                &stats,
+                &c.traffic_groups,
+                true,
+            );
+            evaluate(&mut r, &c);
+            assert_eq!(r.traffic_groups[0].stats.requests, r.global.requests);
+            let observed: Vec<_> = r.thresholds.iter().map(|t| t.observed).collect();
+            assert_eq!(observed, [late, sent, blocked].map(|n| Some(n as f64)));
+            let check = |kind| r.validity.iter().find(|v| v.check == kind).unwrap().observed;
+            assert_eq!(check(ValidityCheck::Unsent), Some(unsent as f64 / (sent + unsent) as f64));
+            assert_eq!(check(ValidityCheck::LateSends), Some(0.0));
+            // A stream expects no replies, even if a silent connection is reported.
+            let o = c.outcome.as_ref().unwrap().classify(&r, &c, &stats, &[1]);
+            (r, o)
+        };
+
+        // Zero data still fails validity, but a blocked first write determines the outcome.
+        let (r, o) = run(0, 2_000, 2_000, 0, false);
+        assert_eq!(r.validity[0].reason.as_deref(), Some("the group transferred no data"));
+        assert_eq!((o.name.as_str(), o.reason.as_str()), ("failed", "write-blocked sends"));
+        assert_eq!((o.observed, o.limit), (Some(1.0), Some(0.001)));
+        assert_eq!(run(0, 2_000, 0, 0, false).1.name, "invalid");
+
+        let (r, o) = run(1_999, 1, 1, 0, false);
+        assert_eq!((r.verdict, o.name.as_str()), (Verdict::Pass, "good"));
+        // Of 500 unsent arrivals, 499 were overdue before the write blocked.
+        let (_, o) = run(1_500, 500, 1, 0, false);
+        assert_eq!((o.name.as_str(), o.observed), ("invalid", Some(0.25)));
+        let (_, o) = run(1_500, 500, 3, 0, false);
+        assert_eq!((o.name.as_str(), o.observed), ("failed", Some(3.0 / 2_000.0)));
+
+        for capped in [false, true] {
+            let (_, o) = run(8_000, 8_000, 3, 80, capped);
+            assert_eq!((o.name.as_str(), o.observed), ("invalid", Some(0.5)));
+            let (_, o) = run(8_000, 8_000, 3, 81, capped);
+            assert_eq!((o.name.as_str(), o.reason.as_str()), ("failed", "write-blocked sends"));
+            assert_eq!((o.observed, o.limit), (Some(81.0 / 8_000.0), Some(0.01)));
+        }
+    }
+
+    #[test]
+    fn standalone_outcome_uses_blocked_unsent_at_the_reconnect_limit() {
+        let (mut c, stats, mut r) = measured([1000; 10], SamplingPolicy::Unlimited);
+        let group = &mut c.traffic_groups[0];
+        group.connections_per_thread = 1;
+        group.max_pending_per_connection = 2;
+        group.max_requests_per_connection = Some(1);
+        c.validate().unwrap();
+        r.worker_threads[0].write_blocked_sends = 1;
+        r.traffic_groups[0].connections = 1;
+        let api = &mut r.traffic_groups[0].stats;
+        api.total_requests = 997;
+        (api.requests.sent, api.requests.completed, api.requests.unsent) = (997, 997, 3);
+        // The last request on the connection blocked, holding up two more arrivals.
+        for (blocked, name) in [(1, "invalid"), (3, "failed")] {
+            r.traffic_groups[0].stats.requests.write_blocked_unsent = blocked;
+            r.global.requests = r.traffic_groups[0].stats.requests.clone();
+            r.global.requests.merge(&r.traffic_groups[1].stats.requests);
+            r.global.total_requests = r.global.requests.completed;
+            assert_eq!(evaluate(&mut r, &c), Verdict::InvalidRun);
+            let o = c.outcome.as_ref().unwrap().classify(&r, &c, &stats, &[0, 0]);
+            assert_eq!(o.name, name, "{o:?}");
+            assert_eq!((o.observed, o.limit), (Some(0.003), Some(0.001)));
+            if blocked == 3 {
+                assert_eq!(o.reason, "write-blocked sends");
+            }
+        }
+    }
+
+    #[test]
+    fn outcome_checks_cap_then_blocked_late_then_blocked_unsent_then_throughput() {
+        let (mut c, stats, mut r) = measured([1000; 10], SamplingPolicy::Unlimited);
+        c.validity.max_late_send_ratio = 0.02;
+        c.validity.max_unsent_ratio = 0.005;
+        let judge = |r: &mut DetailedExperimentResults| {
+            evaluate(r, &c);
+            c.outcome.as_ref().unwrap().classify(r, &c, &stats, &[0, 0])
+        };
+        let q = &mut r.traffic_groups[0].stats.requests;
+        (q.unsent, q.write_blocked_unsent) = (50, 10);
+        (q.late_sends, q.unblocked_late_sends) = (21, 1);
+        r.worker_threads[0].cap_blocked_sends = 1;
+        let cap = judge(&mut r);
+        assert_eq!((cap.name.as_str(), cap.reason.as_str()), ("over", "cap-blocked sends"));
+        r.worker_threads[0].cap_blocked_sends = 0;
+        for capped in [true, false] {
+            r.traffic_groups[0].stats.requests.unsent_capped = capped;
+            let o = judge(&mut r);
+            assert_eq!((o.name.as_str(), o.reason.as_str()), ("failed", "write-blocked sends"));
+            assert_eq!((o.observed, o.limit), (Some(20.0 / 950.0), Some(0.02)));
+        }
+        // Exactly 19 of 950 sent and 5 of 1,000 intended meet their respective limits.
+        r.traffic_groups[0].stats.requests.late_sends = 20;
+        let o = judge(&mut r);
+        assert_eq!((o.name.as_str(), o.reason.as_str()), ("failed", "write-blocked sends"));
+        assert_eq!((o.observed, o.limit), (Some(0.01), Some(0.005)));
+        r.traffic_groups[0].stats.requests.write_blocked_unsent = 5;
+        let o = judge(&mut r);
+        assert_eq!((o.name.as_str(), o.reason.as_str()), ("failed", "throughput"));
+        assert_eq!((o.observed, o.limit), (Some(0.95), Some(0.97)));
     }
 
     #[test]
@@ -2777,6 +2991,42 @@ error_latency = ["p99 > 4ms", "max < 1ms"]
         assert_eq!(api.requests.errors_by_kind.get("WRONGTYPE"), 2);
         assert_eq!(api.latency.sample_count, 100);
         assert_eq!(api.latency_breakdown.service_us.sample_count, 100);
+    }
+
+    #[test]
+    fn write_blocked_unsent_thresholds_use_the_count_and_rate_per_sent_request() {
+        use xylem_core::stats::StatsRecorder;
+
+        let c = profile(
+            r#"
+[thresholds]
+"requests.write_blocked_unsent" = ["== 12", "rate < 0.11"]
+"requests.write_blocked_unsent{group=api}" = ["== 10", "rate == 0.1"]
+"#,
+        )
+        .unwrap();
+        let mut stats = stats();
+        stats.request_counts_mut(0).one_way_sent = 1_000;
+        stats.record_unsent_with_write_blocked(0, 0, 50, false, 10);
+        stats.record_unsent_with_write_blocked(1, 0, 2, false, 2);
+        let mut r = results_of(&c, &stats);
+        evaluate(&mut r, &c);
+        let observed: Vec<_> = r.thresholds.iter().map(|t| (t.observed, t.ok)).collect();
+        assert_eq!(
+            observed,
+            [
+                (Some(12.0), true),
+                (Some(12.0 / 110.0), true),
+                (Some(10.0), true),
+                (Some(0.1), true),
+            ]
+        );
+
+        r.traffic_groups[0].stats.requests.sent = 0;
+        r.global.requests.sent = 10;
+        evaluate(&mut r, &c);
+        assert_eq!((r.thresholds[2].observed, r.thresholds[2].ok), (Some(10.0), true));
+        assert_eq!((r.thresholds[3].observed, r.thresholds[3].ok), (None, false));
     }
 
     #[test]

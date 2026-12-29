@@ -1488,7 +1488,7 @@
           "default": 0.01
         },
         "max_unsent_ratio": {
-          "description": "Largest fraction of a group's intended sends (`sent + unsent`) that may\nremain unsent at the end of the window (default 0.001)",
+          "description": "Largest fraction of a group's intended sends (`sent + one_way_sent + unsent`)\nthat may remain unsent at the end of the window (default 0.001)",
           "type": "number",
           "format": "double",
           "default": 0.001
