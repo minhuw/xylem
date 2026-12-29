@@ -462,9 +462,11 @@ impl PacketIo for MemoryLink<'_> {
 fn nvme_tcp_half_close_drains_pending_responses() {
     let (to_server, to_client) = (RefCell::default(), RefCell::default());
     let network = |ip: Ipv4Addr, rx, tx| {
-        let mut config = NetworkConfig::new(ip.into(), 1500);
+        let mut config = NetworkConfig::new(ip.into(), 1500, 0);
         config.tcp.max_connections = 1;
-        Network::new(config, MemoryLink { rx, tx }, [0x5A; 32], 0).unwrap()
+        let link = MemoryLink { rx, tx };
+        xylem_transport::ntcp::set_memory_limit(&mut config, &link).unwrap();
+        Network::new(config, link, [0x5A; 32], 0).unwrap()
     };
     let mut server = network(SERVER_IP, &to_server, &to_client);
     let mut client = network(CLIENT_IP, &to_client, &to_server);
@@ -590,13 +592,12 @@ fn nvme_tcp_memif_server_helper() {
 
     let queue = port.take_queue(0).expect("server take_queue").attach().expect("server attach");
 
-    let mut config = NetworkConfig::new(IpAddr::V4(SERVER_IP), 1500);
+    let (low, pressure, max) = NetworkConfig::memory_cap_for(512 << 20);
+    let mut config = NetworkConfig::new(IpAddr::V4(SERVER_IP), 1500, max);
     config.tcp.max_connections = 16;
     config.tcp.connection.timebase.units_per_second = UNITS_PER_SECOND;
-    let (low, pressure, max) = NetworkConfig::memory_cap_for(512 << 20);
     config.tcp.buffer_low_bytes = Some(low);
     config.tcp.buffer_pressure_bytes = Some(pressure);
-    config.tcp.max_buffer_bytes = max;
     config.link = Link::Ethernet {
         local_mac: mac,
         next_hop: EthernetNextHop::Arp { prefix_len: 24, gateway: None },

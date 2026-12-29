@@ -205,13 +205,14 @@ fn memif_server_helper() {
         "server queue should have positive rx_frame_budget"
     );
 
-    let mut config = NetworkConfig::new(IpAddr::V4(SERVER_IP), 1500);
+    let mut config = NetworkConfig::new(IpAddr::V4(SERVER_IP), 1500, 0);
     config.tcp.max_connections = 8;
     config.tcp.connection.timebase.units_per_second = UNITS_PER_SECOND;
     config.link = Link::Ethernet {
         local_mac: mac,
         next_hop: EthernetNextHop::Arp { prefix_len: 24, gateway: None },
     };
+    xylem_transport::ntcp::set_memory_limit(&mut config, &queue).unwrap();
     let secret = [0x5Au8; 32];
     let mut net = Network::new(config, queue, secret, time_ns()).expect("server Network::new");
     let listener = net.listen(tcp_port, 8).expect("server listen");

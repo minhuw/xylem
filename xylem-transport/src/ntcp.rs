@@ -26,9 +26,9 @@
 //! timestamps and sends get ntcp's Scheduled TX timestamps, both on the
 //! [`crate::time_ns`] clock ([`KernelClock::NicCalibrated`]).
 //!
-//! Buffer memory: each group's network may charge its connections' buffers
-//! up to Linux's tcp_mem for this host ([`host_buffer_memory`],
-//! [`NetworkConfig::memory_cap_for`]); send buffers start small and grow
+//! Each group sizes its network's buffer memory for the configured
+//! connections and their maximum buffer sizes ([`set_memory_limit`],
+//! [`NetworkConfig::memory_for_config`]). Send buffers start small and grow
 //! with the connection's writes, and received data is charged frame by
 //! frame while it waits to be read. A write refused memory waits like a
 //! write to a full socket, and `close_all` warns if any did, or if received
@@ -631,6 +631,7 @@ fn network_error(context: &str, e: ntcp_native::Error) -> Error {
         ntcp_native::Error::Backend(e) => {
             Error::Io(io::Error::new(e.kind(), format!("{context}: ntcp packet backend: {e}")))
         }
+        e @ ntcp_native::Error::LimitTooSmall { .. } => Error::Config(format!("{context}: {e}")),
         ntcp_native::Error::NoMemory => Error::Io(io::Error::new(
             io::ErrorKind::OutOfMemory,
             format!("{context}: ntcp buffer memory exhausted (ENOMEM)"),
@@ -784,13 +785,12 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     /// Build the network on the calling thread
     ///
     /// Sets the config's timebase to nanoseconds, the unit of the ticks this
-    /// group passes, replaces its buffer memory thresholds with Linux's
-    /// tcp_mem for this host's memory ([`host_buffer_memory`],
-    /// [`set_memory_cap`]), fails unless that cap admits
-    /// `tcp.max_connections` connections, and generates the TCP secret from
-    /// `/dev/urandom`.
-    pub fn new(config: NetworkConfig, io: P) -> Result<Self> {
-        Self::build(config, io, None, host_buffer_memory()?)
+    /// group passes, replaces its limit for buffer memory with the one for
+    /// its `tcp.max_connections` connections ([`set_memory_limit`]), and
+    /// generates the TCP secret from `/dev/urandom`.
+    pub fn new(mut config: NetworkConfig, io: P) -> Result<Self> {
+        set_memory_limit(&mut config, &io)?;
+        Self::build(config, io, None)
     }
 
     /// Build the network on the calling thread as a member of the shared
@@ -799,23 +799,21 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     /// Every member's ticks come from [`crate::time_ns`], so `neighbors`
     /// must count nanoseconds.
     pub fn with_shared_neighbors(
-        config: NetworkConfig,
+        mut config: NetworkConfig,
         io: P,
         neighbors: &SharedNeighbors,
     ) -> Result<Self> {
-        Self::build(config, io, Some(neighbors), host_buffer_memory()?)
+        set_memory_limit(&mut config, &io)?;
+        Self::build(config, io, Some(neighbors))
     }
 
-    /// Build the network with the buffer memory thresholds of a host with
-    /// `memory_bytes` of memory for buffers
+    /// Build the network with the limit for buffer memory that `config` names
     fn build(
         mut config: NetworkConfig,
         io: P,
         neighbors: Option<&SharedNeighbors>,
-        memory_bytes: usize,
     ) -> Result<Self> {
         config.tcp.connection.timebase.units_per_second = UNITS_PER_SECOND;
-        set_memory_cap(&mut config, &io, memory_bytes)?;
         let now = now_ticks();
         let secret = random_secret()?;
         let network = match neighbors {
@@ -1596,7 +1594,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         {
             return;
         }
-        let memory = self.network.config().tcp.buffer_memory();
+        let memory = self.network.buffer_memory();
         tracing::warn!(
             "ntcp ({}): buffer memory limited the run: {} writes waited for memory, {} opens \
              refused, {} entries into memory pressure ({} us), {} send buffer growths refused; \
@@ -1941,8 +1939,8 @@ fn connect_timeout_text(local: IpAddr, counters: &Counters) -> String {
 /// which a network on `io` admits `tcp.max_connections` connections
 /// ([`NetworkConfig::buffer_budget`]).
 ///
-/// The floor is what connections allocate at open; they are charged what
-/// they allocate, so buffers grow from there within the cap.
+/// The floor covers the network's stores, the open connections and their
+/// first segments. Connection groups use [`set_memory_limit`] instead.
 pub fn set_memory_cap(
     config: &mut NetworkConfig,
     io: &impl PacketIo,
@@ -1963,6 +1961,40 @@ pub fn set_memory_cap(
     config.tcp.max_buffer_bytes = max;
     config.tcp.buffer_pressure_bytes = Some(pressure);
     config.tcp.buffer_low_bytes = Some(low);
+    Ok(())
+}
+
+/// Set `tcp.max_buffer_bytes` for `tcp.max_connections` connections with
+/// full send and receive buffers on `io`. [`NetworkConfig::memory_for_config`]
+/// accounts for this network's stores and address family. The assumptions
+/// about writes, MTU and the device in [`NetworkConfig::memory_for`] apply.
+///
+/// Use ntcp's default thresholds for the new limit. An invalid MTU or a
+/// size overflow leaves the limit and thresholds unchanged.
+pub fn set_memory_limit(config: &mut NetworkConfig, io: &impl PacketIo) -> Result<()> {
+    let connections = config.tcp.max_connections;
+    let buffers = config.tcp.buffers();
+    let (send, receive) = (buffers.send.max, buffers.receive.max);
+    config.tcp.max_buffer_bytes = config.memory_for_config(send, receive, io).ok_or_else(|| {
+        let (family, min) = if config.local_address.is_ipv4() {
+            ("IPv4", 68)
+        } else {
+            ("IPv6", 1280)
+        };
+        if !(min..=65535).contains(&config.mtu) {
+            return Error::Config(format!(
+                "invalid ntcp MTU {} for {family}, expected {min} to 65535",
+                config.mtu
+            ));
+        }
+        Error::Config(format!(
+            "ntcp has no limit for the buffer memory of {connections} connections with {send} \
+             bytes to send and {receive} received at MTU {}: the sum overflows",
+            config.mtu
+        ))
+    })?;
+    config.tcp.buffer_pressure_bytes = None;
+    config.tcp.buffer_low_bytes = None;
     Ok(())
 }
 
@@ -2003,7 +2035,9 @@ fn stack_config(
     rto_min: Option<Duration>,
     retained_receive_packets: Option<usize>,
 ) -> NetworkConfig {
-    let mut config = NetworkConfig::new(local_ip, mtu);
+    // No limit for buffer memory yet, which ntcp would refuse: it takes the
+    // backend to work it out (`set_memory_limit`)
+    let mut config = NetworkConfig::new(local_ip, mtu, 0);
     config.tcp.max_connections = max_connections.max(1);
     config.retained_receive_packets = retained_receive_packets;
     if let Some(rto_min) = rto_min {
@@ -3252,7 +3286,7 @@ mod tests {
     const PORT: u16 = 7000;
 
     fn network_config(address: &str) -> NetworkConfig {
-        let mut config = NetworkConfig::new(address.parse().unwrap(), 1500);
+        let mut config = NetworkConfig::new(address.parse().unwrap(), 1500, 0);
         config.tcp.max_connections = 16;
         config
     }
@@ -3324,16 +3358,15 @@ mod tests {
         }
     }
 
-    /// Connections an echo server holds at once: more than the ~456 that
-    /// fill the least buffer memory cap
-    /// (`write_refused_memory_waits_like_a_full_socket`)
+    /// Connections an echo server holds at once: more than
+    /// `write_refused_memory_waits_like_a_full_socket` opens
     const SERVER_CONNECTIONS: usize = 1024;
 
     fn run_echo_server(wire: Wire, listen: bool, close: ServerClose, stop: &AtomicBool) {
         let mut config = network_config(SERVER);
         config.tcp.connection.timebase.units_per_second = UNITS_PER_SECOND;
         config.tcp.max_connections = SERVER_CONNECTIONS;
-        set_memory_cap(&mut config, &wire, host_buffer_memory().unwrap()).unwrap();
+        set_memory_limit(&mut config, &wire).unwrap();
         let mut network =
             Network::new(config, wire, random_secret().unwrap(), now_ticks()).unwrap();
         let listener: Option<ListenerId> = listen.then(|| network.listen(PORT, 16).unwrap());
@@ -3550,10 +3583,10 @@ mod tests {
     /// An ntcp echo server on links of IP MTU `mtu`, reading up to `read`
     /// bytes at a time, until `stop`
     fn run_echo_server_at(wire: Wire, mtu: u32, read: usize, stop: &AtomicBool) {
-        let mut config = NetworkConfig::new(SERVER.parse().unwrap(), mtu);
+        let mut config = NetworkConfig::new(SERVER.parse().unwrap(), mtu, 0);
         config.tcp.connection.timebase.units_per_second = UNITS_PER_SECOND;
         config.tcp.max_connections = 4;
-        set_memory_cap(&mut config, &wire, host_buffer_memory().unwrap()).unwrap();
+        set_memory_limit(&mut config, &wire).unwrap();
         let mut network =
             Network::new(config, wire, random_secret().unwrap(), now_ticks()).unwrap();
         let listener = network.listen(PORT, 4).unwrap();
@@ -3594,7 +3627,7 @@ mod tests {
             std::thread::spawn(move || run_echo_server_at(b, MTU, WRITE, &stop))
         };
 
-        let mut config = NetworkConfig::new(CLIENT.parse().unwrap(), MTU);
+        let mut config = NetworkConfig::new(CLIENT.parse().unwrap(), MTU, 0);
         config.tcp.max_connections = 4;
         let mut group = NtcpConnectionGroup::new(config, wire).unwrap();
         let id = group.add_connection(&server_addr()).unwrap();
@@ -4780,32 +4813,195 @@ mod tests {
                 && m.contains(&floor.to_string()) && m.contains("4096 connections")),
             "{err}"
         );
-        let err = NtcpConnectionGroup::build(config, a, None, 1 << 20).err().unwrap();
+        config.tcp.max_buffer_bytes = max;
+        let err = NtcpConnectionGroup::build(config, a, None).err().unwrap();
         assert!(matches!(err, Error::Config(_)), "{err}");
+    }
+
+    #[test]
+    fn the_memory_limit_is_ntcp_s_for_every_connection_with_full_buffers() {
+        const MIB: usize = 1 << 20;
+        let (a, _b) = link();
+        let limit = |config: &NetworkConfig| {
+            let mut config = config.clone();
+            set_memory_limit(&mut config, &a).unwrap();
+            config.tcp.max_buffer_bytes
+        };
+        // The 4 MiB to send and 32 MiB received that ntcp tunes up to
+        let mut config = network_config(CLIENT);
+        let full = NetworkConfig::memory_for(1500, 16, 4 * MIB, 32 * MIB, &a).unwrap();
+        assert_eq!(limit(&config), full);
+        // A configuration with old thresholds must use the new limit's.
+        set_memory_cap(&mut config, &a, 64 << 30).unwrap();
+        set_memory_limit(&mut config, &a).unwrap();
+        assert_eq!(config.tcp.max_buffer_bytes, full);
+        assert_eq!(config.tcp.buffer_pressure_bytes, None);
+        assert_eq!(config.tcp.buffer_low_bytes, None);
+        // Fixed sizes, where a config names them
+        config.tcp.connection.receive_capacity = 64 << 10;
+        config.tcp.connection.receive_capacity_max = 0;
+        let fixed = NetworkConfig::memory_for(1500, 16, 4 * MIB, 64 << 10, &a).unwrap();
+        assert_eq!(limit(&config), fixed);
+
+        // More places for packets that wait than ntcp's own 17, of an MTU each
+        let mut config = network_config(CLIENT);
+        config.retained_receive_packets = Some(4096);
+        assert_eq!(limit(&config), full + 2 * (4096 - 17) * 1500);
+        config.retained_receive_packets = Some(1);
+        assert_eq!(limit(&config), full - 2 * 16 * 1500);
+        // Timestamp records of each connection
+        let config = nic_config();
+        let records = config
+            .tcp
+            .connection_charge(config.tx_timestamp_phases, config.rx_timestamp_ranges)
+            .unwrap()
+            - config.tcp.connection_charge(0, 0).unwrap();
+        assert!(records > 0);
+        assert_eq!(limit(&config), full + 2 * 16 * records);
+    }
+
+    #[test]
+    fn a_group_sizes_its_configured_reassembly_store() {
+        for (datagrams, expected) in [(512, 4_666_752), (2048, 9_299_328)] {
+            let (a, _b) = link();
+            let mut config = network_config(CLIENT);
+            config.tcp.max_connections = 1;
+            let c = &mut config.tcp.connection;
+            c.send_capacity = 64 << 10;
+            c.send_capacity_max = 0;
+            c.receive_capacity = 64 << 10;
+            c.receive_capacity_max = 0;
+            config.reassembly_datagrams = datagrams;
+            let group = NtcpConnectionGroup::new(config, a).unwrap();
+            assert_eq!(group.network().config().tcp.max_buffer_bytes, expected, "{datagrams}");
+        }
+    }
+
+    #[test]
+    fn the_memory_limit_includes_icmp_payloads_beyond_the_queue_slots() {
+        let (a, _b) = link();
+        for (address, payload) in [(CLIENT, 1480), ("fd00::1", 1460)] {
+            let beyond_budget = |messages| {
+                let mut config = network_config(address);
+                config.icmp_output_messages = messages;
+                set_memory_limit(&mut config, &a).unwrap();
+                let floor = config.buffer_budget(config.tcp.max_connections, &a).unwrap();
+                config.tcp.max_buffer_bytes - 2 * floor
+            };
+            let tcp = beyond_budget(0);
+            for messages in [1, 64, 128] {
+                assert_eq!(beyond_budget(messages), tcp + 2 * messages * payload, "{address}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_neighbour_group_sizes_its_own_waiting_places_and_timestamp_records() {
+        use ntcp_native::{EthernetNextHop, Link, SharedNeighborLimits};
+
+        struct Queue;
+        impl PacketIo for Queue {
+            fn layer(&self) -> PacketLayer {
+                PacketLayer::Ethernet
+            }
+            fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
+                unreachable!()
+            }
+            fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> {
+                unreachable!()
+            }
+            fn fast_path_burst_supported(&self) -> bool {
+                true
+            }
+            fn rx_frame_truesize(&self) -> Option<u32> {
+                Some(4096)
+            }
+        }
+        impl NtcpBackend for Queue {
+            fn wait_fd(&self) -> Option<RawFd> {
+                None
+            }
+        }
+
+        let mac = [2, 0, 0, 0, 0, 1];
+        let neighbors = SharedNeighbors::new(
+            mac,
+            UNITS_PER_SECOND,
+            SharedNeighborLimits {
+                members: 1,
+                entries: 16,
+                held: 17,
+                replies: 8,
+            },
+        )
+        .unwrap();
+        let mut config = nic_config();
+        config.link = Link::Ethernet {
+            local_mac: mac,
+            next_hop: EthernetNextHop::Arp { prefix_len: 24, gateway: None },
+        };
+        config.retained_receive_packets = Some(100);
+        set_memory_cap(&mut config, &Queue, 1 << 30).unwrap();
+        let expected = config.memory_for_config(4 << 20, 32 << 20, &Queue).unwrap();
+        let group = NtcpConnectionGroup::with_shared_neighbors(config, Queue, &neighbors).unwrap();
+        let tcp = &group.network().config().tcp;
+        assert_eq!(tcp.max_buffer_bytes, expected);
+        assert_eq!((tcp.buffer_low_bytes, tcp.buffer_pressure_bytes), (None, None));
+    }
+
+    #[test]
+    fn an_invalid_mtu_is_distinct_from_a_memory_limit_overflow() {
+        let (a, _b) = link();
+        for (address, mtu) in [(CLIENT, 67), ("fd00::1", 1279), (CLIENT, 65536)] {
+            let mut config = network_config(address);
+            config.mtu = mtu;
+            let err = set_memory_limit(&mut config, &a).unwrap_err();
+            assert!(
+                matches!(&err, Error::Config(m)
+                    if m.contains(&format!("MTU {mtu}")) && !m.contains("overflow")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_memory_limit_that_overflows_fails_and_says_of_what() {
+        let (a, _b) = link();
+        let mut config = network_config(CLIENT);
+        config.tcp.max_connections = usize::MAX / 2;
+        let err = NtcpConnectionGroup::new(config, a).err().unwrap();
+        assert!(
+            matches!(&err, Error::Config(m)
+                if m.contains(&format!("{} connections", usize::MAX / 2)) && m.contains("overflows")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_memory_limit_below_the_stack_s_own_buffers_fails_and_names_the_need() {
+        let (a, _b) = link();
+        let mut config = network_config(CLIENT);
+        let needed = config.buffer_budget(1, &a).unwrap();
+        config.tcp.max_buffer_bytes = needed - 1;
+        let err = NtcpConnectionGroup::build(config, a, None).err().unwrap().to_string();
+        assert!(
+            err.contains(&(needed - 1).to_string()) && err.contains(&needed.to_string()),
+            "{err}"
+        );
     }
 
     #[test]
     fn write_refused_memory_waits_like_a_full_socket() {
         let (a, b) = link();
         let _server = EchoServer::start(b, true, ServerClose::OnEof);
-        // tcp_init_mem's least cap, 768 KiB, filled with as many open
-        // connections as its floor admits: what is left is less than what
-        // one connection adds to the floor (about 1.6 KB, with no receive
-        // ring), so the send ring of a first write grows to a few KiB at
-        // most
-        let memory = 1 << 20;
-        let (_, _, max) = NetworkConfig::memory_cap_for(memory);
-        let floor = |n: usize| {
-            let mut config = network_config(CLIENT);
-            config.tcp.max_connections = n;
-            config.buffer_budget(n, &a).unwrap()
-        };
-        let connections = (1..).take_while(|&n| floor(n) <= max).last().unwrap();
-        assert!(max - floor(connections) < 64 * 1024, "{max} {}", floor(connections));
+        // A limit that the open connections fill: all that is left are their
+        // reserves, each for its first segment
+        let connections = 448;
         assert!(connections < SERVER_CONNECTIONS, "{connections}");
         let mut config = network_config(CLIENT);
         config.tcp.max_connections = connections;
-        let mut group = NtcpConnectionGroup::build(config, a, None, memory).unwrap();
+        config.tcp.max_buffer_bytes = config.buffer_budget(connections, &a).unwrap();
+        let mut group = NtcpConnectionGroup::build(config, a, None).unwrap();
         for _ in 0..connections {
             group.add_connection(&server_addr()).unwrap();
         }

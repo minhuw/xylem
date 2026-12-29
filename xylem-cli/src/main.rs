@@ -2339,7 +2339,7 @@ prefix_len = 24
         let mut port = ntcp_io_dpdk::PortConfig::new("0000:05:00.0");
         port.mtu = 9000;
         port.rx_desc = 4096;
-        let mut network = NetworkConfig::new([10, 0, 0, 2].into(), 9000);
+        let mut network = NetworkConfig::new([10, 0, 0, 2].into(), 9000, 0);
         // 1 admin queue + 4 I/O queues
         network.tcp.max_connections = 5;
         network.link = Link::Ethernet {
