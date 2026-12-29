@@ -3,6 +3,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use schemars::schema_for;
 use serde_json::json;
+use std::collections::HashMap;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +11,7 @@ use std::sync::mpsc::TryRecvError::Empty;
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use xylem_cli::multi_protocol::MultiProtocol;
 use xylem_cli::scan::{Block, Look, Search};
 use xylem_core::stats::{SamplingPolicy, TupleStatsCollector};
 use xylem_core::threading::worker::{unix_time_us, ScanBucket, SCAN_STOP};
@@ -429,6 +431,27 @@ fn write_index(
     Ok(std::fs::rename(temp, path)?)
 }
 
+/// Build one protocol per traffic group on this worker.
+fn worker_protocols(
+    config: &ProfileConfig,
+    thread_id: usize,
+    groups: &[(usize, TrafficGroup)],
+) -> anyhow::Result<HashMap<usize, MultiProtocol>> {
+    let mut protocols = HashMap::new();
+    for (group_id, group) in groups {
+        // Repeated entries add connections, all sharing the same protocol.
+        if let std::collections::hash_map::Entry::Vacant(slot) = protocols.entry(*group_id) {
+            slot.insert(MultiProtocol::for_worker(
+                &config.protocol_configs[*group_id],
+                group,
+                thread_id,
+                config.experiment.seed,
+            )?);
+        }
+    }
+    Ok(protocols)
+}
+
 fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict> {
     let lifecycle = xylem_core::stats::PhaseCost::process();
     tracing::info!("Xylem latency measurement tool (config-first mode)");
@@ -725,31 +748,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             .get_groups_for_thread(thread_idx)
             .ok_or_else(|| anyhow::anyhow!("No groups assigned to thread {}", thread_idx))?;
 
-        // Build protocol map: one per group_id
-        let mut protocols = std::collections::HashMap::new();
-
-        for (group_id, group_meta) in groups_for_thread.iter() {
-            let group_config = &config_for_worker.traffic_groups[*group_id];
-
-            // Each thread's protocol gets its own seed, so threads do not
-            // generate the same keys in lockstep.
-            let protocol_seed = config_for_worker
-                .experiment
-                .seed
-                .map(|seed| xylem_core::seed::protocol_seed(seed, *group_id, thread_idx));
-            // Validation parsed each group's protocol_config, in group order.
-            // The group's target is the HTTP Host header unless the config sets one.
-            let mut protocol = xylem_cli::multi_protocol::MultiProtocol::from_config(
-                &config_for_worker.protocol_configs[*group_id],
-                &group_config.target,
-                &group_config.transport,
-                group_meta.max_pending_per_connection,
-                protocol_seed,
-            )?;
-
-            protocol.partition_inserts(thread_idx, &group_meta.threads);
-            protocols.insert(*group_id, protocol);
-        }
+        let protocols = worker_protocols(&config_for_worker, thread_idx, groups_for_thread)?;
 
         // Initialize tuple stats collector
         // Global sampling policy: used for global aggregation (can be "none" to skip global latency)
@@ -2174,6 +2173,152 @@ file = "results.json"
         let assignment =
             xylem_core::traffic_group::ThreadGroupAssignment::from_configs(&config.traffic_groups);
         (config, assignment)
+    }
+
+    fn seeded_profile(
+        protocol: &str,
+        groups: &[&[usize]],
+        options: &str,
+    ) -> (ProfileConfig, xylem_core::traffic_group::ThreadGroupAssignment) {
+        let mut profile = String::new();
+        for (i, threads) in groups.iter().enumerate() {
+            profile.push_str(&format!(
+                r#"
+[[traffic_groups]]
+name = "cache-{i}"
+protocol = "{protocol}"
+target = "127.0.0.1:11211"
+threads = {threads:?}
+connections_per_thread = 1
+max_pending_per_connection = 1
+traffic_policy = {{ type = "closed-loop" }}
+[traffic_groups.protocol_config]
+keys = {{ strategy = "random", max = 1000000, value_size = 8 }}
+{options}
+"#
+            ));
+        }
+        let (mut config, assignment) = validated_profile(&profile);
+        config.experiment.seed = Some(42);
+        (config, assignment)
+    }
+
+    #[test]
+    fn protocol_draws_follow_distinct_workers_in_group_order() {
+        use xylem_common::Protocol;
+
+        // Draw the same prefix on connection 0 without starting or pinning a worker.
+        let draws = |groups: &[&[usize]], cpu, group| {
+            let (config, assignment) = seeded_profile("memcached-ascii", groups, "");
+            let groups = assignment.get_groups_for_thread(cpu).unwrap();
+            let mut protocols = worker_protocols(&config, cpu, groups).unwrap();
+            let protocol = protocols.get_mut(&group).unwrap();
+            (0..8)
+                .map(|_| String::from_utf8(protocol.next_request(0).data).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let first = draws(&[&[0]], 0, 0);
+        assert_eq!(draws(&[&[9]], 9, 0), first);
+        let second = draws(&[&[0, 1]], 1, 0);
+        assert_ne!(first, second);
+        for threads in [&[9, 3][..], &[9, 9, 3], &[9, 3, 9]] {
+            assert_eq!(draws(&[threads], 9, 0), first);
+            assert_eq!(draws(&[threads], 3, 0), second);
+        }
+        assert_eq!(draws(&[&[3, 9]], 9, 0), second);
+        assert_eq!(draws(&[&[9, 3, 9, 5]], 5, 0), draws(&[&[0, 1, 2]], 2, 0));
+
+        // A shared worker gets a separate stream in each group. Adding a
+        // lower CPU in another group cannot renumber this group's workers.
+        let groups: &[&[usize]] = &[&[9, 3], &[3, 9], &[1]];
+        assert_eq!(draws(groups, 9, 0), first);
+        assert_ne!(draws(groups, 3, 1), first);
+        assert_eq!(draws(groups, 9, 1), draws(&[&[2], &[0, 1]], 1, 1));
+    }
+
+    #[test]
+    fn protocol_rejects_a_worker_missing_from_the_group() {
+        let (config, assignment) = seeded_profile("redis", &[&[9, 3]], "");
+        let groups = assignment.get_groups_for_thread(9).unwrap();
+        let error = worker_protocols(&config, 7, groups).err().unwrap();
+        assert_eq!(error.to_string(), "Thread 7 missing from traffic group 0");
+    }
+
+    // Drain the worker's actual preload before taking its first measurement request.
+    fn insert_requests(
+        protocol: &str,
+        options: &str,
+        threads: &[usize],
+        cpu: usize,
+    ) -> (Vec<Vec<u8>>, Vec<u8>) {
+        use xylem_common::Protocol;
+
+        let (config, assignment) = seeded_profile(protocol, &[threads], options);
+        let groups = assignment.get_groups_for_thread(cpu).unwrap();
+        let mut p = worker_protocols(&config, cpu, groups).unwrap().remove(&0).unwrap();
+        if let MultiProtocol::Masstree(mt) = &mut p {
+            mt.mark_handshake_done(0);
+        }
+        let mut inserts = Vec::new();
+        while p.preload_pending(0) {
+            let request = p.next_request(0);
+            assert!(request.metadata.is_warmup);
+            inserts.push(request.data);
+        }
+        let request = p.next_request(0);
+        assert!(!request.metadata.is_warmup && !request.metadata.is_setup);
+        (inserts, request.data)
+    }
+
+    fn check_random_set_repin(protocol: &str) {
+        let options = r#"
+operations = { strategy = "fixed", operation = "SET" }
+random_data = true
+insert_phase = { key_count = 3 }
+"#;
+        for (worker, cpu) in [(0, 9), (1, 3)] {
+            let (inserts, load) = insert_requests(protocol, options, &[0, 1], worker);
+            assert_eq!(inserts.len(), 2 - worker);
+            for threads in [&[9, 3][..], &[9, 9, 3], &[9, 3, 9]] {
+                let (repinned, next) = insert_requests(protocol, options, threads, cpu);
+                // An uneven share advances the same value RNG used during measurement.
+                assert_eq!(next, load, "first measurement SET on {cpu} in {threads:?}");
+                assert_eq!(repinned, inserts, "preload on {cpu} in {threads:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn protocol_redis_random_sets_survive_repin() {
+        check_random_set_repin("redis");
+    }
+
+    #[test]
+    fn protocol_masstree_random_sets_survive_repin() {
+        check_random_set_repin("masstree");
+    }
+
+    #[test]
+    fn protocol_memcached_insert_sizes_follow_keys_after_repin() {
+        let options = r#"
+value_size = { strategy = "uniform", min = 8, max = 64 }
+insert_phase = { key_count = 4 }
+"#;
+        for protocol in ["memcached-ascii", "memcached-binary"] {
+            let sets = |threads: [usize; 2]| {
+                let mut sets = Vec::new();
+                for cpu in threads {
+                    sets.extend(insert_requests(protocol, options, &threads, cpu).0);
+                }
+                // Compare complete SET frames (key and size together) across both workers.
+                sets.sort();
+                assert_eq!(sets.len(), 4);
+                assert!(sets.iter().any(|set| set.len() != sets[0].len()));
+                sets
+            };
+            assert_eq!(sets([9, 3]), sets([0, 1]), "{protocol}");
+        }
     }
 
     #[test]
