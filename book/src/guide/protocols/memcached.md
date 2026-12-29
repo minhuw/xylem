@@ -76,9 +76,11 @@ With `per_command`, `set`, `add` and `replace` take their own sizes.
 `insert_phase` writes `key_count` consecutive keys once per traffic group in
 Memcached, Redis and Masstree. The count defaults to the keyspace size and is
 required for `sequential`. The first key is `keys.start` for `sequential` and
-zero otherwise. Thread `w` (from zero, by ascending ID) starts at the
-first key plus `w` and advances by the number of threads. Its connections
-share that work. Even threads with no keys wait for every [preload](../output-formats.md#run-phases)
+zero otherwise. Number distinct workers from zero in order of first appearance
+in `threads`. Worker `w` starts at the first key plus `w` and advances by the
+number of distinct workers. For `[9, 3, 9]`, the connections on CPU 9 share
+keys at offsets 0, 2, 4 and so on. CPU 3 takes offsets 1, 3, 5 and so on.
+Even workers with no keys wait for every [preload](../output-formats.md#run-phases)
 reply before warm-up or measurement. An insert error fails the run.
 `insert_phase.value_size` accepts a fixed size or, for Memcached, a distribution. It defaults to Memcached's `value_size` if set, otherwise `keys.value_size`.
 
