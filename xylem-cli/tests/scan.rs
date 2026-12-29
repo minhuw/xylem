@@ -241,30 +241,44 @@ fn each_window_accounts_for_its_own_requests() {
             assert!(start >= prev + 150_000); // pause and warm-up
         }
         let sent = req["sent"].as_u64().unwrap();
-        // A due send can cross the warm-up edge. Count the frames that actually
-        // went out during warm-up to check the entire half-second schedule.
-        let mut warmup = 0;
-        let mut measured = 0;
-        for c in group["connection_addrs"].as_array().unwrap() {
+        // The striped schedule starts at warmup. Only slots in [100, 500) ms
+        // count, even if some earlier slots were never picked.
+        let duration_ms = 400;
+        assert_eq!(r["experiment"]["duration_secs"], duration_ms as f64 / 1000.0);
+        let unsent = req["unsent"].as_u64().unwrap();
+        assert!(sent > 0);
+        assert_eq!(sent + unsent, rate * duration_ms / 1000, "load {}: {req}", i + 1);
+        let conns = group["connection_addrs"].as_array().unwrap();
+        let workers = r["worker_threads"].as_array().unwrap();
+        assert_eq!(conns.len(), 2);
+        assert_eq!(conns.len(), workers.len());
+        let mut window_bytes = 0;
+        for c in conns {
             let window = c["window_bytes_sent"].as_u64().unwrap();
             let bytes = c["bytes_sent"].as_u64().unwrap();
+            let conn_requests = c["requests_sent"].as_u64().unwrap();
+            // Each socket owns half the slots in the full 500 ms schedule.
+            assert!(conn_requests <= rate / 4);
             assert_eq!(c["bytes_received"], bytes);
-            assert_eq!(c["requests_sent"], bytes / 16);
-            assert!(bytes > window);
-            measured += window / 16;
-            warmup += (bytes - window) / 16;
+            assert_eq!(bytes, conn_requests * 16);
+            assert!(window <= bytes);
+            window_bytes += window;
         }
-        assert_eq!(measured, sent);
-        assert_eq!(warmup + sent + req["unsent"].as_u64().unwrap(), rate / 2);
-        assert_eq!(global["tx_bytes"], sent * 16);
+        let tx_bytes = sent * 16;
+        assert_eq!(global["tx_bytes"], tx_bytes);
         assert_eq!(global["latency"]["sample_count"], sent);
         assert_eq!(global["latency_breakdown"]["service_us"]["sample_count"], sent);
         assert_eq!(req, &group["stats"]["requests"]);
         let mut late = 0;
-        for w in r["worker_threads"].as_array().unwrap() {
+        // Each worker has one socket. The window can also include queued warmup
+        // bytes and the prefix of one unsent frame that finishes in the drain.
+        let mut max_extra = 15 * unsent.min(workers.len() as u64);
+        for w in workers {
             assert!(w.get("close_linger_timeouts").is_none());
             late += w["send_lag"]["late_sends_per_sec"][0].as_u64().unwrap();
+            max_extra += w["max_pending_depth"].as_u64().unwrap() * 16;
         }
+        assert!((tx_bytes..=tx_bytes + max_extra).contains(&window_bytes));
         assert_eq!(req["late_sends"], late);
         let records = r["records"].as_array().unwrap();
         assert_eq!(records[0]["time_secs"], 0.0);
