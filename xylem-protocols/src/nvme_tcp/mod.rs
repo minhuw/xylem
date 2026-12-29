@@ -565,20 +565,28 @@ impl NvmeTcpProtocol {
             "NVMe/TCP C2HData has the SUCCESS flag without LAST_PDU"
         );
         let queue = self.queues.get_mut(&conn_id).expect("bound connection");
-        let (received, len) = match queue.commands.get(&c2h.cccid) {
-            Some(Command::Read { received, len, .. }) => (*received, *len),
-            Some(Command::Setup { data, .. }) if !data.is_empty() => (0, data.len() as u32),
+        let (expected_offset, len) = match queue.commands.get(&c2h.cccid) {
+            Some(Command::Read { received, len, .. }) => (Some(*received), *len),
+            Some(Command::Setup { data, .. }) if !data.is_empty() => (None, data.len() as u32),
             _ => bail!("NVMe/TCP C2HData for command {}, which reads nothing", c2h.cccid),
         };
         let end = c2h.offset.checked_add(c2h.len);
         ensure!(
-            c2h.offset >= received && end.is_some_and(|end| end <= len),
+            end.is_some_and(|end| end <= len),
             "NVMe/TCP C2HData for command {} carries {} bytes at offset {} of its {} bytes",
             c2h.cccid,
             c2h.len,
             c2h.offset,
             len
         );
+        if let Some(expected) = expected_offset {
+            ensure!(
+                c2h.offset == expected,
+                "NVMe/TCP C2HData for command {} starts at offset {}, expected {expected}",
+                c2h.cccid,
+                c2h.offset
+            );
+        }
         queue.rx = Rx::C2hData {
             cid: c2h.cccid,
             offset: c2h.offset,

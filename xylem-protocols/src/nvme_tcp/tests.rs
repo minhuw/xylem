@@ -509,6 +509,115 @@ fn verify_mode_prefills_then_reads_back_the_pattern_at_queue_depth() {
     assert!(harness.protocol.queues.values().all(|queue| queue.commands.is_empty()));
 }
 
+// Two 128 KiB reads fit the range. The target sends 32 PDUs per read.
+const READ_PDU: usize = DATA_HLEN + 4096;
+
+fn read_harness(verify: bool) -> Harness {
+    let config = config(serde_json::json!({
+        "block_size": 131072, "lba_count": 512, "access": "sequential", "verify": verify
+    }));
+    let target = FakeTarget { c2h_split: 4096, ..Default::default() };
+    let mut harness = Harness::new(config, 2, target, 1);
+    harness.set_up().unwrap();
+    if verify {
+        assert_eq!(harness.round(2).unwrap().len(), 2, "prefill both blocks");
+    }
+    harness
+}
+
+fn read_reply(harness: &mut Harness, inline: bool) -> (NvmeRequestId, Vec<u8>) {
+    harness.target.success_flag = inline;
+    let id = harness.send(11).request_id;
+    let reply = harness.target.tx.remove(&11).unwrap();
+    assert_eq!(reply.len(), 32 * READ_PDU + if inline { 0 } else { CAPSULE_RESP_LEN });
+    (id, reply)
+}
+
+fn reject_last_block_only(inline: bool) {
+    for verify in [false, true] {
+        let mut harness = read_harness(verify);
+        let (_, reply) = read_reply(&mut harness, inline);
+        // Drop 31 PDUs. The remaining payload has the right pattern and ends at 128 KiB.
+        let last = &reply[31 * READ_PDU..];
+        let data = DataHeader::parse(last);
+        assert_eq!((data.offset, data.len), (126976, 4096));
+        harness.target.send(11, last);
+        harness.deliver(11).unwrap_err();
+        assert_eq!(harness.protocol.in_flight(11), 1, "reject the PDU before completion");
+    }
+}
+
+#[test]
+fn a_read_rejects_only_the_last_block_with_success() {
+    reject_last_block_only(true);
+}
+
+#[test]
+fn a_read_rejects_only_the_last_block_with_a_capsule_response() {
+    reject_last_block_only(false);
+}
+
+#[test]
+fn a_read_rejects_a_duplicate_or_gap_after_the_first_pdu() {
+    for next in [0, 2] {
+        let mut harness = read_harness(false);
+        let (_, reply) = read_reply(&mut harness, true);
+        harness.target.send(11, &reply[..READ_PDU]);
+        assert!(harness.deliver(11).unwrap().is_empty());
+        // Replay the first PDU or skip the second. Fail at the next header.
+        let header = &reply[next * READ_PDU..][..DATA_HLEN];
+        assert!(harness.protocol.parse_response(11, header).is_err(), "PDU {next}");
+    }
+}
+
+#[test]
+fn fragmented_reads_track_progress_per_command() {
+    for verify in [false, true] {
+        let mut harness = read_harness(verify);
+        let (a, inline) = read_reply(&mut harness, true);
+        let (b, separate) = read_reply(&mut harness, false);
+        // Interleave at different offsets. The harness splits headers and payloads
+        // into seven-byte reads, including the final CapsuleResp.
+        harness.target.send(11, &inline[..READ_PDU]);
+        harness.target.send(11, &separate[..2 * READ_PDU]);
+        harness.target.send(11, &inline[READ_PDU..]);
+        let (data, cqe) = separate.split_at(32 * READ_PDU);
+        harness.target.send(11, &data[2 * READ_PDU..]);
+        assert_eq!(harness.deliver(11).unwrap(), [(a, None)]);
+        harness.target.send(11, cqe);
+        assert_eq!(harness.deliver(11).unwrap(), [(b, None)]);
+    }
+}
+
+#[test]
+fn a_short_read_requires_a_failed_status() {
+    for (inline, status) in [(true, 0), (false, 0), (false, 0x80)] {
+        let mut harness = read_harness(false);
+        let (id, mut reply) = read_reply(&mut harness, inline);
+        reply[1] = pdu::FLAG_LAST_PDU | if inline { pdu::FLAG_SUCCESS } else { 0 };
+        harness.target.send(11, &reply[..READ_PDU]);
+        if !inline {
+            harness.target.send(11, &capsule_resp(id.1 as u16, 0, 0, (0, status)));
+        }
+        let result = harness.deliver(11);
+        if status == 0 {
+            result.unwrap_err();
+        } else {
+            assert_eq!(result.unwrap(), [(id, Some("LBA_OUT_OF_RANGE".into()))]);
+        }
+    }
+}
+
+#[test]
+fn a_read_rejects_a_pdu_larger_than_the_request() {
+    let mut harness = read_harness(false);
+    let (id, _) = read_reply(&mut harness, true);
+    harness.target.c2h_split = usize::MAX;
+    harness.target.c2h(11, id.1 as u16, &vec![0; 131073], true);
+    let reply = harness.target.tx.remove(&11).unwrap();
+    assert!(harness.protocol.parse_response(11, &reply[..DATA_HLEN]).is_err());
+}
+
 #[test]
 fn corrupted_readback_fails_with_the_lba() {
     let config = config(serde_json::json!({ "verify": true, "lba_count": 8 }));
