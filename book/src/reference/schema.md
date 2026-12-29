@@ -39,25 +39,16 @@ seed = 42
 - `name` (string, required): Name of the experiment
 - `description` (string, optional): Description of the experiment
 - `duration` (string, required): Duration in format "Ns", "Nm", "Nh" (seconds, minutes, hours)
-- `seed` (integer, optional) sets the master seed. Xylem draws one if omitted.
-  The log, `experiment.seed` in the results and `seed` in a
-  [failure report](../guide/thresholds.md#failed-runs) record it either way.
-  Each traffic group numbers distinct workers from zero in order of first
-  appearance in `threads`. For seeded protocols such as Redis, Xylem derives
-  a seed from `experiment.seed`, the group index and that worker index.
-  `insert_phase` uses the same worker index to divide the keys. Repeated
-  entries share one protocol. When repinning, preserve group order, worker
-  order and the pattern of repeats, as in `[9, 3, 9]` → `[0, 1, 0]`.
-  With the same seed and sequence of protocol calls, each worker repeats
-  its draws. Warm-up and earlier scan loads advance the sequence. Scheduling
-  can change which connection gets each draw. Older versions derived protocol
-  seeds from CPU IDs or reused the master seed, and split inserts by ascending
-  CPU ID. Replaying those runs can change both draws and insert ownership.
-  `stream` uses its own `protocol_config.seed` for payloads. Xylem seeds
-  `poisson` arrivals by connection position in the group or, with group
-  dispatch, by position in `threads`, counting repeats. In a scan, each load
-  gets its own arrival seed, including the first. Random latency sampling
-  is independent of `experiment.seed`.
+- `seed` (integer, optional): Random seed for reproducibility. Each traffic
+  group's protocol on each thread draws its keys, values and sizes from its
+  own seed derived from this one, so threads do not repeat each other's keys,
+  and each connection of a `poisson` group draws its arrivals from its own
+  derived seed. Without a seed, xylem draws one at the start and uses it as if
+  it had been configured. The log, `experiment.seed` in the results and `seed`
+  in a [failure report](../guide/thresholds.md#failed-runs) name the run's
+  seed either way, so the keys, values, sizes and arrivals of any run can be
+  drawn again. Earlier versions gave every thread this seed itself, so a given
+  seed now generates different keys than it did there.
 - `warmup` (string, default `"0s"`): how long to send load before the
   measurement window starts. Its requests are excluded from every statistic,
   except that the counts of the optional response verification (`http`,
@@ -240,8 +231,7 @@ type = "unlimited"
   pinned (its CPU is outside the CPUs xylem may run on, for instance), the run
   fails before it starts, with exit status 1, no results and a
   [failure report](../guide/thresholds.md#failed-runs)
-- `connections_per_thread` (integer, required) sets the number of load
-  connections for each entry in `threads`, including repeats.
+- `connections_per_thread` (integer, required): Number of connections per thread
 - `max_pending_per_connection` (integer, default 10): Maximum pending requests per connection
   - `1` = no pipelining (accurate latency measurement)
   - Higher values = pipelining enabled
@@ -411,14 +401,14 @@ are idle. With `max_pending_per_connection = 1`, which protocols without
 pipelining such as HTTP/1.1 need, the arrivals then wait for responses: their
 sends go out late, and the load is no longer open-loop.
 
-With `dispatch = "group"`, each of the `T` entries in `threads` runs one
-schedule at `1/T` of the group's rates. The rules above apply with entry
-position `t` in place of connection `c`. The `fixed-rate` schedules interleave
-into one evenly spaced stream, and each `poisson` schedule is a Poisson
-process at `rate/T`, seeded per entry from `experiment.seed`. Each entry
-sends arrivals on its longest-idle connection. A connection is idle when
-setup is complete, its protocol is ready and its pipeline has room.
-An arrival due while none is idle waits for the first to free up, with
+With `dispatch = "group"`, each thread of the group runs one schedule, its
+`1/T` share of the group's rates for `T` threads, by the rules above with
+thread `t` (its position in `threads`) in place of connection `c`:
+`fixed-rate` threads interleave into one evenly spaced stream, and each
+`poisson` thread is a Poisson process at `rate/T`, seeded per thread from
+`experiment.seed`. Each arrival goes to the thread's connection of the group
+that has been idle longest: set up, its protocol ready, and its pipeline not
+full. An arrival due while none is idle waits for the first to free up, with
 its send lag and latency counted from its intended time, so it counts in
 `late_sends`; arrivals still waiting at the end of the window count in
 `unsent`. The schedule starts when the first connection is set up. Give the
@@ -429,7 +419,7 @@ group enough connections to cover the rate times the latency, plus bursts.
 [traffic_groups.traffic_policy]
 type = "poisson"
 rate = 20000.0
-dispatch = "group"  # one arrival process per entry in threads
+dispatch = "group"  # one arrival process per thread, sent on idle connections
 ```
 
 #### Warm-up ramp
@@ -467,8 +457,8 @@ that sets up again after a reconnect (`max_requests_per_connection`) restarts
 its schedule and is the exception. Keys, sizes and operations are drawn per
 request sent, so an arrival may carry another request than without the ramp.
 
-Under group dispatch, the ramp applies to each `threads` entry's schedule.
-The results keep the full rate in the group's `policy` and record
+Under group dispatch, each thread's schedule has the ramp instead of each
+connection's. The results keep the full rate in the group's `policy` and record
 the ramp in its [`warmup_ramp`](../guide/output-formats.md#request-accounting).
 
 ### Scan

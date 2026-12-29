@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 /// a deterministic, uniformly-distributed u64 seed for that component.
 ///
 /// # Parameters
-/// - `master_seed`: The master seed (e.g., `experiment.seed` in a profile)
+/// - `master_seed`: The master seed (e.g., from CLI `--seed` argument)
 /// - `component`: Component identifier (e.g., "zipfian_dist", "poisson_policy")
 ///
 /// # Returns
@@ -68,14 +68,12 @@ pub fn derive_seed(master_seed: u64, component: &str) -> u64 {
     ])
 }
 
-/// Seed of traffic group `group`'s protocol on logical worker `worker`
+/// Seed of traffic group `group`'s protocol on worker thread `thread`
 ///
-/// Number distinct workers from zero in order of first appearance in the
-/// group's `threads`. In `[9, 9, 3]`, both entries for CPU 9 share worker 0's
-/// protocol and CPU 3 is worker 1. [`poisson_dispatch_seed`] counts every
-/// entry, so CPU 3's dispatch position is 2.
-pub fn protocol_seed(master_seed: u64, group: usize, worker: usize) -> u64 {
-    derive_seed(master_seed, &format!("{}/{group}/{worker}", components::PROTOCOL))
+/// Every thread's protocol of a group has its own seed, so the threads do not
+/// generate the same keys in lockstep.
+pub fn protocol_seed(master_seed: u64, group: usize, thread: usize) -> u64 {
+    derive_seed(master_seed, &format!("{}/{group}/{thread}", components::PROTOCOL))
 }
 
 /// Seed of the Poisson arrivals of connection `connection` of traffic group
@@ -114,7 +112,7 @@ pub mod components {
     pub const POISSON_DISPATCH: &str = "poisson_dispatch";
     /// Seed component for what a warm-up ramp drops from Poisson arrivals
     pub const POISSON_WARMUP_RAMP: &str = "poisson_warmup_ramp";
-    /// Seed component for a traffic group's protocol on one worker
+    /// Seed component for a traffic group's protocol on one thread
     pub const PROTOCOL: &str = "protocol";
 }
 

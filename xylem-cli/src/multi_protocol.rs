@@ -1,7 +1,6 @@
 use crate::config::ProtocolConfig;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use xylem_common::{ConnectionRole, ErrorReply, Outbox, Parsed, Request, VerificationReport};
-use xylem_core::traffic_group::TrafficGroup;
 use xylem_protocols::Protocol;
 
 /// Multi-protocol wrapper that can dispatch to any supported protocol
@@ -21,55 +20,17 @@ pub enum MultiProtocol {
     Stream(xylem_protocols::StreamProtocol),
 }
 
-/// Position and count of distinct workers in first-appearance order within a group.
-fn worker_position(thread: usize, threads: &[usize]) -> Option<(usize, usize)> {
-    let mut positions = std::collections::HashMap::new();
-    for &cpu in threads {
-        let next = positions.len();
-        positions.entry(cpu).or_insert(next);
-    }
-    Some((*positions.get(&thread)?, positions.len()))
-}
-
 impl MultiProtocol {
-    /// Seed and partition a group's protocol using the same worker position.
-    /// Redis and Masstree can draw values from one RNG across both phases.
-    pub fn for_worker(
-        config: &ProtocolConfig,
-        group: &TrafficGroup,
-        thread: usize,
-        master_seed: Option<u64>,
-    ) -> Result<Self> {
-        let (worker, count) = worker_position(thread, &group.threads)
-            .with_context(|| format!("Thread {thread} missing from traffic group {}", group.id))?;
-        let seed = master_seed.map(|seed| xylem_core::seed::protocol_seed(seed, group.id, worker));
-        let mut protocol = Self::from_config(
-            config,
-            &group.target,
-            &group.transport,
-            group.max_pending_per_connection,
-            seed,
-        )?;
-        protocol.partition_by_worker(worker, count);
-        Ok(protocol)
-    }
-
-    /// Limit inserts to `thread`'s share in first-appearance order, ignoring duplicates.
-    ///
-    /// # Panics
-    /// Panics if `thread` is missing from `threads`.
+    /// Limit the insert phase to `thread`'s share. A thread listed twice is one worker.
     pub fn partition_inserts(&mut self, thread: usize, threads: &[usize]) {
-        let (worker, count) = worker_position(thread, threads).expect("thread missing from group");
-        self.partition_by_worker(worker, count);
-    }
-
-    fn partition_by_worker(&mut self, worker: usize, count: usize) {
         use xylem_protocols::workload::InsertPhaseState as Fill;
+        let ids: std::collections::BTreeSet<_> = threads.iter().copied().collect();
+        let (w, threads) = (ids.range(..thread).count(), ids.len());
         match self {
-            Self::Redis(p) => Fill::partition(&mut p.insert_phase, worker, count),
-            Self::Masstree(p) => Fill::partition(&mut p.insert_phase, worker, count),
-            Self::MemcachedAscii(p) => Fill::partition(&mut p.insert_phase, worker, count),
-            Self::MemcachedBinary(p) => Fill::partition(&mut p.insert_phase, worker, count),
+            Self::Redis(p) => Fill::partition(&mut p.insert_phase, w, threads),
+            Self::Masstree(p) => Fill::partition(&mut p.insert_phase, w, threads),
+            Self::MemcachedAscii(p) => Fill::partition(&mut p.insert_phase, w, threads),
+            Self::MemcachedBinary(p) => Fill::partition(&mut p.insert_phase, w, threads),
             _ => (),
         }
     }
@@ -510,9 +471,7 @@ mod tests {
     #[test]
     fn insert_phase_strides_from_the_sequential_start_and_leaves_load_keys_alone() {
         use serde_json::{from_value, json};
-        let threads = [11, 9, 17, 9, 4];
-        let workers = [11, 9, 17, 4];
-        for (count, w) in (0..workers.len()).flat_map(|w| [(3, w), (11, w)]) {
+        for (count, w) in (0..4).flat_map(|w| [(3, w), (11, w)]) {
             let config = json!({
                 "keys": {"strategy": "sequential", "start": 123, "value_size": 4},
                 "insert_phase": {"key_count": count},
@@ -524,11 +483,11 @@ mod tests {
                 ProtocolConfig::MemcachedBinary(from_value(config).unwrap()),
             ] {
                 let mut p = MultiProtocol::from_config(&config, "", "tcp", 1, None).unwrap();
-                p.partition_inserts(workers[w], &threads);
+                p.partition_inserts(w + 9, &[11, 9, 12, 9, 10]);
                 if let MultiProtocol::Masstree(mt) = &mut p {
                     mt.mark_handshake_done(0);
                 }
-                for key in (123 + w..123 + count).step_by(workers.len()) {
+                for key in (123 + w..123 + count).step_by(4) {
                     assert!(p.preload_pending(0));
                     let r = p.next_request(0);
                     assert!(r.metadata.is_warmup);

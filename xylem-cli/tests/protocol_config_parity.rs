@@ -7,7 +7,7 @@ mod common;
 /// Capture complete requests from the real executable and reply without an
 /// external service. Both protocols are ordered, so one response releases the
 /// next request in the closed-loop profile.
-fn cli_requests(protocol: &str, config: serde_json::Value, cpu: usize) -> (String, Vec<Vec<u8>>) {
+fn cli_requests(protocol: &str, config: serde_json::Value) -> (String, Vec<Vec<u8>>) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::process::Command;
@@ -68,7 +68,7 @@ fn cli_requests(protocol: &str, config: serde_json::Value, cpu: usize) -> (Strin
     let mut profile_value = serde_json::json!({
         "experiment": { "name": "wire-parity", "duration": "1s", "seed": 42 },
         "traffic_groups": [{
-            "name": "test", "threads": [cpu], "connections_per_thread": 1,
+            "name": "test", "threads": [common::cpu()], "connections_per_thread": 1,
             "max_pending_per_connection": 1, "target": target, "protocol": protocol,
             "traffic_policy": { "type": "closed-loop" }, "protocol_config": config
         }],
@@ -114,18 +114,9 @@ fn real_cli_redis_requests_match_constructor_variable_sizes() {
         "insert_phase": { "key_count": 1 }
     }))
     .unwrap();
-
-    // Group 0's only worker has index 0 on either CPU. At least one CPU ID is nonzero.
-    let cpus = common::cpus(2);
-    let capture = |cpu| cli_requests("redis", serde_json::to_value(&config).unwrap(), cpu).1;
-    let requests = capture(cpus[0]);
-    let repinned = capture(cpus[1]);
-    // Timed runs can differ in length. Both include the insert and at least two random SETs.
-    for (i, (a, b)) in requests.iter().zip(&repinned).enumerate() {
-        assert_eq!(a, b, "Redis request {i} on CPUs {cpus:?}");
-    }
-
-    let seed = xylem_core::seed::protocol_seed(42, 0, 0);
+    let (_, requests) = cli_requests("redis", serde_json::to_value(&config).unwrap());
+    // The CLI seeds group 0's protocol on its thread from the profile's seed
+    let seed = xylem_core::seed::protocol_seed(42, 0, common::cpu());
     let mut protocol = RedisProtocol::from_config(&config, Some(seed)).unwrap();
     let mut lengths = std::collections::HashSet::new();
     for request in requests {
@@ -145,8 +136,7 @@ fn real_cli_http_honors_body_size_and_host_fallback() {
             body_size: 17,
             ..Default::default()
         };
-        let (target, requests) =
-            cli_requests("http", serde_json::to_value(&config).unwrap(), common::cpu());
+        let (target, requests) = cli_requests("http", serde_json::to_value(&config).unwrap());
         config.host.get_or_insert(target);
         let mut protocol = HttpProtocol::from_config(&config, None).unwrap();
         for request in requests {
