@@ -3,8 +3,11 @@
 use crate::configs::key_width;
 use crate::configs::{InsertValueSizeConfig, ValueSizeConfig};
 use crate::configs::{MemcachedCommandParams, MemcachedConfig, OperationsConfig};
-use crate::memcached::{MemcachedAsciiProtocol, MemcachedBinaryProtocol, MemcachedOp, VerifyState};
-use crate::workload::{CommandSelector, ValueSizeGenerator};
+use crate::memcached::{
+    MemcachedAsciiProtocol, MemcachedBinaryProtocol, MemcachedOp, RequestDraws, VerifyState,
+    Workload,
+};
+use crate::workload::CommandSelector;
 use anyhow::{bail, ensure, Result};
 
 /// Supported operation names, for errors
@@ -111,11 +114,17 @@ impl MemcachedConfig {
         }
     }
 
-    fn value_size_generator(
-        &self,
-        seed: Option<u64>,
-    ) -> Result<Option<Box<dyn ValueSizeGenerator>>> {
-        self.value_size.as_ref().map(|sizes| sizes.to_generator(seed)).transpose()
+    fn request_draws(&self, seed: Option<u64>) -> Result<RequestDraws> {
+        validate_keys(self)?;
+        Ok(RequestDraws {
+            key_gen: Some(self.keys.to_key_gen(seed)?),
+            selector: self.operation_selector(seed)?,
+            value_sizes: self
+                .value_size
+                .as_ref()
+                .map(|sizes| sizes.to_generator(seed))
+                .transpose()?,
+        })
     }
 }
 
@@ -123,19 +132,11 @@ impl MemcachedConfig {
 macro_rules! from_config {
     ($protocol:ty, $config:expr, $seed:expr) => {{
         let (config, seed) = ($config, $seed);
-        validate_keys(config)?;
-        let mut protocol = <$protocol>::with_workload(
-            MemcachedOp::Get,
-            config.keys.to_key_gen(seed)?,
-            config.keys.value_size(),
-        )
-        .with_operations(config.operation_selector(seed)?)
-        .with_key_prefix(config.keys.prefix().to_string());
+        let workload = Workload::from_draws(config.request_draws(seed)?, config.keys.value_size());
+        let mut protocol =
+            <$protocol>::from_workload(workload).with_key_prefix(config.keys.prefix().to_string());
         protocol.key_width =
             key_width(config.key_size, &config.keys, &config.operations, &config.insert_phase)?;
-        if let Some(sizes) = config.value_size_generator(seed)? {
-            protocol = protocol.with_value_size_generator(sizes);
-        }
         if let Some(insert) = &config.insert_phase {
             let (count, sizes) =
                 insert.resolve_value_sizes(&config.keys, config.value_size.as_ref(), seed)?;
@@ -152,6 +153,12 @@ impl MemcachedBinaryProtocol {
         config.validate_verify(true)?;
         from_config!(Self, config, seed)
     }
+
+    /// Prepare fresh request generators from the original config for the next measurement.
+    pub fn prepare_measurement(&mut self, config: &MemcachedConfig, seed: u64) -> Result<()> {
+        self.workload.draws.prepare(config.request_draws(Some(seed))?);
+        Ok(())
+    }
 }
 
 impl MemcachedAsciiProtocol {
@@ -164,6 +171,12 @@ impl MemcachedAsciiProtocol {
         protocol.workload.verify =
             verify.map(|(seed, value_size)| VerifyState { seed, value_size, ..Default::default() });
         Ok(protocol)
+    }
+
+    /// Prepare fresh request generators from the original config for the next measurement.
+    pub fn prepare_measurement(&mut self, config: &MemcachedConfig, seed: u64) -> Result<()> {
+        self.workload.draws.prepare(config.request_draws(Some(seed))?);
+        Ok(())
     }
 }
 
@@ -515,6 +528,65 @@ mod tests {
     }
 
     #[test]
+    fn measurement_draws_ignore_warmup_length_and_keep_sequence_and_preload() {
+        use serde_json::json;
+
+        fn check<P: Protocol<RequestId = (usize, u64)>>(
+            cfg: &MemcachedConfig,
+            build: fn(&MemcachedConfig, Option<u64>) -> Result<P>,
+            prepare: fn(&mut P, &MemcachedConfig, u64) -> Result<()>,
+        ) {
+            for warmup in [5, 6] {
+                let mut live = build(cfg, Some(17)).unwrap();
+                let mut direct = build(cfg, Some(17)).unwrap();
+                let mut fresh = build(cfg, Some(23)).unwrap();
+                // Prepare between the two preload SETs. The remaining preload
+                // and warmup requests must still match the unprepared stream.
+                assert_eq!(live.next_request(3), direct.next_request(3));
+                prepare(&mut live, cfg, 23).unwrap();
+                for _ in 0..=warmup {
+                    assert_eq!(live.next_request(3), direct.next_request(3));
+                }
+                live.on_measurement_start();
+                assert!(!live.preload_pending(3));
+                for _ in 0..2 {
+                    assert!(fresh.next_request(3).metadata.is_warmup);
+                }
+                for seq in (2 + warmup)..(2 + warmup + 32) {
+                    let req = live.next_request(3);
+                    assert_eq!(req.request_id, (3, seq));
+                    assert!(!req.metadata.is_warmup);
+                    assert_eq!(req.data, fresh.next_request(3).data);
+                }
+            }
+        }
+
+        for keys in [json!(null), json!({ "strategy": "round-robin", "max": 7, "value_size": 8 })] {
+            let cfg = config(json!({
+                "keys": { "strategy": "random", "max": 100, "value_size": 8 }, "key_size": 9,
+                "operations": { "strategy": "weighted", "commands": [
+                    { "name": "get", "weight": 1.0, "keys": keys },
+                    { "name": "set", "weight": 1.0 }
+                ] },
+                "value_size": { "strategy": "per_command",
+                    "commands": { "set": { "distribution": "uniform", "min": 5, "max": 50 } },
+                    "default": { "strategy": "fixed", "size": 1 } },
+                "insert_phase": { "key_count": 2 }
+            }));
+            check(
+                &cfg,
+                MemcachedAsciiProtocol::from_config,
+                MemcachedAsciiProtocol::prepare_measurement,
+            );
+            check(
+                &cfg,
+                MemcachedBinaryProtocol::from_config,
+                MemcachedBinaryProtocol::prepare_measurement,
+            );
+        }
+    }
+
+    #[test]
     fn non_memcached_protocols_reject_distribution_insert_phase_value_size() {
         use crate::configs::{MasstreeConfig, RedisConfig};
         use crate::{MasstreeProtocol, RedisProtocol};
@@ -647,6 +719,42 @@ mod tests {
             let first = report.first_mismatch.map(|first| (first.key.unwrap(), first.offset));
             assert_eq!(first, failure.map(|(_, offset)| (own.to_string(), offset)));
         }
+    }
+
+    #[test]
+    fn late_warmup_gets_are_still_verified_after_measurement_starts() {
+        let cfg = config(serde_json::json!({
+            "keys": { "strategy": "round-robin", "max": 9, "value_size": 32 },
+            "insert_phase": { "key_count": 1 }, "verify": true, "verify_seed": 42
+        }));
+        let reply = |key: &str, corrupt: bool| {
+            let mut value = [0; 32];
+            crate::masstree::fill_verify_pattern(42, key.as_bytes(), 32, 0, &mut value);
+            value[17] ^= u8::from(corrupt);
+            [format!("VALUE {key} 0 32\r\n").as_bytes(), &value, b"\r\nEND\r\n"].concat()
+        };
+        let mut live = MemcachedAsciiProtocol::from_config(&cfg, Some(17)).unwrap();
+        live.prepare_measurement(&cfg, 23).unwrap();
+        assert!(live.next_request(3).metadata.is_warmup);
+        assert_eq!(live.parse_response(3, b"STORED\r\n").unwrap(), Parsed::ok(8, (3, 0)));
+        assert_eq!(live.next_request(3).data, b"get key:0\r\n");
+        assert_eq!(live.next_request(3).data, b"get key:1\r\n");
+        let bad = reply("key:0", true);
+        assert_eq!(live.parse_response(3, &bad[..bad.len() - 12]).unwrap(), Parsed::Incomplete);
+
+        live.on_measurement_start();
+        assert_eq!(live.verification_exempt(), 1);
+        assert_eq!(live.next_request(3).data, b"get key:0\r\n");
+        assert!(matches!(live.parse_response(3, &bad).unwrap(),
+            Parsed::Complete { id: (3, 1), error: Some(error), .. } if error.kind == "ValueMismatch"));
+        for (seq, key) in [(2, "key:1"), (3, "key:0")] {
+            let good = reply(key, false);
+            assert_eq!(live.parse_response(3, &good).unwrap(), Parsed::ok(good.len(), (3, seq)));
+        }
+        let report = live.verification_report().unwrap();
+        assert_eq!((report.verified, report.failures), (2, 1));
+        let first = report.first_mismatch.unwrap();
+        assert_eq!((first.key.as_deref(), first.offset), (Some("key:0"), 17));
     }
 
     /// Where a SET or an insert is due, only `STORED` is right

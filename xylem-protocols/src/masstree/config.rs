@@ -1,7 +1,7 @@
 //! Config-aware Masstree construction.
 use crate::configs::key_width;
 use crate::configs::{MasstreeCommandParams, MasstreeConfig, OperationsConfig, ValueSizeConfig};
-use crate::masstree::{MasstreeOp, MasstreeProtocol};
+use crate::masstree::{MasstreeDraws, MasstreeOp, MasstreeProtocol};
 use crate::workload::CommandSelector;
 use anyhow::{bail, Result};
 
@@ -10,22 +10,14 @@ impl MasstreeProtocol {
     /// value sizes, random data and insertion phase.
     pub fn from_config(config: &MasstreeConfig, seed: Option<u64>) -> Result<Self> {
         let verify = config.validate_verify()?;
-        let mut protocol = Self::with_workload_and_options(
-            MasstreeOp::Get,
-            config.keys.to_key_gen(seed)?,
+        let mut protocol = Self::with_draws(
+            config.draws(seed)?,
             config.keys.value_size(),
             config.keys.prefix().to_string(),
-            config.random_data,
-            seed,
             None, // insert_phase handled below
-        )
-        .with_operations(config.operation_selector(seed)?);
-        protocol.global_keys_only = !protocol.selector.has_per_command_keys();
+        );
         protocol.key_prefix.1 =
             key_width(config.key_size, &config.keys, &config.operations, &config.insert_phase)?;
-        if let Some(sizes) = &config.value_size {
-            protocol = protocol.with_value_size_generator(sizes.to_generator(seed)?);
-        }
 
         // Apply insert phase if configured
         if let Some(insert) = &config.insert_phase {
@@ -39,9 +31,26 @@ impl MasstreeProtocol {
 
         Ok(protocol)
     }
+
+    /// Before each load's warmup, prepare fresh request draws using the original
+    /// configuration and the load's measurement seed. Pending GETs keep their keys.
+    pub fn prepare_measurement(&mut self, config: &MasstreeConfig, seed: u64) -> Result<()> {
+        self.draws.prepare(config.draws(Some(seed))?);
+        Ok(())
+    }
 }
 
 impl MasstreeConfig {
+    fn draws(&self, seed: Option<u64>) -> Result<MasstreeDraws> {
+        let keys = self.keys.to_key_gen(seed)?;
+        let mut draws =
+            MasstreeDraws::new(self.operation_selector(seed)?, Some(keys), self.random_data, seed);
+        if let Some(sizes) = &self.value_size {
+            draws.value_sizes = Some(sizes.to_generator(seed)?);
+        }
+        Ok(draws)
+    }
+
     /// Validate `verify` and `verify_seed`, returning `Some((seed, expected_size))`
     /// when opt-in value verification is enabled.
     pub fn validate_verify(&self) -> Result<Option<(u64, usize)>> {
@@ -198,6 +207,59 @@ mod tests {
             ),
         ] {
             assert_eq!(op(config.clone()).unwrap(), expected, "{config}");
+        }
+    }
+
+    #[test]
+    fn measurement_draws_ignore_warmup_and_preserve_handshake_and_sequences() {
+        use crate::masstree::{CMD_GET, CMD_REPLACE};
+        use crate::Protocol;
+        let cfg = config(json!({
+            "keys": {"strategy": "random", "max": 100, "value_size": 4, "prefix": "m:"},
+            "key_size": 10,
+            "insert_phase": {"key_count": 2},
+            "operations": {"strategy": "weighted", "commands": [
+                {"name": "get", "weight": 3},
+                {"name": "set", "weight": 1, "keys": {
+                    "strategy": "random", "max": 100000, "value_size": 4, "prefix": "m:"
+                }}
+            ]},
+            "value_size": {"strategy": "per_command",
+                "commands": {"set": {"distribution": "uniform", "min": 10, "max": 24}},
+                "default": {"strategy": "fixed", "size": 4}
+            },
+            "random_data": true
+        }));
+        let reference = MasstreeConfig { insert_phase: None, ..cfg.clone() };
+        let mut fresh = MasstreeProtocol::from_config(&reference, Some(77)).unwrap();
+        fresh.mark_handshake_done(0);
+        let expected: Vec<_> = (0..32).map(|_| fresh.next_request(0).data).collect();
+        assert!(expected.iter().any(|data| data[7] == CMD_GET));
+        let sets: Vec<_> = expected.iter().filter(|data| data[7] == CMD_REPLACE).collect();
+        // The 10-byte key and value each use a one-byte string header here.
+        assert!(sets.iter().any(|data| !data[9..19].starts_with(b"m:000000")));
+        let value = &sets[0][20..];
+        assert!((10..=24).contains(&value.len()) && value.iter().any(|&b| b != b'x'));
+        assert!(sets.iter().any(|data| data.len() != sets[0].len()));
+
+        for warmup in [32u16, 33] {
+            let mut live = MasstreeProtocol::from_config(&cfg, Some(42)).unwrap();
+            live.prepare_measurement(&cfg, 77).unwrap();
+            assert!(live.next_request(0).metadata.is_setup);
+            live.parse_response(0, b"\x95\x00\x0f\xc3\x00\xa3Bag").unwrap();
+            for seq in 0..2 + warmup {
+                assert_eq!(live.next_request(0).metadata.is_warmup, seq < 2);
+            }
+            live.on_measurement_start();
+            assert!(!live.setup_pending(0) && !live.preload_pending(0));
+            for (seq, data) in (2 + warmup..).zip(&expected) {
+                let mut request = live.next_request(0);
+                assert_eq!(request.request_id, (0, seq));
+                assert_eq!(request.data[2..6], u32::from(seq).to_be_bytes());
+                // Only the live sequence number differs from a fresh connection.
+                request.data[2..6].copy_from_slice(&data[2..6]);
+                assert_eq!(&request.data, data);
+            }
         }
     }
 

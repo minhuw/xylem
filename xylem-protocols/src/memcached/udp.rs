@@ -376,12 +376,10 @@ mod tests {
 
         #[test]
         fn binary_requests_and_responses_use_the_frame_header() {
-            let mut protocol = MemcachedBinaryProtocol::with_workload(
-                MemcachedOp::Get,
-                KeyGeneration::sequential(0),
-                4,
-            )
-            .with_udp_framing();
+            let cfg = crate::MemcachedConfig::default();
+            let mut protocol =
+                MemcachedBinaryProtocol::from_config(&cfg, Some(17)).unwrap().with_udp_framing();
+            protocol.prepare_measurement(&cfg, 23).unwrap();
             let request = protocol.next_request(0);
             assert_eq!(&request.data[..8], &[0, 0, 0, 0, 0, 1, 0, 0]);
             assert_eq!(request.data[8], 0x80, "binary request magic follows the header");
@@ -398,6 +396,9 @@ mod tests {
                 protocol.parse_response(0, &second).unwrap(),
                 Parsed::Absorbed(second.len())
             );
+            // Changing draws must retain the partial reply and the next frame ID.
+            protocol.on_measurement_start();
+            assert_eq!(&protocol.next_request(0).data[..2], &[0, 2]);
             assert_eq!(
                 protocol.parse_response(0, &first).unwrap(),
                 Parsed::ok(first.len(), (0, 1))

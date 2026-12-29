@@ -77,6 +77,16 @@ impl HttpProtocol {
         }
         Ok(protocol)
     }
+
+    /// Prepare the next load's path keys before warmup, using the original config.
+    pub fn prepare_measurement(&mut self, config: &HttpConfig, seed: u64) -> Result<()> {
+        match (&mut self.key_gen, &config.keys) {
+            (Some((key_gen, _)), Some(keys)) => key_gen.prepare(keys.to_key_gen(Some(seed))?),
+            (None, None) => {}
+            _ => anyhow::bail!("HTTP key configuration changed between loads"),
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -102,6 +112,46 @@ mod tests {
         };
         let protocol = HttpProtocol::from_config(&config, None).unwrap();
         assert_eq!(Protocol::name(&protocol), "http");
+    }
+
+    #[test]
+    fn measurement_restarts_keys_and_keeps_pending_verification_paths() {
+        let config = HttpConfig {
+            keys: Some(KeysConfig::Random {
+                max: 1000,
+                value_size: 8,
+                prefix: "k".into(),
+            }),
+            verify: true,
+            verify_seed: Some(42),
+            verify_body_size: Some(8),
+            ..Default::default()
+        };
+        let mut http = HttpProtocol::from_config(&config, Some(5)).unwrap();
+        for (conn, (warmup, seed)) in [(3, 11), (4, 11), (3, 17)].into_iter().enumerate() {
+            http.prepare_measurement(&config, seed).unwrap();
+            let pending = http.next_request(conn);
+            for _ in 1..warmup {
+                http.next_request(conn);
+            }
+            http.on_measurement_start();
+            let mut fresh = HttpProtocol::from_config(&config, Some(seed)).unwrap();
+            for seq in warmup..warmup + 8 {
+                let request = http.next_request(conn);
+                assert_eq!(request.request_id, (conn, seq));
+                assert_eq!(request.data, fresh.next_request(conn).data);
+            }
+            let path = pending.data.split(|&b| b == b' ').nth(1).unwrap();
+            let mut body = [0; 8];
+            crate::http::fill_verify_pattern(42, path, body.len(), &mut body);
+            let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n".to_vec();
+            response.extend_from_slice(&body);
+            assert_eq!(
+                http.parse_response(conn, &response).unwrap(),
+                crate::Parsed::ok(response.len(), pending.request_id)
+            );
+        }
+        assert_eq!(http.verification_report().unwrap().verified, 3);
     }
 
     #[test]

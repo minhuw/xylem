@@ -1267,6 +1267,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         std::mem::replace(&mut self.stats, stats)
     }
 
+    /// Access a group's live protocol to prepare the next load between runs.
+    pub fn protocol_mut(&mut self, group_id: usize) -> Option<&mut P> {
+        self.protocols.get_mut(&group_id)
+    }
+
     pub fn next_load(
         &mut self,
         groups: &[(usize, crate::traffic_group::TrafficGroup)],

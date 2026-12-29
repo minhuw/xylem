@@ -183,6 +183,9 @@ commands), Memcached SET, ADD and REPLACE, and Masstree SET and each PUT
 column. Without a `value_size` section, every value has `keys.value_size`
 bytes.
 
+Command names in `value_size.commands` ignore ASCII case. Xylem rejects
+profiles that define both `set` and `SET`, for example.
+
 ## Redis Connection Setup
 
 Redis groups can authenticate, select a database and switch to RESP3 on every connection before the workload starts:
@@ -240,6 +243,11 @@ Xylem connects and inserts once. Each rate replaces the group's total rate.
 Each load warms up, measures for `experiment.duration`, then drains outstanding
 requests. Then Xylem writes the results and sends nothing for the whole pause.
 See the [scan reference](../../reference/schema.md#scan) for limits and files.
+
+The two loads at 1000 requests per second get different
+[measurement seeds](../../reference/schema.md#request-sequences) because they
+occupy positions 0 and 2. If two adaptive scans take different paths, the
+same rate can fall at different positions and draw different requests.
 
 To find the limit and measure a curve, replace `rates` with `search_from = 1000`
 and `accuracy = 0.05`. Set `experiment.duration = "240s"` for one-second buckets.

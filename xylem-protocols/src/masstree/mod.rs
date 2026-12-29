@@ -37,7 +37,9 @@
 
 mod config;
 
-use crate::workload::{CommandSelector, FixedCommandSelector, ValueSizeGenerator};
+use crate::workload::{
+    CommandSelector, Draws, FixedCommandSelector, KeyGeneration, ValueSizeGenerator,
+};
 use crate::{ErrorReply, Parsed, Protocol};
 use anyhow::{anyhow, bail, ensure, Result};
 use rmp::encode;
@@ -657,22 +659,43 @@ impl SendStates {
 
 type KeyFmt = (String, usize);
 
-pub struct MasstreeProtocol {
-    /// Operation of each measurement request
+struct MasstreeDraws {
     selector: Box<dyn CommandSelector<MasstreeOp>>,
+    key_gen: Option<KeyGeneration>,
+    /// Value sizes of SET and PUT columns, by command name
+    value_sizes: Option<Box<dyn ValueSizeGenerator>>,
+    /// Present when values contain random data instead of repeated 'x'.
+    rng: Option<rand::rngs::SmallRng>,
+}
+
+impl MasstreeDraws {
+    fn new(
+        selector: Box<dyn CommandSelector<MasstreeOp>>,
+        key_gen: Option<KeyGeneration>,
+        random_data: bool,
+        seed: Option<u64>,
+    ) -> Self {
+        use rand::SeedableRng;
+        let rng = random_data
+            .then(|| rand::rngs::SmallRng::seed_from_u64(seed.unwrap_or_else(rand::random)));
+        Self {
+            selector,
+            key_gen,
+            value_sizes: None,
+            rng,
+        }
+    }
+}
+
+pub struct MasstreeProtocol {
+    draws: Draws<MasstreeDraws>,
     send_states: SendStates,
     /// Built-in selectors with no per-command generators always draw from `key_gen`.
     global_keys_only: bool,
-    /// Key generator for next_request()
-    key_gen: Option<crate::workload::KeyGeneration>,
     /// Value size for next_request() without a size generator
     value_size: usize,
-    /// Value sizes of SET and PUT columns, by command name
-    value_sizes: Option<Box<dyn ValueSizeGenerator>>,
     /// Key prefix and minimum decimal width
     key_prefix: KeyFmt,
-    /// RNG for random data generation (only used when random_data is true)
-    rng: Option<rand::rngs::SmallRng>,
     /// Insert phase state (None = no insert phase, go straight to measurement)
     pub insert_phase: Option<InsertPhaseState>,
     /// The last formatted key, kept for its allocation
@@ -686,28 +709,13 @@ pub struct MasstreeProtocol {
 
 impl MasstreeProtocol {
     pub fn new(operation: MasstreeOp) -> Self {
-        Self {
-            selector: Box::new(FixedCommandSelector::new(operation)),
-            send_states: SendStates::default(),
-            global_keys_only: true,
-            key_gen: None,
-            value_size: 64,
-            value_sizes: None,
-            key_prefix: ("key:".to_string(), 0),
-            rng: None,
-            insert_phase: None,
-            key_buf: String::new(),
-            verify: None,
-            conn_rx: FastHashMap::default(),
-        }
+        let selector = Box::new(FixedCommandSelector::new(operation));
+        let draws = MasstreeDraws::new(selector, None, false, None);
+        Self::with_draws(draws, 64, "key:".to_string(), None)
     }
 
     /// Create with embedded workload generator
-    pub fn with_workload(
-        operation: MasstreeOp,
-        key_gen: crate::workload::KeyGeneration,
-        value_size: usize,
-    ) -> Self {
+    pub fn with_workload(operation: MasstreeOp, key_gen: KeyGeneration, value_size: usize) -> Self {
         Self::with_workload_and_options(
             operation,
             key_gen,
@@ -722,34 +730,31 @@ impl MasstreeProtocol {
     /// Create with embedded workload generator and custom options
     pub fn with_workload_and_options(
         operation: MasstreeOp,
-        key_gen: crate::workload::KeyGeneration,
+        key_gen: KeyGeneration,
         value_size: usize,
         key_prefix: String,
         random_data: bool,
         seed: Option<u64>,
         insert_phase: Option<InsertPhaseState>,
     ) -> Self {
-        use rand::SeedableRng;
+        let selector = Box::new(FixedCommandSelector::new(operation));
+        let draws = MasstreeDraws::new(selector, Some(key_gen), random_data, seed);
+        Self::with_draws(draws, value_size, key_prefix, insert_phase)
+    }
 
-        let rng = if random_data {
-            Some(match seed {
-                Some(s) => rand::rngs::SmallRng::seed_from_u64(s),
-                None => rand::rngs::SmallRng::seed_from_u64(rand::random()),
-            })
-        } else {
-            None
-        };
-
+    fn with_draws(
+        draws: MasstreeDraws,
+        value_size: usize,
+        key_prefix: String,
+        insert_phase: Option<InsertPhaseState>,
+    ) -> Self {
         Self {
-            selector: Box::new(FixedCommandSelector::new(operation)),
+            global_keys_only: !draws.selector.has_per_command_keys(),
+            insert_phase: insert_phase.map(|fill| fill.with_keys(draws.key_gen.as_ref())),
+            draws: Draws::new(draws),
             send_states: SendStates::default(),
-            global_keys_only: true,
-            insert_phase: insert_phase.map(|fill| fill.with_keys(Some(&key_gen))),
-            key_gen: Some(key_gen),
             value_size,
-            value_sizes: None,
             key_prefix: (key_prefix, 0),
-            rng,
             key_buf: String::new(),
             verify: None,
             conn_rx: FastHashMap::default(),
@@ -760,21 +765,23 @@ impl MasstreeProtocol {
     /// operation
     pub fn with_operations(mut self, selector: Box<dyn CommandSelector<MasstreeOp>>) -> Self {
         self.global_keys_only = false;
-        self.selector = selector;
+        self.draws.active.selector = selector;
         self
     }
 
     /// Draw the size of every SET value and PUT column from `sizes`, by
     /// command name
     pub fn with_value_size_generator(mut self, sizes: Box<dyn ValueSizeGenerator>) -> Self {
-        self.value_sizes = Some(sizes);
+        self.draws.active.value_sizes = Some(sizes);
         self
     }
 
     /// Set the insert phase configuration
     pub fn with_insert_phase(mut self, key_count: u64, value_size: usize) -> Self {
-        self.insert_phase =
-            Some(InsertPhaseState::new(key_count, value_size).with_keys(self.key_gen.as_ref()));
+        self.insert_phase = Some(
+            InsertPhaseState::new(key_count, value_size)
+                .with_keys(self.draws.active.key_gen.as_ref()),
+        );
         self
     }
 
@@ -802,7 +809,7 @@ impl MasstreeProtocol {
     }
 
     fn append_generated_value(&mut self, out: &mut Vec<u8>, size: usize) {
-        if let Some(rng) = &mut self.rng {
+        if let Some(rng) = &mut self.draws.active.rng {
             use rand::Rng;
             out.extend((0..size).map(|_| rng.random_range(33u8..127u8)));
         } else {
@@ -812,7 +819,7 @@ impl MasstreeProtocol {
 
     /// The size of the next value of `op`
     fn next_value_size(&mut self, op: &MasstreeOp) -> usize {
-        match &mut self.value_sizes {
+        match &mut self.draws.active.value_sizes {
             Some(sizes) => sizes.next_size_for_command(op.name()),
             None => self.value_size,
         }
@@ -898,7 +905,7 @@ impl MasstreeProtocol {
         };
         let size32 = u32::try_from(size)?;
         let key_range = self.start_keyed_request(buf, SET, seq, key, 5 + size)?;
-        if size == 64 && self.rng.is_none() && self.verify.is_none() {
+        if size == 64 && self.draws.active.rng.is_none() && self.verify.is_none() {
             buf.extend_from_slice(&VALUE_64);
         } else {
             encode::write_str_len(buf, size32)?;
@@ -1258,13 +1265,15 @@ impl Protocol for MasstreeProtocol {
             self.insert_phase = None;
         }
 
-        let op = self.selector.next_command();
-        let key = if !self.global_keys_only && self.selector.has_per_command_keys() {
-            self.selector
+        let draws = &mut self.draws.active;
+        let op = draws.selector.next_command();
+        let key = if !self.global_keys_only && draws.selector.has_per_command_keys() {
+            draws
+                .selector
                 .generate_key_for_command(&op)
                 .expect("a selector with per-command keys generates them")
         } else {
-            self.key_gen.as_mut().map(|g| g.next_key()).unwrap_or(0)
+            draws.key_gen.as_mut().map(|g| g.next_key()).unwrap_or(0)
         };
         self.encode(&mut buf, conn_id, &op, seq, key)
             .unwrap_or_else(|e| panic!("Failed to build {} request: {e}", op.name()));
@@ -1316,6 +1325,10 @@ impl Protocol for MasstreeProtocol {
         self.verify.as_ref().map(|v| v.report.clone())
     }
 
+    fn on_measurement_start(&mut self) {
+        self.draws.start();
+    }
+
     fn name(&self) -> &'static str {
         "masstree"
     }
@@ -1328,11 +1341,12 @@ impl Protocol for MasstreeProtocol {
         self.send_states.bound.fill(SendState::default());
         self.send_states.other.clear();
         self.conn_rx.clear();
-        self.selector.reset();
-        if let Some(ref mut key_gen) = self.key_gen {
+        let draws = &mut self.draws.active;
+        draws.selector.reset();
+        if let Some(ref mut key_gen) = draws.key_gen {
             key_gen.reset();
         }
-        if let Some(sizes) = &mut self.value_sizes {
+        if let Some(sizes) = &mut draws.value_sizes {
             sizes.reset();
         }
         if let Some(ref mut v) = self.verify {
@@ -3015,6 +3029,49 @@ mod tests {
             assert_eq!(rep.verified, 2);
             assert_eq!(rep.failures, 0);
         }
+    }
+
+    #[test]
+    fn measurement_keeps_streaming_and_pending_verified_warmup_gets() {
+        let cfg = crate::MasstreeConfig {
+            keys: crate::KeysConfig::Sequential {
+                start: 7,
+                value_size: MAX_STREAM_STEP,
+                prefix: "key:".into(),
+            },
+            verify: true,
+            verify_seed: Some(7123),
+            ..Default::default()
+        };
+        let reply = |seq, key: &[u8]| {
+            let mut value = vec![0; MAX_STREAM_STEP];
+            fill_verify_pattern(7123, key, MAX_STREAM_STEP, 0, &mut value);
+            build_get_response_bin(seq, &value)
+        };
+        let mut live = MasstreeProtocol::from_config(&cfg, Some(42)).unwrap();
+        live.mark_handshake_done(0);
+        live.prepare_measurement(&cfg, 77).unwrap();
+        assert_eq!(live.next_request(0).request_id, (0, 0));
+        assert_eq!(live.next_request(0).request_id, (0, 1));
+        let first = reply(0, b"key:7");
+        let cut = first.len() - MAX_STREAM_STEP + 37;
+        assert_eq!(live.parse_response(0, &first[..cut]).unwrap(), Parsed::Absorbed(cut));
+
+        live.on_measurement_start();
+        let measured = live.next_request(0);
+        assert_eq!(measured.request_id, (0, 2));
+        assert!(measured.data.ends_with(b"key:7"));
+        let tail = &first[cut..];
+        assert_eq!(live.parse_response(0, tail).unwrap(), Parsed::ok(tail.len(), (0, 0)));
+        for (seq, key) in [(1u16, b"key:8"), (2, b"key:7")] {
+            let wire = reply(u32::from(seq), key);
+            assert_eq!(
+                feed_streamed(&mut live, 0, &wire, 4096),
+                vec![(wire.len(), (0, seq), None)]
+            );
+        }
+        let report = live.verification_report().unwrap();
+        assert_eq!((report.verified, report.failures), (3, 0));
     }
 
     #[test]

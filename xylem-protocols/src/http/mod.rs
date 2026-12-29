@@ -11,7 +11,7 @@
 
 mod config;
 
-use crate::workload::KeyGeneration;
+use crate::workload::{Draws, KeyGeneration};
 use crate::{ErrorReply, Parsed, Protocol};
 use anyhow::{anyhow, Result};
 use std::collections::VecDeque;
@@ -315,7 +315,7 @@ pub struct HttpProtocol {
     /// when `key_gen` is `None`.
     request: Vec<u8>,
     /// Optional per-request key generator and prefix appended to `path`.
-    key_gen: Option<(KeyGeneration, String)>,
+    key_gen: Option<(Draws<KeyGeneration>, String)>,
     /// Per-connection sequence numbers for request tracking (TX side)
     conn_seq: FastHashMap<usize, u64>,
     /// Per-connection expected response sequence (RX side - responses are FIFO)
@@ -365,7 +365,7 @@ impl HttpProtocol {
 
     /// Append `{prefix}{key_num}` from `key_gen` to `path` on each request.
     pub fn with_keys(mut self, key_gen: KeyGeneration, prefix: String) -> Self {
-        self.key_gen = Some((key_gen, prefix));
+        self.key_gen = Some((Draws::new(key_gen), prefix));
         self
     }
 
@@ -651,10 +651,16 @@ impl Protocol for HttpProtocol {
         !self.keep_alive
     }
 
+    fn on_measurement_start(&mut self) {
+        if let Some((key_gen, _)) = &mut self.key_gen {
+            key_gen.start();
+        }
+    }
+
     fn next_request(&mut self, conn_id: usize) -> crate::Request<Self::RequestId> {
         let seq = self.next_seq(conn_id);
         let data = if let Some((ref mut key_gen, ref prefix)) = self.key_gen {
-            let key_num = key_gen.next_key();
+            let key_num = key_gen.active.next_key();
             let target = format!("{}{}{}", self.path, prefix, key_num);
             let bytes = Self::build_request(
                 self.method,
@@ -670,7 +676,6 @@ impl Protocol for HttpProtocol {
         } else {
             self.request.clone()
         };
-        // HTTP protocol doesn't have a warmup phase
         crate::Request::measurement(data, (conn_id, seq))
     }
 
@@ -933,7 +938,7 @@ impl Protocol for HttpProtocol {
         self.conn_response_seq.clear();
         self.conn_rx.clear();
         if let Some((ref mut key_gen, _)) = self.key_gen {
-            key_gen.reset();
+            key_gen.active.reset();
         }
         if let Some(ref mut v) = self.verify {
             v.pending_paths.clear();

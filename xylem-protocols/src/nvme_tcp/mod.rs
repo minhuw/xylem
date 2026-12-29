@@ -38,7 +38,7 @@ mod pdu;
 
 pub use config::{NvmeAccess, NvmeTcpConfig};
 
-use crate::workload::{CommandSelector, KeyGeneration, WeightedCommandSelector};
+use crate::workload::{CommandSelector, Draws, KeyGeneration, WeightedCommandSelector};
 use anyhow::{anyhow, bail, ensure, Result};
 use pdu::{
     CommonHeader, Cqe, DataHeader, DataPointer, CAPSULE_RESP_LEN, DATA_HLEN, IC_LEN, IDENTIFY_LEN,
@@ -232,6 +232,35 @@ struct Layout {
     blocks: u64,
 }
 
+/// The read/write mix and block sequence for warmup or one measurement.
+struct IoDraws {
+    mix: WeightedCommandSelector<IoOp>,
+    blocks: Option<KeyGeneration>,
+    /// Needed until Identify Namespace supplies the block count.
+    seed: Option<u64>,
+}
+
+impl IoDraws {
+    fn new(read_percent: u8, seed: Option<u64>) -> Result<Self> {
+        let read = f64::from(read_percent);
+        let mix = WeightedCommandSelector::with_seed(
+            vec![(IoOp::Read, read), (IoOp::Write, 100.0 - read)],
+            seed.map(|seed| derive_seed(seed, MIX_COMPONENT)),
+        )?;
+        Ok(Self { mix, blocks: None, seed })
+    }
+
+    fn init_blocks(&mut self, access: NvmeAccess, layout: Layout) {
+        self.blocks = Some(match access {
+            NvmeAccess::Sequential => KeyGeneration::round_robin(layout.blocks),
+            NvmeAccess::Random => KeyGeneration::random_with_seed(
+                layout.blocks,
+                self.seed.map(|seed| derive_seed(seed, components::RANDOM_KEYS)),
+            ),
+        });
+    }
+}
+
 /// Verify mode's first pass over the range
 ///
 /// A queue the worker scheduled while blocks were left may ask for a write
@@ -248,12 +277,10 @@ struct Prefill {
 pub struct NvmeTcpProtocol {
     config: NvmeTcpConfig,
     queue_depth: usize,
-    seed: Option<u64>,
     queues: FastHashMap<usize, Queue>,
     controllers: Vec<Controller>,
     layout: Option<Layout>,
-    blocks: Option<KeyGeneration>,
-    mix: WeightedCommandSelector<IoOp>,
+    draws: Draws<IoDraws>,
     /// Data of every write outside verify mode, `block_size` bytes
     write_data: Vec<u8>,
     prefill: Option<Prefill>,
@@ -274,11 +301,7 @@ impl NvmeTcpProtocol {
             (1..=MAX_QUEUE_DEPTH).contains(&queue_depth),
             "NVMe/TCP queue depth (max_pending_per_connection) must be from 1 to {MAX_QUEUE_DEPTH}"
         );
-        let read = f64::from(config.read_percent);
-        let mix = WeightedCommandSelector::with_seed(
-            vec![(IoOp::Read, read), (IoOp::Write, 100.0 - read)],
-            seed.map(|seed| derive_seed(seed, MIX_COMPONENT)),
-        )?;
+        let draws = Draws::new(IoDraws::new(config.read_percent, seed)?);
         let mut data_rng = match seed {
             Some(seed) => SmallRng::seed_from_u64(derive_seed(seed, WRITE_DATA_COMPONENT)),
             None => SmallRng::from_os_rng(),
@@ -288,16 +311,24 @@ impl NvmeTcpProtocol {
         Ok(Self {
             config: config.clone(),
             queue_depth,
-            seed,
             queues: FastHashMap::default(),
             controllers: Vec::new(),
             layout: None,
-            blocks: None,
-            mix,
+            draws,
             write_data,
             prefill: None,
             wake: Vec::new(),
         })
+    }
+
+    /// Prepare this load's I/O draws before warmup, even before Identify Namespace.
+    pub fn prepare_measurement(&mut self, seed: u64) -> Result<()> {
+        let mut next = IoDraws::new(self.config.read_percent, Some(seed))?;
+        if let Some(layout) = self.layout {
+            next.init_blocks(self.config.access, layout);
+        }
+        self.draws.prepare(next);
+        Ok(())
     }
 
     fn queue(&self, conn_id: usize) -> &Queue {
@@ -364,8 +395,9 @@ impl NvmeTcpProtocol {
                 (IoOp::Write, (prefill.next - 1) % layout.blocks, true)
             }
             None => {
-                let op = self.mix.next_command();
-                let blocks = self.blocks.as_mut().expect("created with the layout");
+                let draws = &mut self.draws.active;
+                let op = draws.mix.next_command();
+                let blocks = draws.blocks.as_mut().expect("created with the layout");
                 (op, blocks.next_key(), false)
             }
         };
@@ -759,13 +791,7 @@ impl NvmeTcpProtocol {
             return Ok(());
         }
         self.layout = Some(layout);
-        self.blocks = Some(match self.config.access {
-            NvmeAccess::Sequential => KeyGeneration::round_robin(layout.blocks),
-            NvmeAccess::Random => KeyGeneration::random_with_seed(
-                layout.blocks,
-                self.seed.map(|seed| derive_seed(seed, components::RANDOM_KEYS)),
-            ),
-        });
+        self.draws.for_each_mut(|draws| draws.init_blocks(self.config.access, layout));
         if self.config.verify {
             self.prefill = Some(Prefill { next: 0, outstanding: 0 });
         }
@@ -1052,11 +1078,15 @@ impl Protocol for NvmeTcpProtocol {
         "nvme-tcp"
     }
 
+    fn on_measurement_start(&mut self) {
+        self.draws.start();
+    }
+
     fn reset(&mut self) {
-        if let Some(blocks) = &mut self.blocks {
+        if let Some(blocks) = &mut self.draws.active.blocks {
             blocks.reset();
         }
-        self.mix.reset();
+        self.draws.active.mix.reset();
     }
 }
 

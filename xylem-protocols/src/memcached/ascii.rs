@@ -46,7 +46,7 @@ impl MemcachedAsciiProtocol {
         Self::from_workload(Workload::new(operation, Some(key_gen), value_size))
     }
 
-    fn from_workload(workload: Workload) -> Self {
+    pub(super) fn from_workload(workload: Workload) -> Self {
         Self {
             workload,
             conn_send_seq: HashMap::new(),
@@ -61,14 +61,14 @@ impl MemcachedAsciiProtocol {
     /// Select each measurement operation with `selector` instead of the one
     /// operation
     pub fn with_operations(mut self, selector: Box<dyn CommandSelector<MemcachedOp>>) -> Self {
-        self.workload.selector = selector;
+        self.workload.draws.active.selector = selector;
         self
     }
 
     /// Draw the value size of every storage operation from `sizes`, by
     /// command name (SET, ADD, REPLACE)
     pub fn with_value_size_generator(mut self, sizes: Box<dyn ValueSizeGenerator>) -> Self {
-        self.workload.value_sizes = Some(sizes);
+        self.workload.draws.active.value_sizes = Some(sizes);
         self
     }
 
@@ -86,7 +86,7 @@ impl MemcachedAsciiProtocol {
 
     /// Set up insert phase for data population before measurement
     pub fn with_insert_phase(mut self, key_count: u64, value_size: usize) -> Self {
-        let insert_key_gen = self.workload.key_gen.clone();
+        let insert_key_gen = self.workload.draws.active.key_gen.clone();
         self.insert_phase = Some(InsertPhaseState::new(key_count, value_size, insert_key_gen));
         self
     }
@@ -97,7 +97,7 @@ impl MemcachedAsciiProtocol {
         key_count: u64,
         value_sizes: Box<dyn ValueSizeGenerator>,
     ) -> Self {
-        let insert_key_gen = self.workload.key_gen.clone();
+        let insert_key_gen = self.workload.draws.active.key_gen.clone();
         self.insert_phase =
             Some(InsertPhaseState::with_value_sizes(key_count, value_sizes, insert_key_gen));
         self
@@ -224,6 +224,10 @@ impl Protocol for MemcachedAsciiProtocol {
             error: error.map(error_reply),
             miss,
         })
+    }
+
+    fn on_measurement_start(&mut self) {
+        self.workload.draws.start();
     }
 
     fn reset_verification(&mut self) {

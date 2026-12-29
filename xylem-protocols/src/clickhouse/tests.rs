@@ -472,6 +472,47 @@ fn query_mix_follows_weights() {
 }
 
 #[test]
+fn measured_query_mix_is_independent_of_warmup_and_specific_to_each_load() {
+    let queries = json!({
+        "queries": [{ "sql": "SELECT 1", "weight": 3 }, { "sql": "SELECT 2" }]
+    });
+    let config = serde_json::from_value(queries.clone()).unwrap();
+    let one = wire::query(REVISION, "SELECT 1", &[]);
+    let end = end_of_stream();
+    let run = |warmup| {
+        let mut protocol = connected(queries.clone());
+        [11, 12].map(|seed| {
+            protocol.prepare_measurement(&config, seed).unwrap();
+            for _ in 1..warmup {
+                assert_eq!(query(&mut protocol, &end, 1), None);
+            }
+            let pending = protocol.next_request(0);
+            let packets = protocol.encoded.as_ref().unwrap().1.as_ptr();
+            protocol.on_measurement_start();
+            assert_eq!(protocol.encoded.as_ref().unwrap().1.as_ptr(), packets);
+            assert_eq!(
+                protocol.parse_response(0, &end).unwrap(),
+                Parsed::ok(1, pending.request_id)
+            );
+            (1..=64)
+                .map(|offset| {
+                    let request = protocol.next_request(0);
+                    assert_eq!(request.request_id, (0, pending.request_id.1 + offset));
+                    assert_eq!(
+                        protocol.parse_response(0, &end).unwrap(),
+                        Parsed::ok(1, request.request_id)
+                    );
+                    request.data == one
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let loads = run(7);
+    assert_eq!(loads, run(8));
+    assert_ne!(loads[0], loads[1]);
+}
+
+#[test]
 fn configs_are_validated() {
     for (config, error) in [
         (json!({}), "needs a query or queries"),

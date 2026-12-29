@@ -649,6 +649,31 @@ fn request_bodies_wait_for_the_servers_windows() {
 }
 
 #[test]
+fn measurement_restarts_grpc_messages_and_keeps_blocked_streams() {
+    let mut protocol = grpc();
+    protocol.bodies.push(vec![0, 0, 0, 0, 3, 0x0a, 1, b'B']);
+    open(&mut protocol, 0, &[(SETTINGS_INITIAL_WINDOW_SIZE, 5)]);
+    open(&mut protocol, 1, &[]);
+    for (warmup, last) in [(2, b'B'), (3, b'A')] {
+        protocol.prepare_measurement();
+        for _ in 1..warmup {
+            protocol.next_request(1);
+        }
+        // Only the gRPC prefix fits in the warmup stream's window.
+        let pending = protocol.next_request(0).request_id.1;
+        protocol.on_measurement_start();
+        for expected in *b"ABA" {
+            let (_, _, rest) = request_fields(&protocol.next_request(1).data);
+            assert_eq!(rest[0].1, [0, 0, 0, 0, 3, 0x0a, 1, expected]);
+        }
+        feed(&mut protocol, 0, &window_update(pending, 3)).unwrap();
+        let sent = outbox(&mut protocol, 0);
+        assert_eq!((sent[0].0.stream, sent[0].0.flags), (pending, FLAG_END_STREAM));
+        assert_eq!(sent[0].1, [0x0a, 1, last]);
+    }
+}
+
+#[test]
 fn messages_are_sent_in_turn() {
     let dir = std::env::temp_dir().join(format!("xylem-http2-turns-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

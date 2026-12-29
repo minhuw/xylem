@@ -275,7 +275,7 @@ fn verification_accepts_the_entire_range_from_the_base_through_ipv4_broadcast() 
         let mut dns = DnsProtocol::from_config(&config, None).unwrap();
 
         // Jump to the last key instead of issuing billions of queries.
-        let Questions::Independent { names, .. } = &mut dns.questions else {
+        let Questions::Independent { names, .. } = &mut dns.questions.active else {
             unreachable!()
         };
         let NameSource::Pattern {

@@ -1,10 +1,23 @@
 //! Config-aware Redis construction.
 use crate::configs::{RedisConfig, RedisOperationsConfig};
-use crate::redis::{ConnectionSetup, RedisOp, RedisProtocol};
+use crate::redis::{ConnectionSetup, RedisDraws, RedisOp, RedisProtocol};
 use crate::{CommandSelector, FixedCommandSelector};
 use anyhow::Result;
 
 impl RedisConfig {
+    fn draws(&self, seed: Option<u64>) -> Result<RedisDraws> {
+        let mut draws = RedisDraws::new(
+            self.command_selector(seed)?,
+            Some(self.keys.to_key_gen(seed)?),
+            self.random_data,
+            seed,
+        );
+        if let Some(sizes) = &self.value_size {
+            draws.value_sizes = Some(sizes.to_generator(seed)?);
+        }
+        Ok(draws)
+    }
+
     /// Build a selector, honoring command parameters and per-command key distributions.
     /// A per-command key override uses the protocol's prefix and value size settings.
     pub fn command_selector(&self, seed: Option<u64>) -> Result<Box<dyn CommandSelector<RedisOp>>> {
@@ -44,22 +57,23 @@ impl RedisConfig {
 impl RedisProtocol {
     /// Construct a standalone Redis workload from all supported configuration fields.
     pub fn from_config(config: &RedisConfig, seed: Option<u64>) -> Result<Self> {
-        let mut protocol = Self::with_workload_and_options(
-            config.command_selector(seed)?,
-            config.keys.to_key_gen(seed)?,
+        let mut protocol = Self::with_draws(
+            config.draws(seed)?,
             config.keys.value_size(),
             config.keys.prefix().to_string(),
-            config.random_data,
-            seed,
         );
-        if let Some(sizes) = &config.value_size {
-            protocol = protocol.with_value_size_generator(sizes.to_generator(seed)?);
-        }
         if let Some(insert) = &config.insert_phase {
             let (count, size) = insert.resolve(&config.keys)?;
             protocol = protocol.with_insert_phase(count, size);
         }
         Ok(protocol.with_connection_setup(config.connection_setup()?))
+    }
+
+    /// Before each load's warmup, prepare fresh request draws using the original
+    /// configuration and the load's measurement seed. Setup and preload stay live.
+    pub fn prepare_measurement(&mut self, config: &RedisConfig, seed: u64) -> Result<()> {
+        self.draws.prepare(config.draws(Some(seed))?);
+        Ok(())
     }
 }
 
@@ -142,6 +156,74 @@ mod tests {
     use super::*;
     use crate::configs::{KeysConfig, RedisCommandWeight};
     use crate::Protocol;
+
+    #[test]
+    fn measurement_draws_ignore_warmup_and_preserve_setup_and_sequences() {
+        let config: RedisConfig = serde_json::from_value(serde_json::json!({
+            "db": 3,
+            "insert_phase": {"key_count": 2},
+            "keys": {"strategy": "random", "max": 100, "value_size": 4, "prefix": "r:"},
+            "operations": {"strategy": "weighted", "commands": [
+                {"name": "get", "weight": 3},
+                {"name": "set", "weight": 1, "keys": {
+                    "strategy": "sequential", "start": 1000, "value_size": 4, "prefix": "r:"
+                }}
+            ]},
+            "value_size": {"strategy": "per_command",
+                "commands": {"set": {"distribution": "uniform", "min": 10, "max": 24}},
+                "default": {"strategy": "fixed", "size": 4}
+            },
+            "random_data": true
+        }))
+        .unwrap();
+        let select_db = |proto: &mut RedisProtocol| {
+            assert!(proto.next_request(0).metadata.is_setup);
+            assert_eq!(proto.parse_response(0, b"+OK\r\n").unwrap(), crate::Parsed::ok(5, (0, 0)));
+        };
+        let reference = RedisConfig { insert_phase: None, ..config.clone() };
+        let mut fresh = RedisProtocol::from_config(&reference, Some(77)).unwrap();
+        select_db(&mut fresh);
+        let expected: Vec<_> = (0..32).map(|_| fresh.next_request(0).data).collect();
+        let sets: Vec<_> = expected.iter().filter(|data| data.starts_with(b"*3")).collect();
+        assert!(!sets.is_empty() && sets.len() < expected.len());
+        assert!(sets[0].starts_with(b"*3\r\n$3\r\nSET\r\n$6\r\nr:1000\r\n"));
+        let value = std::str::from_utf8(sets[0]).unwrap().split("\r\n").nth(6).unwrap();
+        assert!((10..=24).contains(&value.len()) && value.bytes().any(|b| b != b'x'));
+        assert!(sets.iter().any(|data| data.len() != sets[0].len()));
+
+        for warmup in [32u64, 33] {
+            let mut live = RedisProtocol::from_config(&config, Some(42)).unwrap();
+            live.prepare_measurement(&config, 77).unwrap();
+            select_db(&mut live);
+            for seq in 1..=2 + warmup {
+                assert_eq!(live.next_request(0).metadata.is_warmup, seq <= 2);
+            }
+            live.on_measurement_start();
+            assert!(!live.setup_pending(0) && !live.preload_pending(0));
+            for (seq, data) in (3 + warmup..).zip(&expected) {
+                let request = live.next_request(0);
+                assert_eq!(request.request_id, (0, seq));
+                assert_eq!(&request.data, data);
+            }
+            // The first preload acknowledgement is still due, even after more sends.
+            assert_eq!(live.parse_response(0, b"+OK\r\n").unwrap(), crate::Parsed::ok(5, (0, 1)));
+        }
+    }
+
+    #[test]
+    fn each_load_resumes_warmup_and_starts_fresh_global_keys() {
+        let config = RedisConfig::default();
+        let mut live = RedisProtocol::from_config(&config, Some(42)).unwrap();
+        let mut warmup = RedisProtocol::from_config(&config, Some(42)).unwrap();
+        for seed in [77, 78] {
+            live.prepare_measurement(&config, seed).unwrap();
+            assert_eq!(live.next_request(0).data, warmup.next_request(0).data);
+            live.on_measurement_start();
+            let mut fresh = RedisProtocol::from_config(&config, Some(seed)).unwrap();
+            assert_eq!(live.next_request(0).data, fresh.next_request(0).data);
+            live.next_request(0);
+        }
+    }
 
     #[test]
     fn test_from_config_default() {

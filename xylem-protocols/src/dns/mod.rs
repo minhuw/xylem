@@ -52,7 +52,7 @@ pub use config::{
     DnsQueryConfig,
 };
 
-use crate::workload::{CommandSelector, KeyGeneration, WeightedCommandSelector};
+use crate::workload::{CommandSelector, Draws, KeyGeneration, WeightedCommandSelector};
 use crate::{ErrorReply, Parsed, Protocol, Request};
 use anyhow::{bail, ensure, Context, Result};
 use rand::rngs::SmallRng;
@@ -135,7 +135,11 @@ fn check_weights(weights: &[f64], what: &str) -> Result<()> {
 /// How each query's question is drawn
 enum Questions {
     /// A name and a type, independently
-    Independent { names: Mix<NameSource>, qtypes: Mix<u16> },
+    Independent {
+        names: Mix<NameSource>,
+        qtypes: Mix<u16>,
+        rng: SmallRng,
+    },
     /// One of `pairs`, by its index from `selector`
     Pairs {
         pairs: Vec<(NameSource, u16)>,
@@ -163,9 +167,7 @@ struct Connection {
 
 /// DNS query load
 pub struct DnsProtocol {
-    questions: Questions,
-    /// Draws the names and types of `Questions::Independent`
-    rng: SmallRng,
+    questions: Draws<Questions>,
     /// Header flags of every query
     flags: u16,
     edns: Option<Edns>,
@@ -175,11 +177,9 @@ pub struct DnsProtocol {
     connections: HashMap<usize, Connection>,
 }
 
-impl DnsProtocol {
-    /// Build the query load of `config`; `seed` makes its draws reproducible
-    pub fn from_config(config: &DnsConfig, seed: Option<u64>) -> Result<Self> {
+impl Questions {
+    fn from_config(config: &DnsConfig, seed: Option<u64>) -> Result<Self> {
         use xylem_core::seed::{components, derive_seed};
-        let verify = config.validate_load()?;
         let seed_for = |component: &str| seed.map(|seed| derive_seed(seed, component));
 
         let source = |parsed: ParsedName, component: String| -> Result<NameSource> {
@@ -193,7 +193,7 @@ impl DnsProtocol {
             })
         };
 
-        let questions = if config.queries.is_empty() {
+        if config.queries.is_empty() {
             let mut names = Vec::with_capacity(config.names.len());
             for (index, entry) in config.names.iter().enumerate() {
                 let parsed = parse_name(entry.name(), entry.pattern(), entry.keys.as_ref())?;
@@ -203,10 +203,14 @@ impl DnsProtocol {
             for entry in config.qtypes.clone().unwrap_or_else(config::default_qtypes) {
                 qtypes.push((wire::parse_qtype(&entry.qtype)?, entry.weight));
             }
-            Questions::Independent {
+            Ok(Self::Independent {
                 names: Mix::new(names, "names")?,
                 qtypes: Mix::new(qtypes, "qtypes")?,
-            }
+                rng: match seed_for(components::PROTOCOL) {
+                    Some(seed) => SmallRng::seed_from_u64(seed),
+                    None => SmallRng::from_os_rng(),
+                },
+            })
         } else {
             let mut pairs = Vec::with_capacity(config.queries.len());
             let mut weights = Vec::with_capacity(config.queries.len());
@@ -217,19 +221,31 @@ impl DnsProtocol {
                 weights.push((index, entry.weight));
             }
             let selector = WeightedCommandSelector::with_seed(weights, seed_for("dns_queries"))?;
-            Questions::Pairs { pairs, selector }
-        };
+            Ok(Self::Pairs { pairs, selector })
+        }
+    }
+
+    fn is_fixed(&self) -> bool {
+        match self {
+            Self::Independent { names, qtypes, .. } => {
+                matches!(names.items.as_slice(), [NameSource::Fixed(_)]) && qtypes.weights.is_none()
+            }
+            Self::Pairs { pairs, .. } => matches!(pairs.as_slice(), [(NameSource::Fixed(_), _)]),
+        }
+    }
+}
+
+impl DnsProtocol {
+    /// Build the query load of `config`; `seed` makes its draws reproducible
+    pub fn from_config(config: &DnsConfig, seed: Option<u64>) -> Result<Self> {
+        let verify = config.validate_load()?;
+        let questions = Questions::from_config(config, seed)?;
         let edns = config.edns.as_ref().map(|edns| Edns {
             udp_size: edns.udp_size,
             dnssec_ok: edns.dnssec_ok,
         });
-        let rng = match seed_for(components::PROTOCOL) {
-            Some(seed) => SmallRng::seed_from_u64(seed),
-            None => SmallRng::from_os_rng(),
-        };
         Ok(Self {
-            questions,
-            rng,
+            questions: Draws::new(questions),
             flags: if config.recursion_desired {
                 wire::FLAG_RD
             } else {
@@ -241,6 +257,14 @@ impl DnsProtocol {
             framing: DnsFraming::Stream,
             connections: HashMap::new(),
         })
+    }
+
+    /// Prepare the next load's question draws before warmup, using the original config.
+    pub fn prepare_measurement(&mut self, config: &DnsConfig, seed: u64) -> Result<()> {
+        if !self.questions.active.is_fixed() {
+            self.questions.prepare(Questions::from_config(config, Some(seed))?);
+        }
+        Ok(())
     }
 
     /// Delimit messages with `framing` instead of the default 2-byte length
@@ -421,10 +445,14 @@ impl Protocol for DnsProtocol {
     /// The connection and the message ID
     type RequestId = (usize, u16);
 
+    fn on_measurement_start(&mut self) {
+        self.questions.start();
+    }
+
     fn next_request(&mut self, conn_id: usize) -> Request<Self::RequestId> {
-        let ((name, key), qtype) = match &mut self.questions {
-            Questions::Independent { names, qtypes } => {
-                (names.pick(&mut self.rng).next_name(), *qtypes.pick(&mut self.rng))
+        let ((name, key), qtype) = match &mut self.questions.active {
+            Questions::Independent { names, qtypes, rng } => {
+                (names.pick(rng).next_name(), *qtypes.pick(rng))
             }
             Questions::Pairs { pairs, selector } => {
                 let (source, qtype) = &mut pairs[selector.next_command()];
@@ -548,7 +576,7 @@ impl Protocol for DnsProtocol {
     fn reset(&mut self) {
         self.reset_verification();
         self.connections.clear();
-        match &mut self.questions {
+        match &mut self.questions.active {
             Questions::Independent { names, .. } => {
                 names.items.iter_mut().for_each(NameSource::reset)
             }
@@ -982,6 +1010,48 @@ mod tests {
             String::from_utf8(label.to_vec()).unwrap(),
             u16::from_be_bytes([query[at], query[at + 1]]),
         )
+    }
+
+    #[test]
+    fn measurement_restarts_question_draws_and_keeps_pending_queries() {
+        let mut independent = config(&["a.test"], &["A", "MX"]);
+        independent
+            .names
+            .push(pattern("h{key}.test", DnsKeysConfig::Random { max: 100 }));
+        independent.qtypes.as_mut().unwrap()[0].weight = 2.0;
+        let paired = queries(vec![
+            query("b.test", "A", 1.0),
+            DnsQueryConfig {
+                name: None,
+                pattern: Some("p{key}.test".into()),
+                keys: Some(DnsKeysConfig::Sequential { start: 7 }),
+                qtype: "TXT".into(),
+                weight: 2.0,
+            },
+        ]);
+
+        for config in [independent, paired] {
+            let mut dns = DnsProtocol::from_config(&config, Some(5)).unwrap();
+            for (warmup, seed) in [(3, 11), (4, 11), (3, 17)] {
+                dns.prepare_measurement(&config, seed).unwrap();
+                for _ in 1..warmup {
+                    dns.next_request(0);
+                }
+                let pending = dns.next_request(0);
+                dns.on_measurement_start();
+                let mut fresh = DnsProtocol::from_config(&config, Some(seed)).unwrap();
+                for offset in 1..=32 {
+                    let request = dns.next_request(0);
+                    assert_eq!(request.request_id, (0, pending.request_id.1 + offset));
+                    assert_eq!(&message(&request)[2..], &message(&fresh.next_request(0))[2..]);
+                }
+                let data = framed(&reply(message(&pending), 0, 0));
+                assert_eq!(
+                    dns.parse_response(0, &data).unwrap(),
+                    Parsed::ok(data.len(), pending.request_id)
+                );
+            }
+        }
     }
 
     #[test]

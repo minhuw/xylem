@@ -1,6 +1,7 @@
 use crate::config::ProtocolConfig;
 use anyhow::{Context, Result};
 use xylem_common::{ConnectionRole, ErrorReply, Outbox, Parsed, Request, VerificationReport};
+use xylem_core::seed::{measurement_seed, protocol_seed};
 use xylem_core::traffic_group::TrafficGroup;
 use xylem_protocols::Protocol;
 
@@ -31,18 +32,25 @@ fn worker_position(thread: usize, threads: &[usize]) -> Option<(usize, usize)> {
     Some((*positions.get(&thread)?, positions.len()))
 }
 
+fn worker_partition_and_seed(
+    group: &TrafficGroup,
+    thread: usize,
+    master_seed: Option<u64>,
+) -> Result<(usize, usize, Option<u64>)> {
+    let (worker, count) = worker_position(thread, &group.threads)
+        .with_context(|| format!("Thread {thread} missing from traffic group {}", group.id))?;
+    Ok((worker, count, master_seed.map(|seed| protocol_seed(seed, group.id, worker))))
+}
+
 impl MultiProtocol {
     /// Seed and partition a group's protocol using the same worker position.
-    /// Redis and Masstree can draw values from one RNG across both phases.
     pub fn for_worker(
         config: &ProtocolConfig,
         group: &TrafficGroup,
         thread: usize,
         master_seed: Option<u64>,
     ) -> Result<Self> {
-        let (worker, count) = worker_position(thread, &group.threads)
-            .with_context(|| format!("Thread {thread} missing from traffic group {}", group.id))?;
-        let seed = master_seed.map(|seed| xylem_core::seed::protocol_seed(seed, group.id, worker));
+        let (worker, count, seed) = worker_partition_and_seed(group, thread, master_seed)?;
         let mut protocol = Self::from_config(
             config,
             &group.target,
@@ -52,6 +60,50 @@ impl MultiProtocol {
         )?;
         protocol.partition_by_worker(worker, count);
         Ok(protocol)
+    }
+
+    /// Prepare the next window's draws before warm-up, keeping the live protocol in place.
+    pub fn prepare_measurement(
+        &mut self,
+        config: &ProtocolConfig,
+        group: &TrafficGroup,
+        thread: usize,
+        master_seed: Option<u64>,
+        scan_load: Option<usize>,
+    ) -> Result<()> {
+        use ProtocolConfig as C;
+        let (_, _, Some(seed)) = worker_partition_and_seed(group, thread, master_seed)? else {
+            return Ok(());
+        };
+        let seed = measurement_seed(seed, scan_load);
+        // Check the live variant separately so new config variants require a decision here.
+        macro_rules! protocol {
+            ($kind:ident) => {{
+                let Self::$kind(p) = self else {
+                    anyhow::bail!("Protocol config mismatch for traffic group {}", group.id);
+                };
+                p
+            }};
+        }
+        match config {
+            C::Redis(c) => protocol!(Redis).prepare_measurement(c, seed)?,
+            C::MemcachedBinary(c) => protocol!(MemcachedBinary).prepare_measurement(c, seed)?,
+            C::MemcachedAscii(c) => protocol!(MemcachedAscii).prepare_measurement(c, seed)?,
+            C::Http(c) => protocol!(Http).prepare_measurement(c, seed)?,
+            C::Masstree(c) => protocol!(Masstree).prepare_measurement(c, seed)?,
+            C::Dns(c) => protocol!(Dns).prepare_measurement(c, seed)?,
+            C::NvmeTcp(_) => protocol!(NvmeTcp).prepare_measurement(seed)?,
+            C::ClickHouse(c) => protocol!(ClickHouse).prepare_measurement(c, seed)?,
+            C::Http2(_) => protocol!(Http2).prepare_measurement(),
+            C::Grpc(_) => protocol!(Grpc).prepare_measurement(),
+            C::XylemEcho(_) => {
+                protocol!(XylemEcho);
+            }
+            C::Stream(_) => {
+                protocol!(Stream);
+            }
+        }
+        Ok(())
     }
 
     /// Limit inserts to `thread`'s share in first-appearance order, ignoring duplicates.

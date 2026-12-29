@@ -21,7 +21,9 @@
 //! `NOT_STORED` and `KEY_EEXISTS`.
 
 use crate::masstree::check_verify_pattern;
-use crate::workload::{CommandSelector, FixedCommandSelector, KeyGeneration, ValueSizeGenerator};
+use crate::workload::{
+    CommandSelector, Draws, FixedCommandSelector, KeyGeneration, ValueSizeGenerator,
+};
 use crate::{ErrorReply, Parsed};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -98,14 +100,20 @@ impl MemcachedOp {
 /// What the measurement phase sends: the operation mix, the keys and the
 /// value sizes, shared by the ASCII and binary codecs
 pub(crate) struct Workload {
+    draws: Draws<RequestDraws>,
+    /// Value size without a size generator
+    value_size: usize,
+    /// Opt-in check of every GET's reply, for the ASCII codec (`None` when disabled)
+    verify: Option<VerifyState>,
+}
+
+/// Only these generators change at measurement start. Warmup GETs may still be due.
+struct RequestDraws {
+    /// Includes the per-command key generators, if configured
     selector: Box<dyn CommandSelector<MemcachedOp>>,
     /// Keys of operations without per-command keys
     key_gen: Option<KeyGeneration>,
-    /// Value size without a size generator
-    value_size: usize,
     value_sizes: Option<Box<dyn ValueSizeGenerator>>,
-    /// Opt-in check of every GET's reply, for the ASCII codec (`None` when disabled)
-    verify: Option<VerifyState>,
 }
 
 /// Opt-in check of the replies to GETs over a byte stream, with Masstree's
@@ -201,22 +209,44 @@ pub(crate) struct NextOp {
 
 impl Workload {
     fn new(op: MemcachedOp, key_gen: Option<KeyGeneration>, value_size: usize) -> Self {
-        Self {
+        let draws = RequestDraws {
             selector: Box::new(FixedCommandSelector::new(op)),
             key_gen,
-            value_size,
             value_sizes: None,
+        };
+        Self::from_draws(draws, value_size)
+    }
+
+    fn from_draws(draws: RequestDraws, value_size: usize) -> Self {
+        Self {
+            draws: Draws::new(draws),
+            value_size,
             verify: None,
         }
     }
 
     fn next(&mut self) -> NextOp {
+        self.draws.active.next(self.value_size)
+    }
+
+    fn reset(&mut self) {
+        self.draws.active.reset();
+        if let Some(verify) = &mut self.verify {
+            verify.due.clear();
+            verify.report = VerificationReport::default();
+            verify.stored = 0;
+        }
+    }
+}
+
+impl RequestDraws {
+    fn next(&mut self, default_size: usize) -> NextOp {
         let op = self.selector.next_command();
         let keys = (0..op.key_count()).map(|_| self.next_key(&op)).collect();
         let value_size = match &mut self.value_sizes {
             _ if !op.stores() => 0,
             Some(sizes) => sizes.next_size_for_command(op.name()),
-            None => self.value_size,
+            None => default_size,
         };
         NextOp { op, keys, value_size }
     }
@@ -238,11 +268,6 @@ impl Workload {
         }
         if let Some(sizes) = &mut self.value_sizes {
             sizes.reset();
-        }
-        if let Some(verify) = &mut self.verify {
-            verify.due.clear();
-            verify.report = VerificationReport::default();
-            verify.stored = 0;
         }
     }
 }

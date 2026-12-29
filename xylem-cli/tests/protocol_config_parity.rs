@@ -1,13 +1,18 @@
 //! The CLI must send the same bytes as the shared constructors.
+use xylem_core::seed::{derive_seed, protocol_seed};
 use xylem_protocols::configs::*;
 use xylem_protocols::{HttpProtocol, Protocol, RedisProtocol};
 
 mod common;
 
 /// Capture complete requests from the real executable and reply without an
-/// external service. Both protocols are ordered, so one response releases the
-/// next request in the closed-loop profile.
-fn cli_requests(protocol: &str, config: serde_json::Value, cpu: usize) -> (String, Vec<Vec<u8>>) {
+/// external service. One outstanding request keeps each response ordered.
+fn cli_requests(
+    protocol: &str,
+    config: serde_json::Value,
+    cpu: usize,
+    scan: Option<&std::path::Path>,
+) -> (String, Vec<Vec<u8>>) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::process::Command;
@@ -74,6 +79,17 @@ fn cli_requests(protocol: &str, config: serde_json::Value, cpu: usize) -> (Strin
         }],
         "output": { "format": "json", "file": dir.path().join("result.json") }
     });
+    if let Some(path) = scan {
+        use serde_json::json;
+        profile_value["experiment"] =
+            json!({"name": "auto-seeded scan", "duration": "200ms", "warmup": "100ms"});
+        profile_value["traffic_groups"][0]["traffic_policy"] =
+            json!({"type": "fixed-rate", "rate": 500});
+        profile_value["scan"] = json!({"rates": [500, 1000, 500], "pause": "10ms"});
+        profile_value["stats"] = json!({"include_records": true, "bucket_duration": "20ms"});
+        profile_value["outcome"] = json!({"max_backlog_growth": 0.01});
+        profile_value["output"]["file"] = json!(path);
+    }
     fn omit_nulls(value: &mut serde_json::Value) {
         match value {
             serde_json::Value::Object(map) => {
@@ -117,7 +133,7 @@ fn real_cli_redis_requests_match_constructor_variable_sizes() {
 
     // Group 0's only worker has index 0 on either CPU. At least one CPU ID is nonzero.
     let cpus = common::cpus(2);
-    let capture = |cpu| cli_requests("redis", serde_json::to_value(&config).unwrap(), cpu).1;
+    let capture = |cpu| cli_requests("redis", serde_json::to_value(&config).unwrap(), cpu, None).1;
     let requests = capture(cpus[0]);
     let repinned = capture(cpus[1]);
     // Timed runs can differ in length. Both include the insert and at least two random SETs.
@@ -125,14 +141,60 @@ fn real_cli_redis_requests_match_constructor_variable_sizes() {
         assert_eq!(a, b, "Redis request {i} on CPUs {cpus:?}");
     }
 
-    let seed = xylem_core::seed::protocol_seed(42, 0, 0);
+    let seed = protocol_seed(42, 0, 0);
     let mut protocol = RedisProtocol::from_config(&config, Some(seed)).unwrap();
+    let measured = derive_seed(seed, "measurement");
+    protocol.prepare_measurement(&config, measured).unwrap();
+    let insert = protocol.next_request(0);
+    assert!(insert.metadata.is_warmup);
+    assert_eq!(requests[0], insert.data);
+    protocol.on_measurement_start();
+    let load = RedisConfig { insert_phase: None, ..config };
+    let mut expected = RedisProtocol::from_config(&load, Some(measured)).unwrap();
     let mut lengths = std::collections::HashSet::new();
-    for request in requests {
-        assert_eq!(request, protocol.next_request(0).data);
+    for request in &requests[1..] {
+        assert_eq!(*request, protocol.next_request(0).data);
+        assert_eq!(*request, expected.next_request(0).data);
         lengths.insert(request.len());
     }
     assert!(lengths.len() > 2);
+}
+
+#[test]
+fn real_cli_repeated_rate_uses_each_scan_ordinal_and_the_reported_seed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scan.json");
+    let config = serde_json::json!({
+        "keys": { "strategy": "random", "max": 1_000_000, "value_size": 8 }
+    });
+    let (_, requests) = cli_requests("redis", config.clone(), common::cpu(), Some(&path));
+    let config = serde_json::from_value(config).unwrap();
+    let mut master = None;
+    let mut end = 0;
+    for k in 0..3 {
+        let file = path.with_extension(format!("load-{:02}.json", k + 1));
+        let result: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let seed = result["experiment"]["seed"].as_u64().unwrap();
+        assert_eq!(*master.get_or_insert(seed), seed);
+        let protocol = protocol_seed(seed, 0, 0);
+        if k == 0 {
+            let mut warmup = RedisProtocol::from_config(&config, Some(protocol)).unwrap();
+            assert_eq!(requests[0], warmup.next_request(0).data);
+        }
+        let seed = derive_seed(protocol, &format!("measurement/scan/{k}"));
+        let mut expected = RedisProtocol::from_config(&config, Some(seed)).unwrap();
+        // The single connection counts every send, including the warm-up prefix.
+        let conn = &result["traffic_groups"][0]["connection_addrs"][0];
+        let sent = conn["requests_sent"].as_u64().unwrap() as usize;
+        let measured = result["global"]["requests"]["sent"].as_u64().unwrap() as usize;
+        assert!(measured > 0 && sent > measured);
+        end += sent;
+        for request in &requests[end - measured..end] {
+            assert_eq!(*request, expected.next_request(0).data, "scan ordinal {k}");
+        }
+    }
+    assert_eq!(requests.len(), end);
 }
 
 #[test]
@@ -146,7 +208,7 @@ fn real_cli_http_honors_body_size_and_host_fallback() {
             ..Default::default()
         };
         let (target, requests) =
-            cli_requests("http", serde_json::to_value(&config).unwrap(), common::cpu());
+            cli_requests("http", serde_json::to_value(&config).unwrap(), common::cpu(), None);
         config.host.get_or_insert(target);
         let mut protocol = HttpProtocol::from_config(&config, None).unwrap();
         for request in requests {

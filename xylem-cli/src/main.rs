@@ -220,6 +220,7 @@ type ScanWorker<'a> = (
     &'a [(usize, TrafficGroup)],
     &'a SamplingPolicy,
     Option<Duration>,
+    &'a config::ProtocolConfig,
 );
 type Next = (StartTicket, PolicyConfig, Option<u64>, Option<Duration>);
 enum Event {
@@ -441,12 +442,12 @@ fn worker_protocols(
     for (group_id, group) in groups {
         // Repeated entries add connections, all sharing the same protocol.
         if let std::collections::hash_map::Entry::Vacant(slot) = protocols.entry(*group_id) {
-            slot.insert(MultiProtocol::for_worker(
-                &config.protocol_configs[*group_id],
-                group,
-                thread_id,
-                config.experiment.seed,
-            )?);
+            let typed = &config.protocol_configs[*group_id];
+            let seed = config.experiment.seed;
+            let mut protocol = MultiProtocol::for_worker(typed, group, thread_id, seed)?;
+            let scan_load = config.scan.as_ref().map(|_| 0);
+            protocol.prepare_measurement(typed, group, thread_id, seed, scan_load)?;
+            slot.insert(protocol);
         }
     }
     Ok(protocols)
@@ -922,7 +923,9 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             .collect();
 
         let groups = groups_for_thread.as_slice();
-        let scan = reports.as_ref().map(|tx| (tx, groups, &global_sampling_policy, cap));
+        let scan = reports.as_ref().map(|tx| {
+            (tx, groups, &global_sampling_policy, cap, &config_for_worker.protocol_configs[0])
+        });
         let start = (start, prepared, worker_thread, expects_reply, scan);
 
         // Helper function to wire the request dumper, request timeouts, error
@@ -980,6 +983,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             worker.scanning = scan.is_some();
             let abort = ticket.run_abort();
             let mut cap = scan.and_then(|s| s.3);
+            let mut scan_load = 0;
             loop {
                 if let Some(duration) = cap {
                     let d = ticket.deadline();
@@ -1022,7 +1026,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 thread.nic_rx_drops = worker.nic_rx_drops_window().map(Into::into);
                 thread.window_run_ns = worker.window_schedstat().map(|s| s.run_ns);
                 thread.window_wait_ns = worker.window_schedstat().map(|s| s.wait_ns);
-                let Some((reports, groups, global, _)) = scan else {
+                let Some((reports, groups, global, _, protocol_config)) = scan else {
                     thread.close_linger_timeouts = worker.close_linger_timeouts();
                     return Ok(Some(((worker.into_stats(), (report, expects_reply)), thread)));
                 };
@@ -1044,14 +1048,26 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 reports
                     .send(Event::Done(Box::new(message)))
                     .map_err(|_| xylem_core::Error::Other("Scan controller stopped".into()))?;
-                let (gate, policy, seed, next_cap) = loop {
+                let (gate, policy, arrival_seed, next_cap) = loop {
                     match rx.try_recv() {
                         Ok(load) => break load,
                         Err(Empty) if !abort.is_set() => worker.poll_between_loads()?,
                         _ => return worker.finish_scan().map(|_| None),
                     }
                 };
-                worker.next_load(groups, &policy, seed)?;
+                worker.next_load(groups, &policy, arrival_seed)?;
+                // Scans have one group. Count loads even when the rate repeats.
+                scan_load += 1;
+                worker
+                    .protocol_mut(0)
+                    .context("Scan worker missing traffic group 0")?
+                    .prepare_measurement(
+                        protocol_config,
+                        &groups[0].1,
+                        thread_idx,
+                        experiment.seed,
+                        Some(scan_load),
+                    )?;
                 cap = next_cap;
                 ticket = gate;
             }
@@ -2238,6 +2254,61 @@ keys = {{ strategy = "random", max = 1000000, value_size = 8 }}
     }
 
     #[test]
+    fn measured_draws_follow_the_worker_independently_of_preload_and_warmup() {
+        use xylem_common::Protocol;
+
+        let draws = |threads: &[&[usize]], cpu, group, preload, warmup| {
+            let options = format!(
+                r#"
+operations = {{ strategy = "fixed", operation = "SET" }}
+random_data = true
+insert_phase = {{ key_count = {preload} }}
+"#
+            );
+            let (mut config, assignment) = seeded_profile("redis", threads, &options);
+            config.experiment.seed = Some(0);
+            let groups = assignment.get_groups_for_thread(cpu).unwrap();
+            let mut p = worker_protocols(&config, cpu, groups).unwrap().remove(&group).unwrap();
+            while p.preload_pending(0) {
+                assert!(p.next_request(0).metadata.is_warmup);
+            }
+            let mut last = 0;
+            for _ in 0..warmup {
+                last = p.next_request(0).request_id.1;
+            }
+            p.on_measurement_start();
+            let first = p.next_request(0);
+            assert_eq!(first.request_id, (0, last + 1));
+            first.data
+        };
+        let groups: &[&[usize]] = &[&[9, 9, 3], &[9, 3]];
+        let measured = draws(groups, 3, 0, 3, 4);
+        assert_eq!(measured, draws(groups, 3, 0, 3, 5));
+        assert_eq!(measured, draws(groups, 3, 0, 5, 4));
+        assert_eq!(measured, draws(&[&[0, 1]], 1, 0, 3, 4));
+        assert_ne!(measured, draws(groups, 9, 0, 3, 4));
+        assert_ne!(measured, draws(groups, 3, 1, 3, 4));
+    }
+
+    #[test]
+    fn measurement_preparation_rejects_mismatches_and_propagates_draw_errors() {
+        use config::ProtocolConfig;
+        use xylem_protocols::configs::{RedisConfig, RedisOperationsConfig};
+
+        let (config, assignment) = seeded_profile("redis", &[&[3]], "");
+        let group = &assignment.get_groups_for_thread(3).unwrap()[0].1;
+        let mut p =
+            MultiProtocol::for_worker(&config.protocol_configs[0], group, 3, Some(0)).unwrap();
+        let mut error = |cfg| p.prepare_measurement(&cfg, group, 3, Some(0), None).unwrap_err();
+        assert!(error(ProtocolConfig::Http(Default::default())).to_string().contains("mismatch"));
+        let invalid = RedisConfig {
+            operations: Some(RedisOperationsConfig::Fixed { operation: "INVALID".into() }),
+            ..Default::default()
+        };
+        assert!(error(ProtocolConfig::Redis(invalid)).to_string().contains("INVALID"));
+    }
+
+    #[test]
     fn protocol_rejects_a_worker_missing_from_the_group() {
         let (config, assignment) = seeded_profile("redis", &[&[9, 3]], "");
         let groups = assignment.get_groups_for_thread(9).unwrap();
@@ -2266,6 +2337,7 @@ keys = {{ strategy = "random", max = 1000000, value_size = 8 }}
             assert!(request.metadata.is_warmup);
             inserts.push(request.data);
         }
+        p.on_measurement_start();
         let request = p.next_request(0);
         assert!(!request.metadata.is_warmup && !request.metadata.is_setup);
         (inserts, request.data)
@@ -2282,7 +2354,6 @@ insert_phase = { key_count = 3 }
             assert_eq!(inserts.len(), 2 - worker);
             for threads in [&[9, 3][..], &[9, 9, 3], &[9, 3, 9]] {
                 let (repinned, next) = insert_requests(protocol, options, threads, cpu);
-                // An uneven share advances the same value RNG used during measurement.
                 assert_eq!(next, load, "first measurement SET on {cpu} in {threads:?}");
                 assert_eq!(repinned, inserts, "preload on {cpu} in {threads:?}");
             }

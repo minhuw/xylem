@@ -109,8 +109,8 @@ impl RedisProtocol {
             }
             RedisOp::MGet { count } => {
                 // After the last key they go on from 0
-                let end = match &self.key_gen {
-                    _ if self.command_selector.has_per_command_keys() => None,
+                let end = match &self.draws.active.key_gen {
+                    _ if self.has_per_command_keys() => None,
                     Some(
                         KeyGeneration::RoundRobin { max, .. }
                         | KeyGeneration::Random { max, .. }

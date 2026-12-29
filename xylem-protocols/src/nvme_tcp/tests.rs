@@ -547,6 +547,47 @@ fn a_mixed_workload_tags_each_command_with_the_operation_its_draw_picked() {
 }
 
 #[test]
+fn measured_io_is_independent_of_warmup_before_and_after_identify() {
+    for access in ["random", "sequential"] {
+        let config = config(serde_json::json!({
+            "access": access, "read_percent": 50, "block_size": 512
+        }));
+        let run = |warmup: usize| {
+            let mut harness = Harness::new(config.clone(), 8, FakeTarget::default(), 1);
+            let write_data = harness.protocol.write_data.clone();
+            [11, 12].map(|seed| {
+                // Only the first load still needs to identify the namespace.
+                harness.protocol.prepare_measurement(seed).unwrap();
+                harness.set_up().unwrap();
+                harness.round(warmup - 1).unwrap();
+                let pending = harness.send(11);
+                harness.protocol.on_measurement_start();
+                assert_eq!(harness.protocol.write_data, write_data);
+                assert_eq!(harness.deliver(11).unwrap(), [(pending.request_id, None)]);
+                (0..32)
+                    .map(|_| {
+                        let request = harness.send(11);
+                        assert_eq!(harness.deliver(11).unwrap(), [(request.request_id, None)]);
+                        let sqe = &request.data[pdu::COMMON_HEADER_LEN..];
+                        (sqe[0], u64_at(sqe, 40))
+                    })
+                    .unzip::<_, _, Vec<_>, Vec<_>>()
+            })
+        };
+        let loads = run(7);
+        assert_eq!(loads, run(8));
+        let [(ops_a, blocks_a), (ops_b, blocks_b)] = loads;
+        assert_ne!(ops_a, ops_b);
+        if access == "random" {
+            assert_ne!(blocks_a, blocks_b);
+        } else {
+            assert_eq!(blocks_a[0], 0);
+            assert_eq!(blocks_a, blocks_b);
+        }
+    }
+}
+
+#[test]
 fn large_writes_answer_r2ts_with_h2c_data_within_maxh2cdata() {
     let config = config(serde_json::json!({ "block_size": 65536, "read_percent": 0 }));
     let mut harness = Harness::new(config, 2, FakeTarget::default(), 1);

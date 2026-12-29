@@ -46,7 +46,7 @@ mod tests;
 
 pub use config::{ClickHouseConfig, ClickHouseQueryConfig, ClickHouseSettingValue};
 
-use crate::workload::{CommandSelector, WeightedCommandSelector};
+use crate::workload::{CommandSelector, Draws, WeightedCommandSelector};
 use anyhow::{anyhow, bail, ensure, Result};
 use column::{Skipper, Types};
 use wire::{server, take, Exception, Reader, ServerHello, MAX_STEP};
@@ -117,7 +117,7 @@ pub struct ClickHouseProtocol {
     settings: Vec<(String, String)>,
     /// The Query packets of `queries` at a revision
     encoded: Option<(u64, Vec<Vec<u8>>)>,
-    mix: Option<WeightedCommandSelector<usize>>,
+    mix: Option<Draws<WeightedCommandSelector<usize>>>,
     conns: FastHashMap<usize, Conn>,
     types: Types,
     /// The decimal text of each error code seen, which error replies name
@@ -129,14 +129,9 @@ impl ClickHouseProtocol {
         config.validate()?;
         let password = config.resolve_password()?;
         let weighted = config.weighted_queries()?;
-        let mix = if weighted.len() > 1 {
-            let indices = weighted.iter().enumerate().map(|(i, (_, weight))| (i, *weight));
-            Some(WeightedCommandSelector::with_seed(
-                indices.collect(),
-                seed.map(|seed| derive_seed(seed, MIX_COMPONENT)),
-            )?)
-        } else {
-            None
+        let mix = match config.queries.as_deref() {
+            Some(queries) if queries.len() > 1 => Some(Draws::new(query_mix(queries, seed)?)),
+            _ => None,
         };
         Ok(Self {
             hello: wire::hello(&config.database, &config.user, &password),
@@ -154,6 +149,16 @@ impl ClickHouseProtocol {
         })
     }
 
+    /// Prepare this load's query mix before warmup, using the original configuration.
+    pub fn prepare_measurement(&mut self, config: &ClickHouseConfig, seed: u64) -> Result<()> {
+        if let Some(mix) = &mut self.mix {
+            let queries = config.queries.as_deref().unwrap_or_default();
+            ensure!(queries.len() == self.queries.len(), "ClickHouse query count changed");
+            mix.prepare(query_mix(queries, Some(seed))?);
+        }
+        Ok(())
+    }
+
     /// The Query packet of query `index` at `revision`
     fn query_packet(&mut self, revision: u64, index: usize) -> Vec<u8> {
         if self.encoded.as_ref().is_none_or(|(at, _)| *at != revision) {
@@ -166,6 +171,18 @@ impl ClickHouseProtocol {
         }
         self.encoded.as_ref().expect("encoded above").1[index].clone()
     }
+}
+
+/// Draw indices into the existing query packets using only the weights.
+fn query_mix(
+    queries: &[ClickHouseQueryConfig],
+    seed: Option<u64>,
+) -> Result<WeightedCommandSelector<usize>> {
+    let indices = queries.iter().enumerate().map(|(i, query)| (i, query.weight));
+    WeightedCommandSelector::with_seed(
+        indices.collect(),
+        seed.map(|seed| derive_seed(seed, MIX_COMPONENT)),
+    )
 }
 
 /// The error reply kind of error `code`: its decimal text, made once per
@@ -276,7 +293,7 @@ impl Protocol for ClickHouseProtocol {
         conn.next_request += 1;
         conn.in_flight = Some(number);
         let index = match &mut self.mix {
-            Some(mix) => mix.next_command(),
+            Some(mix) => mix.active.next_command(),
             None => 0,
         };
         Request::measurement(self.query_packet(revision, index), (conn_id, number))
@@ -380,9 +397,15 @@ impl Protocol for ClickHouseProtocol {
         "clickhouse"
     }
 
+    fn on_measurement_start(&mut self) {
+        if let Some(mix) = &mut self.mix {
+            mix.start();
+        }
+    }
+
     fn reset(&mut self) {
         if let Some(mix) = &mut self.mix {
-            mix.reset();
+            mix.active.reset();
         }
     }
 }

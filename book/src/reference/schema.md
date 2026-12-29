@@ -42,22 +42,12 @@ seed = 42
 - `seed` (integer, optional) sets the master seed. Xylem draws one if omitted.
   The log, `experiment.seed` in the results and `seed` in a
   [failure report](../guide/thresholds.md#failed-runs) record it either way.
-  Each traffic group numbers distinct workers from zero in order of first
-  appearance in `threads`. For seeded protocols such as Redis, Xylem derives
-  a seed from `experiment.seed`, the group index and that worker index.
-  `insert_phase` uses the same worker index to divide the keys. Repeated
-  entries share one protocol. When repinning, preserve group order, worker
-  order and the pattern of repeats, as in `[9, 3, 9]` → `[0, 1, 0]`.
-  With the same seed and sequence of protocol calls, each worker repeats
-  its draws. Warm-up and earlier scan loads advance the sequence. Scheduling
-  can change which connection gets each draw. Older versions derived protocol
-  seeds from CPU IDs or reused the master seed, and split inserts by ascending
-  CPU ID. Replaying those runs can change both draws and insert ownership.
-  `stream` uses its own `protocol_config.seed` for payloads. Xylem seeds
-  `poisson` arrivals by connection position in the group or, with group
-  dispatch, by position in `threads`, counting repeats. In a scan, each load
-  gets its own arrival seed, including the first. Random latency sampling
-  is independent of `experiment.seed`.
+  Each measurement has its own [request sequence](#request-sequences) per
+  worker in each group. Xylem seeds `poisson` arrivals separately, by
+  connection position in the group or, with group dispatch, by position in
+  `threads`, counting repeats. In a scan, each load gets its own arrival
+  seed, including the first. Random latency sampling is independent of
+  `experiment.seed`.
 - `warmup` (string, default `"0s"`): how long to send load before the
   measurement window starts. Its requests are excluded from every statistic,
   except that the counts of the optional response verification (`http`,
@@ -97,6 +87,43 @@ seed = 42
 - `numa_membind` (boolean, default `true`): bind each worker thread's memory
   to the NUMA node of the CPU it is pinned to; see
   [NUMA memory binding](#numa-memory-binding).
+
+### Request sequences
+
+Each traffic group numbers distinct workers from zero in order of first
+appearance in `threads`. Repeated entries share one protocol. `insert_phase`
+uses the same worker index to divide the keys. When repinning, preserve group
+order, worker order and the pattern of repeats, as in `[9, 3, 9]` → `[0, 1, 0]`.
+
+The CLI derives `protocol_seed` from `experiment.seed`, the group index and
+that worker index. Preload and warm-up use this seed. Before each load's
+warm-up, Xylem prepares a separate sequence for new requests and starts
+using it only when measurement begins. Neither warm-up nor an earlier
+measurement advances it.
+
+- A run without a scan uses `derive_seed(protocol_seed, "measurement")`.
+- A [scan](#scan) uses `derive_seed(protocol_seed, "measurement/scan/{k}")`,
+  where `k` is 0 for the first load, 1 for the second and so on.
+
+Weighted choices, random keys and blocks, value sizes and random `SET` data
+come from this new sequence. Workers restart sequential and round-robin
+access at the first configured key or block. A worker cycling through
+[gRPC request bodies](../guide/protocols/grpc.md) starts each measurement
+with the first message in `messages_file`.
+
+For the same seed, profile, load position and sequence of protocol calls,
+each worker repeats its choices for new requests. Timing, request counts,
+connection assignments and IDs on the wire can differ.
+
+Starting measurement leaves `xylem-echo` and other protocol IDs, verification,
+queued and pending requests and partial writes intact. It does not clear
+server data or caches. `stream` continues its byte pattern from the current
+offset using `protocol_config.seed`.
+
+Older versions used one sequence across warm-up, measurement and scan loads.
+Some derived protocol seeds from CPU IDs or reused the master seed, and split
+inserts by ascending CPU ID. Replaying those runs can change both draws and
+insert ownership.
 
 ### Busy polling
 
@@ -464,8 +491,9 @@ seed of its own, derived from `experiment.seed`, so with a seed the intended
 send times after the ramp are those of the same profile without `warmup_ramp`,
 arrival for arrival; without one, they have the same distribution. A connection
 that sets up again after a reconnect (`max_requests_per_connection`) restarts
-its schedule and is the exception. Keys, sizes and operations are drawn per
-request sent, so an arrival may carry another request than without the ramp.
+its schedule and is the exception. The ramp does not advance a worker's
+[request sequence](#request-sequences) for measurement. Scheduling can still
+pair an arrival with a different request.
 
 Under group dispatch, the ramp applies to each `threads` entry's schedule.
 The results keep the full rate in the group's `policy` and record

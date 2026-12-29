@@ -19,30 +19,50 @@ mod setup;
 pub use command::RedisOp;
 pub use setup::ConnectionSetup;
 
-use crate::workload::InsertPhaseState;
+use crate::workload::{Draws, InsertPhaseState, KeyGeneration, ValueSizeGenerator};
 use crate::{ErrorReply, Parsed, Protocol};
 use anyhow::{anyhow, Result};
 use command_selector::CommandSelector;
 use resp::ReplyKind;
 use setup::{SetupState, SetupTracker};
 
-pub struct RedisProtocol {
+struct RedisDraws {
     command_selector: Box<dyn CommandSelector<RedisOp>>,
+    key_gen: Option<KeyGeneration>,
+    value_sizes: Option<Box<dyn ValueSizeGenerator>>,
+    /// Present when values contain random data instead of repeated 'x'.
+    rng: Option<rand::rngs::SmallRng>,
+}
+
+impl RedisDraws {
+    fn new(
+        command_selector: Box<dyn CommandSelector<RedisOp>>,
+        key_gen: Option<KeyGeneration>,
+        random_data: bool,
+        seed: Option<u64>,
+    ) -> Self {
+        use rand::SeedableRng;
+        let rng = random_data
+            .then(|| rand::rngs::SmallRng::seed_from_u64(seed.unwrap_or_else(rand::random)));
+        Self {
+            command_selector,
+            key_gen,
+            value_sizes: None,
+            rng,
+        }
+    }
+}
+
+pub struct RedisProtocol {
+    draws: Draws<RedisDraws>,
     /// Per-connection sequence numbers for send
     conn_send_seq: std::collections::HashMap<usize, u64>,
     /// Per-connection sequence numbers for receive
     conn_recv_seq: std::collections::HashMap<usize, u64>,
-    /// Key generator for next_request() - None means use command_selector's per-command keys
-    key_gen: Option<crate::workload::KeyGeneration>,
     /// Value size for next_request()
     value_size: usize,
-    value_sizes: Option<Box<dyn crate::workload::ValueSizeGenerator>>,
     /// Key prefix for generated keys (default: "key:")
     key_prefix: String,
-    /// Whether to use random data for values instead of repeated 'x'
-    random_data: bool,
-    /// RNG for random data generation (only used when random_data is true)
-    rng: Option<rand::rngs::SmallRng>,
     /// Insert phase state (None = no insert phase, go straight to measurement)
     pub insert_phase: Option<InsertPhaseState<usize>>,
     /// Commands every connection sends before any other request (boxed,
@@ -57,53 +77,30 @@ pub struct RedisProtocol {
 impl RedisProtocol {
     /// Create a new Redis protocol with a command selector
     pub fn new(command_selector: Box<dyn CommandSelector<RedisOp>>) -> Self {
-        Self {
-            command_selector,
-            conn_send_seq: std::collections::HashMap::new(),
-            conn_recv_seq: std::collections::HashMap::new(),
-            key_gen: None,
-            value_size: 64,
-            value_sizes: None,
-            key_prefix: "key:".to_string(),
-            random_data: false,
-            rng: None,
-            insert_phase: None,
-            setup: Box::default(),
-            conn_setup: Box::default(),
-            push_messages: 0,
-        }
+        let draws = RedisDraws::new(command_selector, None, false, None);
+        Self::with_draws(draws, 64, "key:".to_string())
     }
 
     /// Create with embedded workload generator and custom options
     pub fn with_workload_and_options(
         command_selector: Box<dyn CommandSelector<RedisOp>>,
-        key_gen: crate::workload::KeyGeneration,
+        key_gen: KeyGeneration,
         value_size: usize,
         key_prefix: String,
         random_data: bool,
         seed: Option<u64>,
     ) -> Self {
-        use rand::SeedableRng;
+        let draws = RedisDraws::new(command_selector, Some(key_gen), random_data, seed);
+        Self::with_draws(draws, value_size, key_prefix)
+    }
 
-        let rng = if random_data {
-            Some(match seed {
-                Some(s) => rand::rngs::SmallRng::seed_from_u64(s),
-                None => rand::rngs::SmallRng::seed_from_u64(rand::random()),
-            })
-        } else {
-            None
-        };
-
+    fn with_draws(draws: RedisDraws, value_size: usize, key_prefix: String) -> Self {
         Self {
-            command_selector,
+            draws: Draws::new(draws),
             conn_send_seq: std::collections::HashMap::new(),
             conn_recv_seq: std::collections::HashMap::new(),
-            key_gen: Some(key_gen),
             value_size,
-            value_sizes: None,
             key_prefix,
-            random_data,
-            rng,
             insert_phase: None,
             setup: Box::default(),
             conn_setup: Box::default(),
@@ -112,16 +109,15 @@ impl RedisProtocol {
     }
 
     /// Use a variable or per-command value size distribution for measurement requests.
-    pub fn with_value_size_generator(
-        mut self,
-        generator: Box<dyn crate::workload::ValueSizeGenerator>,
-    ) -> Self {
-        self.value_sizes = Some(generator);
+    pub fn with_value_size_generator(mut self, generator: Box<dyn ValueSizeGenerator>) -> Self {
+        self.draws.active.value_sizes = Some(generator);
         self
     }
 
     fn size_for_operation(&mut self, operation: &RedisOp, fallback: usize) -> usize {
-        self.value_sizes
+        self.draws
+            .active
+            .value_sizes
             .as_mut()
             .map(|sizes| sizes.next_size_for_command(operation.name()))
             .unwrap_or(fallback)
@@ -129,8 +125,10 @@ impl RedisProtocol {
 
     /// Set up insert phase for data population before measurement
     pub fn with_insert_phase(mut self, key_count: u64, value_size: usize) -> Self {
-        self.insert_phase =
-            Some(InsertPhaseState::range(key_count, value_size).with_keys(self.key_gen.as_ref()));
+        self.insert_phase = Some(
+            InsertPhaseState::range(key_count, value_size)
+                .with_keys(self.draws.active.key_gen.as_ref()),
+        );
         self
     }
 
@@ -198,20 +196,10 @@ impl RedisProtocol {
 
     /// Generate value data of the specified size
     fn generate_value(&mut self, size: usize) -> String {
-        if self.random_data {
-            if let Some(ref mut rng) = self.rng {
-                use rand::Rng;
-                // Generate printable ASCII characters (33-126) for safe RESP encoding
-                (0..size)
-                    .map(|_| {
-                        let c: u8 = rng.random_range(33..127);
-                        c as char
-                    })
-                    .collect()
-            } else {
-                // Fallback to 'x' if RNG not available
-                "x".repeat(size)
-            }
+        if let Some(rng) = &mut self.draws.active.rng {
+            use rand::Rng;
+            // Generate printable ASCII characters (33-126) for safe RESP encoding
+            (0..size).map(|_| rng.random_range(33u8..127u8) as char).collect()
         } else {
             "x".repeat(size)
         }
@@ -221,7 +209,7 @@ impl RedisProtocol {
 impl RedisProtocol {
     /// Check if protocol has per-command key generation enabled
     pub fn has_per_command_keys(&self) -> bool {
-        self.command_selector.has_per_command_keys()
+        self.draws.active.command_selector.has_per_command_keys()
     }
 
     /// Generate request using per-command key generation
@@ -236,11 +224,11 @@ impl RedisProtocol {
         let id = (conn_id, seq);
 
         // Select command first
-        let operation = self.command_selector.next_command();
+        let selector = &mut self.draws.active.command_selector;
+        let operation = selector.next_command();
 
         // Generate key for this specific command
-        let key = self
-            .command_selector
+        let key = selector
             .generate_key_for_command(&operation)
             .expect("Per-command key generation should be available");
 
@@ -260,7 +248,7 @@ impl RedisProtocol {
         let id = (conn_id, seq);
 
         // Select which command to execute
-        let operation = self.command_selector.next_command();
+        let operation = self.draws.active.command_selector.next_command();
 
         let value_size = self.size_for_operation(&operation, value_size);
         let request_data = self.format_command(&operation, key, value_size);
@@ -306,11 +294,11 @@ impl Protocol for RedisProtocol {
         }
 
         // Phase 2: Normal measurement phase
-        let request = if self.command_selector.has_per_command_keys() {
+        let request = if self.has_per_command_keys() {
             self.generate_request_with_command_keys(conn_id, self.value_size)
         } else {
             // Use embedded key generator or default to 0
-            let key = self.key_gen.as_mut().map(|g| g.next_key()).unwrap_or(0);
+            let key = self.draws.active.key_gen.as_mut().map(|g| g.next_key()).unwrap_or(0);
             self.generate_request_with_key(conn_id, key, self.value_size)
         };
         request
@@ -367,6 +355,10 @@ impl Protocol for RedisProtocol {
         self.insert_phase.as_ref().is_some_and(|insert| !insert.is_complete())
     }
 
+    fn on_measurement_start(&mut self) {
+        self.draws.start();
+    }
+
     fn name(&self) -> &'static str {
         "redis"
     }
@@ -376,11 +368,12 @@ impl Protocol for RedisProtocol {
         self.conn_recv_seq.clear();
         self.conn_setup.clear();
         self.push_messages = 0;
-        self.command_selector.reset();
-        if let Some(sizes) = &mut self.value_sizes {
+        let draws = &mut self.draws.active;
+        draws.command_selector.reset();
+        if let Some(sizes) = &mut draws.value_sizes {
             sizes.reset();
         }
-        if let Some(ref mut key_gen) = self.key_gen {
+        if let Some(ref mut key_gen) = draws.key_gen {
             key_gen.reset();
         }
         // Reset insert phase to allow re-running warmup

@@ -78,6 +78,15 @@ pub fn protocol_seed(master_seed: u64, group: usize, worker: usize) -> u64 {
     derive_seed(master_seed, &format!("{}/{group}/{worker}", components::PROTOCOL))
 }
 
+/// Seed for measured requests on one worker, derived from [`protocol_seed`].
+/// Scans number loads from zero, including repeated rates.
+pub fn measurement_seed(protocol_seed: u64, scan_load: Option<usize>) -> u64 {
+    match scan_load {
+        None => derive_seed(protocol_seed, components::MEASUREMENT),
+        Some(k) => derive_seed(protocol_seed, &format!("{}/scan/{k}", components::MEASUREMENT)),
+    }
+}
+
 /// Seed of the Poisson arrivals of connection `connection` of traffic group
 /// `group`, numbered across the group's threads
 pub fn poisson_seed(master_seed: u64, group: usize, connection: usize) -> u64 {
@@ -116,6 +125,8 @@ pub mod components {
     pub const POISSON_WARMUP_RAMP: &str = "poisson_warmup_ramp";
     /// Seed component for a traffic group's protocol on one worker
     pub const PROTOCOL: &str = "protocol";
+    /// Seed component for the measured requests of a worker's protocol
+    pub const MEASUREMENT: &str = "measurement";
 }
 
 #[cfg(test)]
@@ -194,6 +205,20 @@ mod tests {
         assert_eq!(protocol_seed(42, 0, 1), protocol_seed(42, 0, 1));
         assert_ne!(protocol_seed(42, 0, 1), protocol_seed(43, 0, 1));
         assert_eq!(poisson_seed(42, 1, 0), derive_seed(42, "poisson_policy/1/0"));
+    }
+
+    #[test]
+    fn measurement_draws_use_the_protocol_seed_and_scan_ordinal() {
+        let protocol = protocol_seed(0, 1, 2);
+        let ordinary = measurement_seed(protocol, None);
+        assert_eq!(ordinary, derive_seed(protocol, "measurement"));
+        assert_ne!(ordinary, protocol);
+        for k in [0, 1, 12] {
+            let measured = measurement_seed(protocol, Some(k));
+            assert_eq!(measured, derive_seed(protocol, &format!("measurement/scan/{k}")));
+            assert_ne!(measured, ordinary);
+            assert_ne!(measured, derive_seed(0, &format!("scan/{k}")));
+        }
     }
 
     #[test]

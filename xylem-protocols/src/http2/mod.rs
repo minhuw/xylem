@@ -55,6 +55,7 @@ mod request;
 pub use config::{GrpcConfig, Http2Config};
 
 use crate::http::STATUS_DIGITS;
+use crate::workload::Draws;
 use anyhow::{anyhow, bail, ensure, Result};
 use frame::FrameHeader;
 use std::collections::VecDeque;
@@ -166,7 +167,7 @@ pub struct Http2Protocol {
     headers: Vec<u8>,
     /// Request bodies, sent in turn; one empty body for a request without
     bodies: Vec<Vec<u8>>,
-    next_body: usize,
+    next_body: Draws<usize>,
     stream_window: u32,
     connection_window: u32,
     connections: FastHashMap<usize, Connection>,
@@ -200,10 +201,17 @@ impl Http2Protocol {
             exchange,
             headers,
             bodies,
-            next_body: 0,
+            next_body: Draws::new(0),
             stream_window: STREAM_WINDOW,
             connection_window: CONNECTION_WINDOW,
             connections: FastHashMap::default(),
+        }
+    }
+
+    /// Prepare to start the next measurement with the first request body.
+    pub fn prepare_measurement(&mut self) {
+        if self.bodies.len() > 1 {
+            self.next_body.prepare(0);
         }
     }
 
@@ -637,13 +645,17 @@ fn release_blocked(conn: &mut Connection, bodies: &[Vec<u8>]) {
 impl Protocol for Http2Protocol {
     type RequestId = Http2RequestId;
 
+    fn on_measurement_start(&mut self) {
+        self.next_body.start();
+    }
+
     fn next_request(&mut self, conn_id: usize) -> Request<Http2RequestId> {
         if !self.connections.contains_key(&conn_id) {
             self.connections.insert(conn_id, Connection::new(self.connection_window));
             return Request::setup(self.preface(), (conn_id, 0));
         }
-        let body = self.next_body;
-        self.next_body = (body + 1) % self.bodies.len();
+        let body = self.next_body.active;
+        self.next_body.active = (body + 1) % self.bodies.len();
         let body_bytes = &self.bodies[body];
         let conn = self.connections.get_mut(&conn_id).expect("checked above");
         debug_assert!(conn.phase == Phase::Open, "can_send waits for the server's SETTINGS");
@@ -742,7 +754,7 @@ impl Protocol for Http2Protocol {
     }
 
     fn reset(&mut self) {
-        self.next_body = 0;
+        self.next_body.active = 0;
     }
 }
 

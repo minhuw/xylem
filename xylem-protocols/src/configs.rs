@@ -462,10 +462,17 @@ impl ValueSizeConfig {
                 Ok(Box::new(WeightedSize::with_seed(size_weights(sizes), seed)?))
             }
             Self::PerCommand { commands, default } => {
+                // Keep the diagnostic stable even if several command names collide.
+                let mut entries: Vec<_> = commands.iter().collect();
+                entries.sort_unstable_by_key(|&(cmd, _)| cmd);
                 let mut command_generators = std::collections::HashMap::new();
-                for (cmd, cfg) in commands {
-                    let gen = cfg.to_generator(master_seed)?;
-                    command_generators.insert(cmd.clone(), gen);
+                for (cmd, cfg) in entries {
+                    let cmd = cmd.to_ascii_uppercase();
+                    anyhow::ensure!(
+                        !command_generators.contains_key(&cmd),
+                        "duplicate command {cmd} in value_size.commands"
+                    );
+                    command_generators.insert(cmd, cfg.to_generator(master_seed)?);
                 }
                 let default_gen = default.to_generator(master_seed)?;
                 Ok(Box::new(PerCommandSize::new(command_generators, default_gen)))
@@ -1304,6 +1311,27 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "strategy": "weighted", "sizes": [] }))
                 .unwrap();
         assert!(empty.to_generator(None).is_err());
+    }
+
+    #[test]
+    fn per_command_sizes_require_unique_names_ignoring_ascii_case() {
+        let sizes = |other: &str| ValueSizeConfig::PerCommand {
+            commands: [
+                ("set".into(), CommandValueSizeConfig::Fixed { size: 8 }),
+                (other.into(), CommandValueSizeConfig::Fixed { size: 64 }),
+            ]
+            .into(),
+            default: Box::new(ValueSizeConfig::Fixed { size: 4 }),
+        };
+        let Err(error) = sizes("SET").to_generator(Some(1)) else {
+            panic!("accepted both set and SET");
+        };
+        assert_eq!(error.to_string(), "duplicate command SET in value_size.commands");
+
+        let mut generator = sizes("AdD").to_generator(Some(1)).unwrap();
+        assert_eq!(generator.next_size_for_command("SeT"), 8);
+        assert_eq!(generator.next_size_for_command("ADD"), 64);
+        assert_eq!(generator.next_size_for_command("replace"), 4);
     }
 
     /// Redis SETs take their value sizes from the weighted list
