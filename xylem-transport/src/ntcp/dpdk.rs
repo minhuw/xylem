@@ -164,10 +164,11 @@ struct PortMemory {
     rings: u64,
 }
 
-/// TX chunks ntcp's DPDK queue recycles (ntcp-io-dpdk's CHUNK_RECYCLER_CAP):
-/// 4 MiB of written data in flight per queue. Writes beyond it take more
-/// chunks as they need them; a chunk refused shortens the write, which then
-/// waits like a write to a full socket
+/// Per-queue allowance for recycled 64 KiB TX chunks
+/// (`CHUNK_RECYCLER_CAP`). With zero-copy TX, ntcp takes more from EAL as
+/// needed. If EAL runs short, ntcp can use 64 KiB chunks from the ordinary
+/// heap under the same buffer budget. Without zero-copy TX, all chunks come
+/// from the ordinary heap. The driver copies heap data into mbufs on send.
 const TX_CHUNKS: u64 = 64;
 
 /// One TX chunk: 64 KiB of data, the chunk's header line and rte_malloc's

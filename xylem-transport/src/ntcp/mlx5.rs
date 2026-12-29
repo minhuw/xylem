@@ -24,8 +24,10 @@
 //! (9024 at MTU 9000), and ntcp's 2048 at least. A queue holds received
 //! buffers by reference, up to its frame budget, which `create_group` logs.
 //!
-//! Each queue keeps [`TX_CHUNKS`] TX chunks of 64 KiB, 4 MiB of written data
-//! in flight, as the DPDK backend's queues recycle.
+//! All connections on a queue share one 4 MiB pool of [`TX_CHUNKS`]
+//! registered TX chunks of 64 KiB each. When registered chunks run short,
+//! ntcp can use 64 KiB heap chunks under the same buffer budget. Writes
+//! can still wait for memory, and sends can wait for space to copy.
 //!
 //! At a counter snapshot, queue zero reads the netdev's vport TX packets,
 //! the ethtool counters the DPDK backend reads for an mlx5 port
@@ -67,9 +69,9 @@ const FRAME_OVERHEAD: u32 = 18;
 /// RX buffer sizes are whole multiples of this (`PortConfig::validate`)
 const RX_BUF_ALIGN: u32 = 64;
 
-/// TX chunks of each queue, 64 KiB each: 4 MiB of written data in flight,
-/// the DPDK backend's chunk recycler (`dpdk.rs`, `TX_CHUNKS`). A write that
-/// finds them all in flight waits like a write to a full socket
+/// Registered TX chunks per queue. The queue's single allocator stops
+/// giving writers new slots when 16 or fewer are free, so writers can
+/// hold at most 48. The driver can copy heap data into any free slot.
 pub const TX_CHUNKS: usize = 64;
 
 /// Bytes of one TX chunk, ntcp's default
