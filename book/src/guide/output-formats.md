@@ -20,7 +20,15 @@ required even for `human`. All formats also print a human-readable summary.
 
 ## Run outcome
 
-With [`[outcome]`](./thresholds.md#run-outcome), the console and JSON include one result for the run. For example, `"outcome": {"name":"over","reason":"backlog growth, lower end","observed":0.012,"limit":0.01,"backlog_growth":[{"group":0,"growth":0.015,"low":0.012,"high":0.018}]}`. Figures are counts or ratios, with `null` for unavailable or inapplicable values. `backlog_growth` gives the growth and its 95% interval for every open-loop group where it was measured, whatever the outcome.
+With [`[outcome]`](./thresholds.md#run-outcome), the console, JSON and HTML
+include one result for the run. The HTML report shows it under **Run Outcome**.
+Without `[outcome]`, that section reads `No outcome recorded.`
+
+In JSON, the result can look like `"outcome": {"name":"over","reason":"backlog growth, lower end","observed":0.012,"limit":0.01,"backlog_growth":[{"group":0,"growth":0.015,"low":0.012,"high":0.018}]}`.
+Figures are counts or ratios, with `null` for unavailable or inapplicable
+values. `backlog_growth` gives the growth and its 95% interval for every
+open-loop group where it was measured, whatever the outcome. The HTML report
+shows the growth and its interval as percentages of the offered rate.
 
 ## Run phases
 
@@ -102,15 +110,19 @@ a `ntcp_counters` line with the fast path's exits and RX and TX fallbacks.
 
 ## Throughput and the measured window
 
-`experiment.duration_secs` is the configured duration. Throughput
-(`throughput_rps`, `throughput_mbps`) is computed over
-`experiment.measured_duration_secs`: from the first measured request, after
-connection setup and any protocol warmup (such as the Masstree insert phase),
-to the end of the measurement phase. `total_requests` counts the requests
-completed inside that window, error replies included, which is what
-throughput divides; requests
-completed during the drain are excluded from it and from the bytes behind
-`throughput_mbps`. Their latencies are recorded in the window's last time
+The HTML report labels `experiment.measured_duration_secs` **Measured duration**
+and `experiment.duration_secs` **Reported duration**. The reported duration is
+the configured duration in seconds. If a byte-limited `stream` run omits
+`experiment.duration`, Xylem uses the measured duration for `duration_secs`.
+The report shows `n/a` for either duration if it is zero, negative or non-finite.
+
+Throughput (`throughput_rps`, `throughput_mbps`) uses the measured duration,
+from the first measured request, after connection setup and any protocol warmup
+(such as the Masstree insert phase), to the end of the measurement phase.
+`total_requests` counts the requests completed inside that window, error replies
+included. Xylem divides this count by the measured duration for `throughput_rps`.
+Requests completed during the drain are excluded from the count and from the bytes
+behind `throughput_mbps`. Their latencies are recorded in the window's last time
 bucket. With `stats.include_records = true`, every record's rate divides by
 the part of its time bucket inside the measured window, so the first and last
 buckets are not understated. All threads' time buckets count from the
@@ -343,9 +355,20 @@ group's `tx_mbps` and `rx_mbps` already tell them apart.
 
 `global.operations` holds every group's operations together, latencies under
 the global sampling policy, when every group whose protocol declares
-operations declares the same ones; otherwise it is empty. The console prints
-one row per operation under each latency summary; the HTML report does not
-show them.
+operations declares the same ones. Otherwise it is empty. The console prints
+one row per operation under each latency summary.
+
+The HTML report shows global and per-group **Operations** tables for nonempty
+operation lists. **Completed (including drain)** counts requests completed
+in the measurement window or the drain (`completed`). **In window** counts
+only those completed in the window (`total_requests`). **Req/s** gives
+their rate over that window (`throughput_rps`).
+
+**Samples** shows `latency.sample_count`, the number of recorded latencies
+of successful responses, including those received during the drain. **Mean**
+and **Max** use all these samples. **Percentile samples** shows
+`latency.percentile_sample_count`, the number of observations used for
+p50, p99 and p99.9.
 
 ## Send lag
 

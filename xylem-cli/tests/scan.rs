@@ -528,18 +528,22 @@ fn search_measures_a_paced_echo_server() {
         } else if entry["role"] == "search" {
             assert!(t <= 0.24);
         }
-        if entry["role"] == "search" || entry["outcome"] == "over" {
-            assert_eq!(entry["accuracy_reached"], false);
+        let last = entry["decisions"].as_array().unwrap().last().unwrap();
+        let live_over = last["text"].as_str().unwrap().starts_with("Backlog growth above limit.");
+        if entry["role"] == "search"
+            || entry["role"] == "confirm" && entry["share"].is_null()
+            || live_over
+            || entry["outcome"] != "good"
+        {
+            assert_eq!(entry["accuracy_reached"], false, "{entry}");
         }
 
         // A short window can mask a full pipeline in the finished outcome.
         let outcome = &result["outcome"];
         let invalid = outcome["name"] == "invalid";
         let capped = result["worker_threads"][0]["cap_blocked_sends"].as_u64().unwrap() > 0;
-        let last = entry["decisions"].as_array().unwrap().last().unwrap();
-        let over = capped
-            || matches!(outcome["name"].as_str().unwrap(), "over" | "failed")
-            || last["text"].as_str().unwrap().starts_with("Backlog growth above limit.");
+        let finished_over = matches!(outcome["name"].as_str().unwrap(), "over" | "failed");
+        let over = capped || finished_over || live_over;
         if outcome["reason"] == "unblocked late sends" {
             assert_eq!(i + 1, loads.len(), "{index}");
             assert!(!over, "{entry}");

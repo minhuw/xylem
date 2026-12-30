@@ -474,4 +474,7 @@ Thresholds:
   ok    throughput: > 1900 (observed 2000.01)
 ```
 
-The HTML report shows them in a Verdict section above the statistics.
+The HTML report shows the checks under **Checks Verdict**, below **Run Outcome**.
+The verdict is independent of the run outcome. The checks can pass even when
+the outcome is `over`. The report highlights `PASS` in green only when the
+outcome is `good` or no outcome was recorded.

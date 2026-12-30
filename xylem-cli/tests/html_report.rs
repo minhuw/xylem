@@ -3,9 +3,12 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use xylem_cli::output::{
-    html::generate_html_report, DetailedExperimentResults, GroupStats, TrafficGroupResults,
+    html::generate_html_report, BacklogGrowth, DetailedExperimentResults, GroupStats, LatencyStats,
+    OperationResults, Outcome, TrafficGroupResults, VerificationMismatchStats, VerificationStats,
 };
+use xylem_cli::thresholds::{ThresholdResult, ValidityCheck, ValidityResult, Verdict};
 use xylem_core::stats::{SamplingPolicy, TupleStatsCollector};
+use xylem_core::threading::LostConnections;
 
 fn assert_cell(section: &str, label: &str, expected: &str) {
     let label = format!("<td>{label}</td>");
@@ -22,9 +25,7 @@ fn assert_cell(section: &str, label: &str, expected: &str) {
     assert_eq!(value, expected, "{label}");
 }
 
-#[test]
-fn html_report_preserves_data_and_escapes_profile_text() {
-    let text = "O'Reilly \\\" <b>& </script><script>throw 'injected'</script>\u{2028}\u{2029}";
+fn results_with_group(text: &str) -> DetailedExperimentResults {
     let stats = TupleStatsCollector::new(SamplingPolicy::Unlimited, Duration::from_secs(1));
     let mut results = DetailedExperimentResults::from_tuple_stats(
         text.into(),
@@ -38,9 +39,6 @@ fn html_report_preserves_data_and_escapes_profile_text() {
         &[],
         false,
     );
-    // Error reply kinds come from the server
-    results.global.requests.errors = 2;
-    results.global.requests.errors_by_kind.add(text, 2);
     results.global.latency.p50_us = 1.25;
     results.global.latency.p95_us = 2.5;
     results.global.latency.p99_us = 3.75;
@@ -80,9 +78,23 @@ fn html_report_preserves_data_and_escapes_profile_text() {
         verification: None,
         lost_connections: None,
     });
+    results
+}
+
+fn render(results: &DetailedExperimentResults) -> String {
     let file = tempfile::NamedTempFile::new().unwrap();
-    generate_html_report(&results, file.path().to_str().unwrap()).unwrap();
-    let html = std::fs::read_to_string(file.path()).unwrap();
+    generate_html_report(results, file.path().to_str().unwrap()).unwrap();
+    std::fs::read_to_string(file.path()).unwrap()
+}
+
+#[test]
+fn html_report_preserves_data_and_escapes_profile_text() {
+    let text = "O'Reilly \\\" <b>& </script><script>throw 'injected'</script>\u{2028}\u{2029}";
+    let mut results = results_with_group(text);
+    // Error reply kinds come from the server
+    results.global.requests.errors = 2;
+    results.global.requests.errors_by_kind.add(text, 2);
+    let html = render(&results);
     let (body, script) = html.split_once("    <script>\n").unwrap();
     let script = script.split_once("    </script>").unwrap().0;
     assert!(body.contains("<div class=\"group-section\">"));
@@ -168,9 +180,7 @@ fn html_report_preserves_data_and_escapes_profile_text() {
         (observed_zero.sample_count, observed_zero.percentile_sample_count),
         (1, Some(1))
     );
-    let availability_file = tempfile::NamedTempFile::new().unwrap();
-    generate_html_report(&availability, availability_file.path().to_str().unwrap()).unwrap();
-    let availability_html = std::fs::read_to_string(availability_file.path()).unwrap();
+    let availability_html = render(&availability);
     let (availability_body, availability_script) =
         availability_html.split_once("    <script>\n").unwrap();
     let availability_script = availability_script.split_once("    </script>").unwrap().0;
@@ -247,4 +257,201 @@ fn unavailable_latency_values_serialize_as_null() {
     }
     assert_eq!(latency["sample_count"], 0);
     assert!(latency.get("clamped_samples").is_none());
+}
+
+#[test]
+fn run_outcome_is_separate_from_passing_checks() {
+    let mut results = results_with_group("api");
+    for name in ["good", "over", "failed", "undecided", "fault", "invalid"] {
+        results.outcome = Some(Outcome {
+            name: name.into(),
+            reason: "reason <&>".into(),
+            observed: None,
+            limit: None,
+            backlog_growth: vec![],
+        });
+        let html = render(&results);
+        let (run, checks) = html.split_once("<h2>Checks Verdict</h2>").unwrap();
+        assert!(run.contains(&format!("<div class=\"verdict\">{name}</div>")));
+        assert!(run.contains("reason &lt;&amp;&gt; (observed n/a, limit n/a)"));
+        assert!(checks.contains(">PASS</div>"));
+        assert_eq!(html.contains("class=\"verdict verdict-pass\""), name == "good", "{name}");
+        assert!(!html.contains("class=\"verdict verdict-fail\""));
+    }
+}
+
+#[test]
+fn outcome_details_preserve_failed_thresholds_and_invalid_runs() {
+    let mut results = results_with_group("api");
+    results.outcome = Some(Outcome {
+        name: "over".into(),
+        reason: "backlog growth, lower end".into(),
+        observed: Some(0.00125),
+        limit: Some(0.001),
+        backlog_growth: vec![BacklogGrowth {
+            group: 7,
+            growth: 0.002,
+            low: 0.00125,
+            high: 0.00275,
+        }],
+    });
+    results.thresholds.push(ThresholdResult {
+        metric: "latency".into(),
+        group: None,
+        expression: "p99 < 5".into(),
+        field: "latency.p99_us".into(),
+        observed: Some(6.25),
+        ok: false,
+    });
+    results.verdict = Verdict::ThresholdsFailed;
+    let html = render(&results);
+    assert!(html.contains("backlog growth, lower end (observed 0.00125, limit 0.001)"));
+    assert!(html.contains(
+        "Group 7 backlog growth: 0.200% of the offered rate (95% interval 0.125% to 0.275%)"
+    ));
+    assert!(html.contains("class=\"verdict verdict-fail\">THRESHOLDS FAILED</div>"));
+    assert!(html.contains(
+        "<td class=\"fail\">FAIL</td>\n<td>latency</td>\n<td>p99 &lt; 5</td>\n<td>6.25 μs</td>"
+    ));
+
+    let outcome = results.outcome.as_mut().unwrap();
+    outcome.name = "<unknown>".into();
+    outcome.observed = None;
+    results.validity.push(ValidityResult {
+        check: ValidityCheck::LostConnections,
+        group: Some("api".into()),
+        observed: Some(1.0),
+        limit: 0.0,
+        ok: false,
+        reason: Some("peer <closed>".into()),
+    });
+    results.verdict = Verdict::InvalidRun;
+    let html = render(&results);
+    assert!(html.contains("&lt;unknown&gt;</div>"));
+    assert!(html.contains("observed n/a, limit 0.001"));
+    assert!(html.contains("class=\"verdict verdict-fail\">INVALID RUN</div>"));
+    assert!(html.contains("peer &lt;closed&gt;"));
+    assert_eq!(html.matches("<td class=\"fail\">FAIL</td>").count(), 2);
+}
+
+#[test]
+fn measured_duration_and_missing_legacy_data_are_distinct() {
+    let mut results = results_with_group("api");
+    results.experiment.duration_secs = 30.0;
+    results.experiment.measured_duration_secs = 0.000123456;
+    results.global.throughput_rps = 123.45;
+    let html = render(&results);
+    assert!(html.contains("Measured duration:</strong> 0.000123456s"));
+    assert!(html.contains("Reported duration:</strong> 30s"));
+    assert!(html.contains("123.45 req/s"));
+
+    let mut legacy = serde_json::to_value(results).unwrap();
+    legacy["experiment"].as_object_mut().unwrap().remove("measured_duration_secs");
+    legacy["global"].as_object_mut().unwrap().remove("operations");
+    legacy["traffic_groups"][0].as_object_mut().unwrap().remove("operations");
+    let html = render(&serde_json::from_value(legacy).unwrap());
+    assert!(html.contains("Measured duration:</strong> n/a"));
+    assert!(html.contains("Reported duration:</strong> 30s"));
+    assert!(html.contains("No outcome recorded."));
+    assert!(html.contains("class=\"verdict verdict-pass\">PASS</div>"));
+    for absent in [">good<", "Verification", "Lost Connections", "Operations"] {
+        assert!(!html.contains(absent), "{absent}");
+    }
+
+    // A byte-limited stream without a time limit reports its measurement in both fields.
+    let mut stream = results_with_group("stream");
+    for (seconds, expected) in [
+        (0.42, "0.42s"),
+        (0.0, "n/a"),
+        (-1.0, "n/a"),
+        (f64::NAN, "n/a"),
+        (f64::INFINITY, "n/a"),
+        (f64::NEG_INFINITY, "n/a"),
+    ] {
+        stream.experiment.duration_secs = seconds;
+        stream.experiment.measured_duration_secs = seconds;
+        let html = render(&stream);
+        for label in ["Reported duration", "Measured duration"] {
+            let line = format!("<p><strong>{label}:</strong> {expected}</p>");
+            assert_eq!(html.matches(&line).count(), 1, "{label} for {seconds}");
+        }
+    }
+}
+
+#[test]
+fn group_diagnostics_and_operations_use_their_own_data() {
+    let mut results = results_with_group("api");
+    let group = &mut results.traffic_groups[0];
+    group.verification = Some(VerificationStats {
+        verified: 27,
+        failures: 2,
+        first_mismatch: Some(VerificationMismatchStats {
+            kind: "<byte>".into(),
+            key: Some("a&b".into()),
+            offset: 3,
+            expected: Some(0),
+            actual: Some(255),
+            expected_len: Some(12),
+            actual_len: None,
+            detail: "</script>".into(),
+        }),
+    });
+    let mut lost = LostConnections::default();
+    lost.record("<reset>");
+    lost.record("<reset>");
+    lost.record("closed");
+    group.lost_connections = Some(lost);
+    let mut op = OperationResults {
+        name: "read<&>".into(),
+        completed: 9,
+        total_requests: 7,
+        throughput_rps: 3.5,
+        latency: LatencyStats {
+            mean_us: 2.0,
+            p50_us: 1.0,
+            p99_us: 3.0,
+            p999_us: 4.0,
+            max_us: Some(5.0),
+            sample_count: 8,
+            percentile_sample_count: Some(4),
+            ..Default::default()
+        },
+    };
+    group.operations.push(op.clone());
+    op.name = "global&read".into();
+    op.completed = 13;
+    op.total_requests = 11;
+    op.throughput_rps = 5.5;
+    op.latency.percentile_sample_count = None;
+    results.global.operations.push(op.clone());
+    op.name = "unsampled".into();
+    op.latency.sample_count = 0;
+    op.latency.percentile_sample_count = Some(1);
+    results.global.operations.push(op);
+
+    let html = render(&results);
+    let (global, group) = html.split_once("<div class=\"group-section\">").unwrap();
+    assert_cell(group, "Verification", "27 verified, 2 failures");
+    assert_cell(
+        group,
+        "First Mismatch",
+        "&lt;byte&gt;, key=a&amp;b, offset=3, expected=0x00, actual=0xff, \
+         expected length=12: &lt;/script&gt;",
+    );
+    assert_cell(group, "Lost Connections", "3 (&lt;reset&gt; (2); closed)");
+    assert!(!global.contains("<td>Verification</td>"));
+    assert!(!global.contains("<td>Lost Connections</td>"));
+    assert_eq!(html.matches("<h4>Operations</h4>").count(), 2);
+    assert!(group.contains(
+        "<td>read&lt;&amp;&gt;</td><td>9</td><td>7</td><td>3.50</td><td>2.00 μs</td>\
+         <td>1.00 μs</td><td>3.00 μs</td><td>4.00 μs</td><td>5.00 μs</td><td>8</td><td>4</td>"
+    ));
+    assert!(global.contains(
+        "<td>global&amp;read</td><td>13</td><td>11</td><td>5.50</td><td>2.00 μs</td>\
+         <td>n/a</td><td>n/a</td><td>n/a</td><td>5.00 μs</td><td>8</td><td>n/a</td>"
+    ));
+    assert!(global.contains(
+        "<td>unsampled</td><td>13</td><td>11</td><td>5.50</td>\
+         <td>n/a</td><td>n/a</td><td>n/a</td><td>n/a</td><td>n/a</td>"
+    ));
 }

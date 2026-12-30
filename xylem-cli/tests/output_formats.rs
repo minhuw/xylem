@@ -895,8 +895,8 @@ fn assert_json_results(
     text
 }
 
-/// Check the HTML report describes the echo profile and return its text.
-fn assert_html_report(path: &Path, target: &str) -> String {
+/// Check the echo profile's HTML and return its text and measured duration in seconds.
+fn assert_html_report(path: &Path, target: &str) -> (String, f64) {
     let html = std::fs::read_to_string(path).unwrap();
     assert!(html.starts_with("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n"));
     assert!(html.ends_with("    </script>\n</body>\n</html>"));
@@ -905,7 +905,7 @@ fn assert_html_report(path: &Path, target: &str) -> String {
     for line in [
         "    <title>Xylem Report: output-formats</title>",
         "        <h1>Xylem Experiment Report: output-formats</h1>",
-        "            <p><strong>Duration:</strong> 1.00s</p>",
+        "            <p><strong>Reported duration:</strong> 1s</p>",
         target_line.as_str(),
         "            <p><strong>Transport:</strong> tcp</p>",
         "            <p><strong>Seed:</strong> 7</p>",
@@ -922,7 +922,13 @@ fn assert_html_report(path: &Path, target: &str) -> String {
     ] {
         assert_eq!(html.lines().filter(|actual| *actual == line).count(), 1, "{line}");
     }
-    html
+    let prefix = "<p><strong>Measured duration:</strong> ";
+    let measured: Vec<_> =
+        html.lines().filter_map(|line| line.trim_start().strip_prefix(prefix)).collect();
+    assert_eq!(measured.len(), 1, "Measured duration");
+    let measured: f64 = measured[0].strip_suffix("s</p>").unwrap().parse().unwrap();
+    assert!(0.0 < measured && measured <= 1.0, "{measured}");
+    (html, measured)
 }
 
 /// The output file paths of each case: no extension, one extension, and a
@@ -1006,7 +1012,7 @@ fn both_format_strips_one_extension_then_replaces_the_next() {
         let json_path = dir.path().join("results.json");
         let html_path = dir.path().join("results.html");
         let json_text = assert_json_results(&json_path, &target, before, after);
-        let html = assert_html_report(&html_path, &target);
+        let (html, html_measured) = assert_html_report(&html_path, &target);
         let stdout = String::from_utf8(output.stdout).unwrap();
         let (masked, values) = mask_summary(&stdout);
         assert_eq!(
@@ -1020,9 +1026,12 @@ fn both_format_strips_one_extension_then_replaces_the_next() {
         );
         assert_eq!(values, summary_values(&json_text));
 
-        // The HTML report shows the same results as the JSON file. Both write
-        // numbers with serde_json, so the chart data repeats the JSON text.
+        // Parse both durations with Rust's exact parser, as in summary_values.
         let (global, group) = json_sections(&json_text);
+        let json_measured: f64 = raw_number(global, "measured_duration_secs").parse().unwrap();
+        assert_eq!(html_measured, json_measured);
+
+        // The chart data and JSON file both use serde_json, so their numbers match as text.
         // The error latency and send lag have percentiles too; read the
         // latencies before them
         let latencies =

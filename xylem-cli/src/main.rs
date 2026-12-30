@@ -404,9 +404,7 @@ fn run_scan(
             "written_unix_us": written,
             "outcome": outcome.name, "next": reason}));
         if config.scan.as_ref().unwrap().accuracy.is_some() {
-            let fields = json!({"role":role, "share":share, "p99_us":look.p99.map(|p|p[0]),
-                "p99_low_us":look.p99.map(|p|p[1]), "p99_high_us":look.p99.map(|p|p[2]),
-                "accuracy_reached":look.reached && outcome.name != "over", "decisions":look.decisions});
+            let fields = scan_accuracy_fields(role, share, &look, &outcome);
             let entry = loads.last_mut().unwrap().as_object_mut().unwrap();
             entry.extend(fields.as_object().unwrap().clone());
         }
@@ -424,6 +422,23 @@ fn run_scan(
                 .map_err(|_| anyhow::anyhow!("Scan worker stopped"))?;
         }
     }
+}
+
+fn scan_accuracy_fields(
+    role: &str,
+    share: Option<f64>,
+    look: &Look,
+    outcome: &output::Outcome,
+) -> serde_json::Value {
+    json!({
+        "role": role,
+        "share": share,
+        "p99_us": look.p99.map(|p| p[0]),
+        "p99_low_us": look.p99.map(|p| p[1]),
+        "p99_high_us": look.p99.map(|p| p[2]),
+        "accuracy_reached": look.reached && outcome.name == "good",
+        "decisions": look.decisions,
+    })
 }
 
 fn write_index(
@@ -1999,6 +2014,30 @@ mod tests {
     }
 
     #[test]
+    fn scan_index_accuracy_requires_a_reached_look_and_good_outcome() {
+        for (name, reached, expected) in [
+            ("good", true, true),
+            ("good", false, false),
+            ("invalid", true, false),
+            ("fault", true, false),
+            ("failed", true, false),
+            ("undecided", true, false),
+            ("over", true, false),
+        ] {
+            let look = Look { reached, ..Look::default() };
+            let outcome = output::Outcome {
+                name: name.into(),
+                reason: String::new(),
+                observed: None,
+                limit: None,
+                backlog_growth: vec![],
+            };
+            let fields = scan_accuracy_fields("curve", None, &look, &outcome);
+            assert_eq!(fields["accuracy_reached"], expected, "{name}, reached={reached}");
+        }
+    }
+
+    #[test]
     fn scan_index_before_the_first_load_only_adds_a_bracket_for_search() {
         let dir = tempfile::tempdir().unwrap();
         for (search, accuracy) in [(true, Some(0.05)), (false, Some(0.05)), (false, None)] {
@@ -2565,6 +2604,43 @@ mod tests {
         let status =
             run_scan(&mut cfg, start, Search::new(true), 1, &Mutex::default(), rx).unwrap();
         (status, worker.join().unwrap())
+    }
+
+    #[test]
+    fn scan_writes_false_accuracy_when_reached_load_finishes_non_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scan.json");
+        // At half the proposed limit, 120 replies with identical latency fill the
+        // first six blocks. Hold the rest until the drain to fail throughput.
+        let (status, _) = run_service_scan(&file, |load, i| {
+            if load == 12 && i >= 120 {
+                960_000_000 + (i - 120) * 500_000
+            } else {
+                i * 500_000
+            }
+        });
+        assert_eq!(status, Verdict::Pass);
+        let read = |path: &Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let index = read(&file);
+        let row = &index["scan"]["loads"][11];
+        assert_eq!(row["role"], "curve");
+        assert_eq!(row["share"], 0.5);
+        let decisions = row["decisions"].as_array().unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0]["at_secs"], 0.12);
+        assert!(decisions[0]["text"].as_str().unwrap().starts_with("Accuracy reached."));
+        assert!(row["p99_us"].as_f64().unwrap() > 0.0);
+        assert_eq!(row["p99_low_us"], row["p99_us"]);
+        assert_eq!(row["p99_high_us"], row["p99_us"]);
+        let load = read(&dir.path().join(row["file"].as_str().unwrap()));
+        assert_eq!(load["global"]["total_requests"], 120);
+        assert_eq!(load["outcome"]["reason"], "throughput");
+        assert_eq!(load["outcome"]["name"], row["outcome"]);
+        assert_eq!(row["outcome"], "failed");
+        assert_eq!(row["accuracy_reached"], false);
+        assert_eq!(row["next"], "Over. Next confirm load at 2031.25.");
     }
 
     #[test]

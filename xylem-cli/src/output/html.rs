@@ -1,6 +1,7 @@
 //! HTML report generation with charts
 
 use super::DetailedExperimentResults;
+use crate::thresholds::Verdict;
 use anyhow::Result;
 use serde::Serialize;
 use std::fs::File;
@@ -130,12 +131,16 @@ pub fn generate_html_report(results: &DetailedExperimentResults, path: &str) -> 
         <h1>Xylem Experiment Report: {name}</h1>
 
         <div class="metadata">
-            <p><strong>Duration:</strong> {duration:.2}s</p>
+            <p><strong>Measured duration:</strong> {measured_duration}</p>
+            <p><strong>Reported duration:</strong> {reported_duration}</p>
             <p><strong>Target:</strong> {address} ({protocol})</p>
             <p><strong>Transport:</strong> {transport}</p>
             {seed}
             {description}
         </div>
+
+        <h2>Run Outcome</h2>
+        {outcome}
 
         {checks}
 
@@ -172,6 +177,7 @@ pub fn generate_html_report(results: &DetailedExperimentResults, path: &str) -> 
             {global_requests}
         </table>
 
+        {global_operations}
         {global_breakdown}
 
         <div class="chart-container">
@@ -245,7 +251,8 @@ pub fn generate_html_report(results: &DetailedExperimentResults, path: &str) -> 
 </body>
 </html>"#,
         name = escape_html(&results.experiment.name),
-        duration = results.experiment.duration_secs,
+        measured_duration = duration_or_na(results.experiment.measured_duration_secs),
+        reported_duration = duration_or_na(results.experiment.duration_secs),
         address = escape_html(&results.target.address),
         protocol = escape_html(&results.target.protocol),
         transport = escape_html(&results.target.transport),
@@ -260,6 +267,7 @@ pub fn generate_html_report(results: &DetailedExperimentResults, path: &str) -> 
             .as_ref()
             .map(|d| format!("<p><strong>Description:</strong> {}</p>", escape_html(d)))
             .unwrap_or_default(),
+        outcome = outcome_section(results.outcome.as_ref()),
         checks = checks_section(results),
         requests = results.global.total_requests,
         throughput = results.global.throughput_rps,
@@ -275,6 +283,7 @@ pub fn generate_html_report(results: &DetailedExperimentResults, path: &str) -> 
             &results.global.error_latency,
             &results.global.send_lag
         ),
+        global_operations = operations_section(&results.global.operations),
         global_breakdown = breakdown_section(&results.global.latency_breakdown),
         group_sections = generate_group_sections(&results.traffic_groups),
         global_latencies = script_json(
@@ -380,7 +389,9 @@ fn generate_group_sections(groups: &[super::TrafficGroupResults]) -> String {
                     <td>{percentile_samples}</td>
                 </tr>
                 {requests_rows}
+                {diagnostics}
             </table>
+            {operations}
             {breakdown}
             <div class="chart-container">
                 <canvas id="groupLatencyChart{id}"></canvas>
@@ -421,11 +432,36 @@ fn generate_group_sections(groups: &[super::TrafficGroupResults]) -> String {
                     &group.stats.error_latency,
                     &group.stats.send_lag
                 ),
+                diagnostics = diagnostic_rows(group),
+                operations = operations_section(&group.operations),
                 breakdown = breakdown_section(&group.stats.latency_breakdown),
             )
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn outcome_section(outcome: Option<&super::Outcome>) -> String {
+    let Some(outcome) = outcome else {
+        return "<p>No outcome recorded.</p>".to_string();
+    };
+    let value = |n: Option<f64>| n.map_or_else(|| "n/a".into(), |v| v.to_string());
+    let mut html = format!(
+        "<div class=\"verdict\">{}</div>\n<p>{} (observed {}, limit {})</p>",
+        escape_html(&outcome.name),
+        escape_html(&outcome.reason),
+        value(outcome.observed),
+        value(outcome.limit),
+    );
+    for b in &outcome.backlog_growth {
+        let [growth, low, high] = [b.growth, b.low, b.high].map(|share| share * 100.0);
+        html += &format!(
+            "\n<p>Group {} backlog growth: {growth:.3}% of the offered rate \
+             (95% interval {low:.3}% to {high:.3}%)</p>",
+            b.group
+        );
+    }
+    html
 }
 
 /// The verdict with tables of the validity checks and thresholds
@@ -482,15 +518,87 @@ fn checks_section(results: &DetailedExperimentResults) -> String {
             rows.join("\n")
         )
     };
-    let class = if results.verdict == crate::thresholds::Verdict::Pass {
-        "verdict-pass"
-    } else {
-        "verdict-fail"
+    // A passing checks verdict can accompany an unsuccessful run.
+    let outcome = results.outcome.as_ref().map(|o| o.name.as_str());
+    let class = match (results.verdict, outcome) {
+        (Verdict::Pass, None | Some("good")) => "verdict verdict-pass",
+        (Verdict::Pass, _) => "verdict",
+        _ => "verdict verdict-fail",
     };
     format!(
-        "<h2>Verdict</h2>\n<div class=\"verdict {class}\">{}</div>\n<h3>Validity</h3>\n{validity}\n\
+        "<h2>Checks Verdict</h2>\n<div class=\"{class}\">{}</div>\n<h3>Validity</h3>\n{validity}\n\
          <h3>Thresholds</h3>\n{thresholds}",
         results.verdict.label()
+    )
+}
+
+fn diagnostic_rows(group: &super::TrafficGroupResults) -> String {
+    let mut rows = Vec::new();
+    if let Some(v) = &group.verification {
+        rows.push(("Verification", format!("{} verified, {} failures", v.verified, v.failures)));
+        if let Some(m) = &v.first_mismatch {
+            let mut details = vec![m.kind.clone()];
+            if let Some(key) = &m.key {
+                details.push(format!("key={key}"));
+            }
+            details.push(format!("offset={}", m.offset));
+            for (label, byte) in [("expected", m.expected), ("actual", m.actual)] {
+                if let Some(byte) = byte {
+                    details.push(format!("{label}=0x{byte:02x}"));
+                }
+            }
+            for (label, len) in [("expected", m.expected_len), ("actual", m.actual_len)] {
+                if let Some(len) = len {
+                    details.push(format!("{label} length={len}"));
+                }
+            }
+            rows.push(("First Mismatch", format!("{}: {}", details.join(", "), m.detail)));
+        }
+    }
+    if let Some(lost) = &group.lost_connections {
+        let mut value = lost.count.to_string();
+        let summary = lost.summary();
+        if !summary.is_empty() {
+            value += &format!(" ({summary})");
+        }
+        rows.push(("Lost Connections", value));
+    }
+    rows.into_iter()
+        .map(|(label, value)| format!("<tr><td>{label}</td><td>{}</td></tr>", escape_html(&value)))
+        .collect()
+}
+
+fn operations_section(operations: &[super::OperationResults]) -> String {
+    if operations.is_empty() {
+        return String::new();
+    }
+    let rows: String = operations
+        .iter()
+        .map(|op| {
+            let latency = &op.latency;
+            let percentile = |value| micros_or_na(latency.percentile_for_display(value));
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.2}</td>\
+                 <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+                 <td>{}</td><td>{}</td></tr>\n",
+                escape_html(&op.name),
+                op.completed,
+                op.total_requests,
+                op.throughput_rps,
+                micros_or_na(latency.mean_for_display()),
+                percentile(latency.p50_us),
+                percentile(latency.p99_us),
+                percentile(latency.p999_us),
+                micros_or_na(latency.range_for_display(latency.max_us)),
+                latency.sample_count,
+                super::format_optional_count(latency.percentile_sample_count),
+            )
+        })
+        .collect();
+    format!(
+        "<h4>Operations</h4>\n<table>\n<tr><th>Operation</th><th>Completed (including drain)</th>\
+         <th>In window</th><th>Req/s</th><th>Mean</th><th>p50</th><th>p99</th><th>p99.9</th>\
+         <th>Max</th><th>Samples</th><th>Percentile samples</th></tr>\n{rows}</table>"
     )
 }
 
@@ -578,6 +686,15 @@ fn breakdown_section(breakdown: &super::LatencyBreakdownStats) -> String {
         split = breakdown.kernel_split_count,
         note = escape_html(&breakdown.notes().join(" ")),
     )
+}
+
+/// A missing legacy measurement window or an empty stream can report zero seconds.
+fn duration_or_na(seconds: f64) -> String {
+    if seconds.is_finite() && seconds > 0.0 {
+        format!("{seconds}s")
+    } else {
+        "n/a".to_string()
+    }
 }
 
 /// Format optional microseconds with two decimals and a unit, or `n/a`.

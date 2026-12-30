@@ -530,9 +530,14 @@ The live growth interval uses 99% and `outcome.max_backlog_growth`. The finished
 outcome still uses 95%. An early decision closes the window at a bucket edge,
 subject to the duration cap. The index records each load's role, share as a
 fraction, live `decisions`, and p99 estimate and bounds at the deciding look.
-`accuracy_reached` reports whether the deciding interval fits the requested
-accuracy, even at the cap, and stays false for probes, overload or fewer than
-four blocks.
+
+`accuracy_reached` is true only when the live p99 interval at the deciding
+look meets the requested `accuracy` and the finished load's outcome is `good`.
+It stays false for search probes, upper confirmation checks (`role = "confirm"`
+and `share = null`) and loads with fewer than four blocks. A live overload at
+the deciding look keeps it false even if the finished outcome is `good`.
+The same rules apply at the duration cap, where a confirmation of the
+proposed limit (`share = 1.0`) can qualify.
 
 With `search_from`, `next` explains how Xylem used the live checks and the
 finished load. The load keeps its usual [outcome](../guide/thresholds.md#run-outcome).
