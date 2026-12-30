@@ -1068,6 +1068,16 @@ struct Bucket {
     global: Option<StatsEntry>,
 }
 
+/// Index of a recorded bucket or where to insert it. Only deferred events
+/// need to search before the latest bucket.
+fn bucket_index(buckets: &[(u64, Bucket)], time: u64) -> Result<usize, usize> {
+    match buckets.last() {
+        Some((last, _)) if *last == time => Ok(buckets.len() - 1),
+        Some((last, _)) if *last > time => buckets.binary_search_by_key(&time, |&(t, _)| t),
+        _ => Err(buckets.len()),
+    }
+}
+
 /// Whether merging a policy's storage gives what recording every latency
 /// into one storage gives, whatever the order and split: then a total can
 /// stand in for entries per time bucket and connection
@@ -1098,8 +1108,8 @@ fn merges_exactly(policy: &SamplingPolicy) -> bool {
 pub struct TupleStatsCollector {
     ordered: Option<Box<OrderedTotal>>,
     ordered_window: Option<Box<OrderedWindow>>,
-    /// Entries of each time bucket
-    buckets: BTreeMap<u64, Bucket>,
+    /// Only buckets that recorded an event, in ascending time order
+    buckets: Vec<(u64, Bucket)>,
     /// Whether every group and the global storage keep entries per time
     /// bucket and connection; see [`Self::set_keep_records`]
     keep_records: bool,
@@ -1184,7 +1194,7 @@ impl TupleStatsCollector {
         Self {
             ordered: None,
             ordered_window: None,
-            buckets: BTreeMap::new(),
+            buckets: Vec::new(),
             keep_records: true,
             group_totals: FastHashMap::default(),
             global_total: None,
@@ -1567,16 +1577,18 @@ impl TupleStatsCollector {
         } else {
             let now_ns = now_ns.expect("read for the bucket");
             let time_bucket = now_ns.saturating_sub(*experiment_start_ns) / *bucket_duration_ns;
-            let bucket = buckets.entry(time_bucket).or_insert_with(|| Bucket {
-                entries: match next_bucket.take() {
-                    Some((bucket, entries)) if bucket == time_bucket => entries,
-                    other => {
-                        *next_bucket = other;
-                        FastHashMap::default()
-                    }
-                },
-                global: None,
+            let i = bucket_index(buckets, time_bucket).unwrap_or_else(|i| {
+                let mut bucket = Bucket::default();
+                if let Some((_, entries)) = next_bucket.take_if(|(time, _)| *time == time_bucket) {
+                    bucket.entries = entries;
+                } else if i == buckets.len() && i > 0 {
+                    // A busy worker may never have time to prepare the next map.
+                    bucket.entries.reserve(buckets[i - 1].1.entries.len());
+                }
+                buckets.insert(i, (time_bucket, bucket));
+                i
             });
+            let bucket = &mut buckets[i].1;
             (Some(&mut bucket.entries), Some(&mut bucket.global))
         };
         let entry = if group_in_total {
@@ -1628,9 +1640,13 @@ impl TupleStatsCollector {
         if matches!(self.next_bucket, Some((next, _)) if next > bucket) {
             return false;
         }
-        let Some(current) = self.buckets.get(&bucket).filter(|b| !b.entries.is_empty()) else {
+        let Ok(i) = bucket_index(&self.buckets, bucket) else {
             return false;
         };
+        let current = &self.buckets[i].1;
+        if current.entries.is_empty() {
+            return false;
+        }
         let entries =
             FastHashMap::with_capacity_and_hasher(current.entries.len(), Default::default());
         self.next_bucket = Some((bucket + 1, entries));
@@ -1931,7 +1947,7 @@ impl TupleStatsCollector {
             return log.len() as u64 - log.drained;
         }
 
-        let bucket_globals = self.buckets.values().filter_map(|bucket| bucket.global.as_ref());
+        let bucket_globals = self.buckets.iter().filter_map(|(_, bucket)| bucket.global.as_ref());
         self.global_total
             .iter()
             .chain(bucket_globals)
@@ -2012,7 +2028,7 @@ impl TupleStatsCollector {
     /// order, so that merges whose result depends on their order (sketches,
     /// limited samples) give the same result every time
     fn sorted_entries(&self) -> impl Iterator<Item = (StatsKey, &StatsEntry)> + '_ {
-        self.buckets.iter().flat_map(|(&time_bucket, bucket)| {
+        self.buckets.iter().flat_map(|&(time_bucket, ref bucket)| {
             let mut entries: Vec<_> = bucket.entries.iter().collect();
             entries.sort_unstable_by_key(|(key, _)| **key);
             entries.into_iter().map(move |(&(group_id, thread_id, connection_id), entry)| {
@@ -2035,8 +2051,8 @@ impl TupleStatsCollector {
 
         let mut ids: Vec<usize> = self
             .buckets
-            .values()
-            .flat_map(|bucket| bucket.entries.keys().map(|&(group_id, _, _)| group_id))
+            .iter()
+            .flat_map(|(_, bucket)| bucket.entries.keys().map(|&(group_id, _, _)| group_id))
             .chain(self.group_totals.keys().copied())
             .collect();
         ids.sort_unstable();
@@ -2052,8 +2068,8 @@ impl TupleStatsCollector {
         self.expect_records("connection_ids");
         let mut ids: Vec<(usize, usize)> = self
             .buckets
-            .values()
-            .flat_map(|bucket| bucket.entries.keys())
+            .iter()
+            .flat_map(|(_, bucket)| bucket.entries.keys())
             .filter(|&&(group, _, _)| group == group_id)
             .map(|&(_, thread_id, connection_id)| (thread_id, connection_id))
             .collect();
@@ -2071,7 +2087,7 @@ impl TupleStatsCollector {
         self.buckets
             .iter()
             .filter(|(_, bucket)| !bucket.entries.is_empty())
-            .map(|(&time_bucket, _)| time_bucket)
+            .map(|&(time_bucket, _)| time_bucket)
             .collect()
     }
 
@@ -2091,7 +2107,7 @@ impl TupleStatsCollector {
         // If policy is None, we skip latency aggregation but still count requests/bytes
         let mut merged_latency = LatencyStorage::from_policy(&self.sampling_policy);
 
-        let bucket_globals = self.buckets.values().filter_map(|bucket| bucket.global.as_ref());
+        let bucket_globals = self.buckets.iter().filter_map(|(_, bucket)| bucket.global.as_ref());
         for entry in self.global_total.iter().chain(bucket_globals) {
             total_requests += entry.request_count;
             total_tx_bytes += entry.tx_bytes;
@@ -2198,7 +2214,7 @@ impl TupleStatsCollector {
             add_entry(&mut total, entry);
         }
         let mut by_bucket = include_records.then(Vec::new);
-        for (&time, bucket) in &self.buckets {
+        for (time, bucket) in &self.buckets {
             let mut counts = BTreeMap::new();
             for (&(group, _, _), entry) in &bucket.entries {
                 if group == group_id {
@@ -2210,7 +2226,7 @@ impl TupleStatsCollector {
             }
             if let Some(buckets) = by_bucket.as_mut().filter(|_| !counts.is_empty()) {
                 buckets.push(BucketLatencyHistogram {
-                    time_secs: time as f64 * self.bucket_duration().as_secs_f64(),
+                    time_secs: *time as f64 * self.bucket_duration().as_secs_f64(),
                     latency_histogram: steps(counts),
                 });
             }
@@ -2273,7 +2289,7 @@ impl TupleStatsCollector {
         let operations = match &self.ordered {
             Some(log) => log.aggregate_operations(duration),
             None => {
-                let bucket_globals = self.buckets.values().filter_map(|b| b.global.as_ref());
+                let bucket_globals = self.buckets.iter().filter_map(|(_, b)| b.global.as_ref());
                 let entries = self.global_total.iter().chain(bucket_globals);
                 self.aggregate_operation_entries(entries, &self.sampling_policy, duration)
             }
@@ -2413,7 +2429,7 @@ impl TupleStatsCollector {
         self.expect_records("time_series_global");
         self.buckets
             .iter()
-            .filter_map(|(&time_bucket, bucket)| {
+            .filter_map(|&(time_bucket, ref bucket)| {
                 let entry = bucket.global.as_ref()?;
                 let bytes = entry.tx_bytes + entry.rx_bytes;
                 Some(self.time_series_point(
@@ -2463,7 +2479,7 @@ impl TupleStatsCollector {
         self.expect_records("time_series_by_connection");
         self.buckets
             .iter()
-            .filter_map(|(&time_bucket, bucket)| {
+            .filter_map(|&(time_bucket, ref bucket)| {
                 let entry = bucket.entries.get(&(group_id, thread_id, connection_id))?;
                 let bytes = entry.tx_bytes + entry.rx_bytes;
                 Some(self.time_series_point(
@@ -2491,7 +2507,7 @@ impl TupleStatsCollector {
         let mut merged = Self {
             ordered: None,
             ordered_window: None,
-            buckets: BTreeMap::new(),
+            buckets: Vec::new(),
             keep_records: first.keep_records,
             group_totals: FastHashMap::default(),
             global_total: None,
@@ -2552,6 +2568,8 @@ impl TupleStatsCollector {
                 .iter()
                 .all(|c| c.ordered.as_ref().is_some_and(|log| log.group == group))
         });
+        // Workers' sparse time ranges can interleave. Avoid shifting buckets on each insertion.
+        let mut buckets = BTreeMap::<u64, Bucket>::new();
         for mut collector in collectors {
             if shared_group.is_some() {
                 let log = collector.ordered.take().expect("all workers share this group");
@@ -2584,7 +2602,7 @@ impl TupleStatsCollector {
                 merged.breakdowns.entry(*group_id).or_default().merge(breakdowns);
             }
             for (time_bucket, bucket) in collector.buckets {
-                let target = merged.buckets.entry(time_bucket).or_default();
+                let target = buckets.entry(time_bucket).or_default();
                 for (key, entry) in bucket.entries {
                     target.entries.entry(key).and_modify(|e| e.merge_from(&entry)).or_insert(entry);
                 }
@@ -2599,7 +2617,7 @@ impl TupleStatsCollector {
             }
             merge_into(&mut merged.global_total, collector.global_total);
         }
-
+        merged.buckets = buckets.into_iter().collect();
         merged
     }
 
@@ -2636,8 +2654,14 @@ impl TupleStatsCollector {
         // The last poll may already have recorded responses past the end.
         let last = end_ns.saturating_sub(1).saturating_sub(self.experiment_start_ns)
             / self.bucket_duration_ns;
-        for bucket in self.buckets.split_off(&(last + 1)).into_values() {
-            let target = self.buckets.entry(last).or_default();
+        // If the last bucket was empty, the first overflow bucket becomes it.
+        let i = self.buckets.partition_point(|&(time, _)| time < last);
+        if i == self.buckets.len() {
+            return;
+        }
+        self.buckets[i].0 = last;
+        for (_, bucket) in self.buckets.split_off(i + 1) {
+            let target = &mut self.buckets[i].1;
             for (key, entry) in bucket.entries {
                 target.entries.entry(key).and_modify(|e| e.merge_from(&entry)).or_insert(entry);
             }
@@ -3206,7 +3230,9 @@ mod tests {
             for _ in 0..20_000 {
                 entry.record_latency(Duration::from_millis(bucket + 1));
             }
-            collector.buckets.entry(bucket).or_default().global = Some(entry);
+            collector
+                .buckets
+                .push((bucket, Bucket { global: Some(entry), ..Bucket::default() }));
         }
         collector
     }
@@ -4326,6 +4352,40 @@ mod tests {
     }
 
     #[test]
+    fn an_unprepared_bucket_has_room_for_the_previous_active_connections() {
+        let mut collector = TupleStatsCollector::with_start_time(
+            SamplingPolicy::Unlimited,
+            Duration::from_nanos(10),
+            0,
+        );
+        let latency = Duration::from_nanos(1);
+        let breakdown = LatencyBreakdown::user_space(latency);
+        let mut record = |ns, connection| {
+            let received = ReceivedAt { ns, drained: false };
+            collector.record_response_at(0, connection, 8, latency, &breakdown, received);
+        };
+        for connection in 0..32 {
+            record(1, connection);
+        }
+        record(90, 0);
+        // Insert and revisit a deferred bucket, then return to the latest one.
+        record(40, 0);
+        record(41, 0);
+        record(91, 0);
+        assert_eq!(collector.buckets.len(), 3);
+        let latest = &collector.buckets[2].1.entries;
+        assert_eq!(latest.len(), 1);
+        assert!(latest.capacity() >= 32);
+        let points = collector.time_series_global();
+        let series: Vec<_> = points.iter().map(|p| (p.time_bucket, p.request_count)).collect();
+        assert_eq!(series, [(0, 32), (4, 2), (9, 2)]);
+
+        collector.end_measurement(30);
+        assert_eq!(collector.time_buckets(), [0, 2]);
+        assert_eq!(collector.time_series_by_connection(0, 0, 0)[1].request_count, 4);
+    }
+
+    #[test]
     fn a_map_made_ahead_changes_nothing_recorded() {
         let mut ahead = collector_past_middle(SamplingPolicy::default());
         let mut plain = collector_past_middle(SamplingPolicy::default());
@@ -4438,7 +4498,7 @@ mod tests {
         for _ in 0..500 {
             entry.record_latency(Duration::from_micros(10));
         }
-        merged.buckets.entry(3).or_default().global = Some(entry);
+        merged.buckets.push((3, Bucket { global: Some(entry), ..Bucket::default() }));
         let point = &merged.time_series_global()[0];
         assert_eq!((point.time_bucket, point.throughput_rps), (3, 2_000.0));
     }
