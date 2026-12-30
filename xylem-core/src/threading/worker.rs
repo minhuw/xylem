@@ -6518,7 +6518,12 @@ mod tests {
         assert_eq!((breakdown.kernel_split_count, breakdown.service.sample_count), (1, 4));
         assert_eq!(
             breakdown.kernel_split_missing,
-            SplitMissCounts { tx: 1, rx: 1, clock_mismatch: 1 }
+            SplitMissCounts {
+                tx: 1,
+                rx: 1,
+                clock_mismatch: 1,
+                reversed: 0,
+            }
         );
         assert_eq!(worker.stats.latency_breakdown_global(), breakdown);
     }
@@ -6603,7 +6608,12 @@ mod tests {
         assert!(!worker.pool.has_deferred());
         let breakdown = worker.stats.latency_breakdown_global();
         assert_eq!((breakdown.kernel_split_count, breakdown.service.sample_count), (0, 1));
-        let missing = crate::stats::SplitMissCounts { tx: 1, rx: 0, clock_mismatch: 0 };
+        let missing = crate::stats::SplitMissCounts {
+            tx: 1,
+            rx: 0,
+            clock_mismatch: 0,
+            reversed: 0,
+        };
         assert_eq!(breakdown.kernel_split_missing, missing);
         assert_eq!(breakdown.clock, Some(crate::stats::BreakdownClock::UserSpace));
         // Its queue entry went with it: a late stamp gives nothing
@@ -6696,6 +6706,20 @@ mod tests {
         assert_eq!(sent_requests(&factory), 2);
         assert!(worker.pool.has_deferred());
         assert_eq!(worker.stats.latency_breakdown_global().service.sample_count, 0);
+
+        // TX is later than RX. Record the same latency without repeating feedback.
+        report_tx_stamp(&factory, 1, 7_000);
+        worker.process_responses(Duration::ZERO).unwrap();
+        assert!(!worker.pool.has_deferred());
+        let breakdown = worker.stats.latency_breakdown_global();
+        assert_eq!((breakdown.kernel_split_count, breakdown.service.sample_count), (0, 1));
+        assert_eq!(
+            breakdown.kernel_split_missing,
+            crate::stats::SplitMissCounts { reversed: 1, ..Default::default() }
+        );
+        let feedback = feedback.lock().unwrap();
+        assert_eq!(feedback.len(), 1);
+        assert_eq!(global(&worker).max_latency, Some(feedback[0]));
     }
 
     #[test]

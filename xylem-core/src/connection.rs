@@ -5285,6 +5285,40 @@ mod tests {
     }
 
     #[test]
+    fn reversed_timestamps_use_cycles_and_lag_for_immediate_and_deferred_samples() {
+        use crate::stats::SplitMiss;
+        let mut state = state();
+        let lag = Duration::from_millis(3);
+        let send = Timestamp::now();
+        state.record_send(1, send, lag, tx(0, 8), false);
+        state.record_send(2, send, lag, tx(8, 16), false);
+
+        // Both requests have the same timestamps. Only the first TX stamp arrives before RX.
+        let mut samples = Vec::new();
+        assert_eq!(state.set_tx_timestamp(8, true, sw(101), &mut samples), 1);
+        let recv = Timestamp::now().with_kernel(sw(100));
+        let cycles = recv.cycles_duration_since(&send);
+        let responses = state
+            .process_recv(&[frame(1, 8), frame(2, 8)].concat(), recv, parse_frame)
+            .unwrap();
+        let (immediate, waiting) = (&responses[0], &responses[1]);
+        assert!(!immediate.deferred && waiting.deferred);
+        assert_eq!(immediate.latency, lag + cycles);
+        assert_eq!(immediate.breakdown.service, cycles);
+        assert_eq!(immediate.breakdown.kernel, None);
+        assert_eq!(immediate.breakdown.miss, Some(SplitMiss::Reversed));
+        assert_eq!(waiting.latency, lag + cycles);
+        assert_eq!(waiting.breakdown.miss, Some(SplitMiss::Tx));
+
+        assert!(samples.is_empty());
+        assert_eq!(state.set_tx_timestamp(16, true, sw(101), &mut samples), 1);
+        assert!(!state.has_deferred());
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].latency, immediate.latency);
+        assert_eq!(samples[0].breakdown, immediate.breakdown);
+    }
+
+    #[test]
     fn a_connection_the_transport_cannot_set_up_fails_the_pool_naming_its_group() {
         let factory = test_support::FakeFactory::default();
         factory.0.lock().unwrap().connect_error = Some(|| {

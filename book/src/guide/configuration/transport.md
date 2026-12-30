@@ -130,24 +130,28 @@ timestamps = "kernel"        # "user" (default), "kernel", or { hardware = "data
   or with linuxptp's `hwstamp_ctl -i data0 -t 1 -r 1` as root. When the run
   starts, before any worker, xylem reads the interface's setting with
   `SIOCGHWTSTAMP` and fails with an error if it is off or unsupported. It
-  never switches NIC timestamping on, and never falls back to another source.
-- `"nic"`: for `ntcp` groups with `ntcp.backend = "dpdk"` only, which own the
-  NIC: the NIC's hardware RX timestamps converted to xylem's clock, and the
-  time ntcp queued each request to the NIC as its TX timestamp. See
+  leaves the interface's timestamp settings unchanged.
+- `"nic"` is available only for `ntcp` groups with `ntcp.backend = "dpdk"`.
+  TX marks host-side pre-DMA scheduling and cannot confirm successful
+  submission to the NIC, hardware TX completion or wire departure. Xylem
+  converts the NIC's hardware RX timestamp to its own clock using the
+  worker's clock fit. See
   [ntcp NIC timestamps](../transports/ntcp.md#nic-timestamps-dpdk).
 
-Every timestamp keeps its user-space cycles. A request's latency uses the
-kernel timestamps when its send and its response both have one from the same
-clock, and the cycles otherwise; either way the
-[latency breakdown](../output-formats.md#latency-breakdown) reports the
-service latency, and with kernel timestamps it splits the round trip into the
-part between the user-space and the kernel timestamps (`host_stack_us`) and
-the kernel round trip (`network_server_us`), and reports the whole user-space
-round trip of those requests (`user_round_trip_us`). A
-request whose TX or RX timestamp did not arrive is measured in cycles and
-counted in `service_us` alone; `kernel_split_count` says how many were split,
-and `kernel_split_missing` why the others were not (no TX timestamp, no RX
-timestamp, or timestamps of different clocks).
+Every timestamp keeps its user-space cycles. For a split, xylem first checks
+that TX and RX use the same clock, then requires RX to be at or after TX.
+The [latency breakdown](../output-formats.md#latency-breakdown) records RX
+minus TX as `service_us` and `network_server_us`, including zero for equal
+timestamps. It records the user-space round trip in `user_round_trip_us`
+and the remainder in `host_stack_us`. If `network_server_us` exceeds the
+user-space round trip, the split still counts, `host_stack_us` is zero and
+`host_stack_clamped` increases by one.
+
+Without a split, `service_us` uses the two user-space cycle readings. The
+request's latency still includes any send lag. `kernel_split_count` counts
+valid splits. In `kernel_split_missing`, missing timestamps count in `tx`,
+`rx` or both. Two different clocks count only in `clock_mismatch`. RX
+strictly before TX on the same clock counts once in `reversed` alone.
 
 A response can arrive before its request's TX timestamp was read from the
 error queue: a NIC reports a hardware TX timestamp only once the transmit
@@ -156,9 +160,9 @@ completes its request at once, so the connection sends its next request on
 schedule and an adaptive traffic policy gets the latency measured so far, in
 cycles; only the latency sample waits for the TX timestamp, for at most
 `experiment.tx_timestamp_timeout` (default 10 ms; see the
-[experiment fields](../../reference/schema.md#fields)). With the stamp in
-time, the sample is split like any other; without, or still waiting at the
-end of the drain, it is measured in cycles and counts in
+[experiment fields](../../reference/schema.md#fields)). A stamp that arrives
+in time goes through the same clock and order checks. If the wait expires
+or the drain ends first, the sample uses cycles and counts in
 `kernel_split_missing.tx`. Either way it counts in the time bucket of its
 response's receive, and in the measurement window if the response arrived in
 it, however late it is recorded. Sampling only the requests whose stamp came
@@ -177,15 +181,15 @@ user-space timestamps without saying so:
 - Reading a socket's error queue (`recvmsg` with `MSG_ERRQUEUE`) for TX
   timestamps fails the run on any error but an empty queue, and on a message
   that carries no TX timestamp.
-- A group that completed requests but split none of them makes the run
-  invalid (exit status 3, results written; see the
-  [`kernel_split` validity check](../thresholds.md#validity)), with the
-  counts of `kernel_split_missing` and the likely fix: without TX
-  timestamps, the interface's driver lacks software-transmit timestamping
-  (check `ethtool -T <interface>` on the interface that reaches the target);
-  without RX timestamps, check software-receive, or for hardware timestamps
-  the NIC's `hwstamp_ctl` RX filter. A group that split only some logs a
-  warning with the counts. This check covers `"nic"` groups too.
+- A group that splits only some service samples reports `clock = "mixed"`
+  and logs a warning with the counts. A group with service samples and no
+  splits reports `clock = "user_space"` and fails the default
+  [`kernel_split` validity check](../thresholds.md#validity) (exit status 3,
+  results written). The failure gives the `kernel_split_missing` counts and
+  the likely fix. This check covers `"nic"` groups too. For missing kernel
+  timestamps, check software-transmit or software-receive with
+  `ethtool -T <interface>` on the interface that reaches the target. For
+  missing hardware RX timestamps, check the NIC's `hwstamp_ctl` RX filter.
 
 - `unix` and `rdma` groups reject anything but `"user"`, and `ntcp` groups
   anything but `"user"` and (with the DPDK backend) `"nic"`: none has kernel

@@ -258,10 +258,13 @@ type = "unlimited"
   [its guide](../guide/transports/ntcp.md#configuration)) or `"rdma"` (byte
   streams over [RDMA](../guide/transports/rdma.md), with an optional top-level
   `[rdma]` section)
-- `timestamps` (default `"user"`): timestamp source, `"user"`, `"kernel"`,
-  `{ hardware = "<interface>" }` (`tcp` and `udp` on Linux only), or `"nic"`
-  (`ntcp` with the DPDK backend only); the same for groups sharing a thread. See
-  [timestamps](../guide/configuration/transport.md#timestamps).
+- `timestamps` selects the [timestamp source](../guide/configuration/transport.md#timestamps).
+  Groups sharing a thread must use the same source. The default is `"user"`.
+  On Linux, `tcp` and `udp` also support `"kernel"` and
+  `{ hardware = "<interface>" }`. With the DPDK backend, `ntcp` also supports
+  [`"nic"`](../guide/transports/ntcp.md#nic-timestamps-dpdk). It pairs a
+  host-side pre-DMA TX scheduling timestamp with a hardware RX timestamp
+  converted to xylem's clock using the worker's clock fit.
 - `threads` (array of integers, required): Thread IDs to use for this group.
   Each worker thread is pinned to the CPU of its ID; if a thread cannot be
   pinned (its CPU is outside the CPUs xylem may run on, for instance), the run
@@ -686,6 +689,16 @@ real_time = false
 - `real_time` (boolean, default false): Must be false; real-time updates are not supported.
 - `html.library` (string, default `"chartjs"`): Only `"chartjs"` is supported.
 - `html.theme` (string, default `"light"`): Only `"light"` is supported.
+
+In the global and per-group [latency breakdown](../guide/output-formats.md#latency-breakdown),
+`latency_breakdown.kernel_split_missing.reversed` counts requests whose RX
+timestamp precedes TX on the same clock. Their service latency uses the two
+user-space cycle readings. Equal timestamps give a valid zero-duration split.
+`latency_breakdown.host_stack_clamped` counts valid splits where
+`network_server_us` exceeds `user_round_trip_us`. The host residual is then
+zero. Every `kernel_split_missing` object includes `reversed`. Only scopes
+with splits include `host_stack_clamped`. Both counts are numeric, even
+when zero. Older JSON may omit either field.
 
 ## Thresholds and Validity
 

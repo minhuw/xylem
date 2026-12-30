@@ -576,7 +576,7 @@ fn breakdown_section(breakdown: &super::LatencyBreakdownStats) -> String {
          <th>p50</th>\n<th>p99</th>\n<th>p99.9</th>\n<th>Max</th>\n</tr>\n{rows}\n</table>",
         clock = breakdown.clock_name(),
         split = breakdown.kernel_split_count,
-        note = super::BREAKDOWN_NOTE,
+        note = escape_html(&breakdown.notes().join(" ")),
     )
 }
 

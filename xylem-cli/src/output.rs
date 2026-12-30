@@ -120,33 +120,37 @@ pub struct LatencyBreakdownStats {
     /// `nic_hardware`, `nic_calibrated`, or `mixed` when requests differ.
     /// Null when no request completed.
     pub clock: Option<BreakdownClock>,
-    /// Requests whose send and receive had kernel timestamps from the same
-    /// clock, which split their round trip into `host_stack_us` and
-    /// `network_server_us`; `user_round_trip_us` holds their whole round trip
+    /// Requests with TX and RX timestamps on the same clock and RX at or
+    /// after TX. Their round trips contribute to all three split parts.
     pub kernel_split_count: u64,
-    /// Requests without a kernel split, by what they lacked: `tx` (no kernel
-    /// TX timestamp), `rx` (no kernel RX timestamp; a request with neither
-    /// counts in both) and `clock_mismatch` (both, from different clocks).
+    /// Requests without a kernel split, by cause. `tx` and `rx` count missing
+    /// timestamps (a request with neither counts in both), `clock_mismatch`
+    /// counts pairs from different clocks, and `reversed` counts same-clock
+    /// pairs with RX before TX. Older results default `reversed` to zero.
     /// Present only for traffic groups with `timestamps = "kernel"` or
     /// `{ hardware = ... }`, for those with `"nic"` if it counts any request,
     /// and globally when any group has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_split_missing: Option<SplitMissCounts>,
-    /// Actual receive minus actual send, in the clock each latency uses: a
-    /// request's latency minus its send lag. Always present.
+    /// Split requests where `network_server_us` exceeded `user_round_trip_us`
+    /// and the negative host residual was recorded as zero. Omitted without
+    /// splits and in older results that did not count these requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_stack_clamped: Option<u64>,
+    /// Service excluding send lag, measured in user-space cycles for requests
+    /// without a split and as `network_server_us` for split requests.
     pub service_us: BreakdownPartStats,
-    /// User-space round trip minus kernel round trip, zero if negative; null
-    /// when no request had a kernel split
+    /// User-space round trip minus `network_server_us`, zero if negative.
+    /// Null when no request had a kernel split.
     pub host_stack_us: Option<BreakdownPartStats>,
-    /// Kernel round trip, kernel RX minus kernel TX timestamp; null when no
-    /// request had a kernel split
+    /// RX minus TX timestamp. For `nic_calibrated`, TX is a host scheduling
+    /// timestamp before DMA and RX is a converted NIC hardware timestamp.
+    /// Null when no request had a kernel split.
     pub network_server_us: Option<BreakdownPartStats>,
-    /// User-space round trip of the requests with a kernel split, cycles from
-    /// the send call's return to the receive call's return: per request
-    /// `network_server_us + host_stack_us`, except where `host_stack_us`
-    /// saturated at zero, where it is less. Its percentiles are those of that
-    /// sum, which the parts' percentiles do not give. Null when no request had
-    /// a kernel split
+    /// User-space round trip of the split requests, measured in cycles from
+    /// the send call's return to the receive call's return. It is less than
+    /// `network_server_us + host_stack_us` where the host residual was clamped
+    /// and equal otherwise. Null when no request had a kernel split.
     pub user_round_trip_us: Option<BreakdownPartStats>,
     /// TCP handshake latency before sending the request (cycles, SW-only),
     /// present only when connections reconnect (`max_requests_per_connection`)
@@ -166,6 +170,8 @@ impl LatencyBreakdownStats {
             clock: summary.clock,
             kernel_split_count: summary.kernel_split_count,
             kernel_split_missing: report_missing.then_some(summary.kernel_split_missing),
+            host_stack_clamped: (summary.kernel_split_count > 0)
+                .then_some(summary.host_stack_clamped),
             service_us: BreakdownPartStats::new(&summary.service),
             host_stack_us: summary.host_stack.as_ref().map(BreakdownPartStats::new),
             network_server_us: summary.network_server.as_ref().map(BreakdownPartStats::new),
@@ -192,6 +198,43 @@ impl LatencyBreakdownStats {
         parts
     }
 
+    /// Plain-text notes shared by the console and HTML reports.
+    fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        // A zero can also be the default for an older result without `reversed`.
+        if let Some(missing) = self.kernel_split_missing.filter(|m| m.reversed > 0) {
+            notes.push(format!(
+                "Reversed timestamps (RX before TX): {}. These requests use user-space cycles \
+                 for service and have no split.",
+                missing.reversed
+            ));
+        }
+        if let Some(count) = self.host_stack_clamped {
+            notes.push(format!(
+                "Host stack clamped to zero: {count} (Net+server exceeded User RTT)."
+            ));
+        }
+        if self.clock == Some(BreakdownClock::NicCalibrated) {
+            notes.push(
+                "TX is a host scheduling timestamp before DMA and RX is a converted NIC hardware \
+                 timestamp."
+                    .to_string(),
+            );
+        }
+        let rtt = if self.kernel_split_count == 0 && self.kernel_split_missing.is_some() {
+            "User RTT is available only for split requests."
+        } else if self.kernel_split_count == 0 || self.host_stack_clamped == Some(0) {
+            "User RTT has those of Host stack + Net+server per request."
+        } else {
+            "User RTT can be less than Host stack + Net+server when the host residual is clamped."
+        };
+        notes.push(format!(
+            "Each part's percentiles are of that part alone; they do not add up to the total's. \
+             {rtt}"
+        ));
+        notes
+    }
+
     /// The clock as written in JSON, or `n/a`
     pub(crate) fn clock_name(&self) -> &'static str {
         match self.clock {
@@ -205,10 +248,8 @@ impl LatencyBreakdownStats {
     }
 }
 
-/// Whether a group with `timestamps` reports its requests without a kernel
-/// split by what they lacked: always with kernel timestamps, and with the NIC
-/// timestamps of a user-space stack if any request had none. If all had one,
-/// `kernel_split_count` equals the sample count and says so already.
+/// Report reasons for missing splits with kernel timestamps, and with the
+/// NIC timestamps of a user-space stack if any request lacked a valid split.
 fn reports_missing_splits(timestamps: &TimestampSourceConfig, summary: &BreakdownSummary) -> bool {
     match timestamps {
         TimestampSourceConfig::User => false,
@@ -248,11 +289,6 @@ impl BreakdownPartStats {
         [self.mean_us, self.p50_us, self.p99_us, self.p999_us, self.max_us]
     }
 }
-
-/// Note shown with every latency breakdown
-pub(crate) const BREAKDOWN_NOTE: &str =
-    "Each part's percentiles are of that part alone; they do not add up to the total's. \
-     User RTT has those of Host stack + Net+server per request.";
 
 /// Microseconds in a duration.
 fn micros(duration: Duration) -> f64 {
@@ -1542,12 +1578,13 @@ impl DetailedExperimentResults {
         line("  Max:", format_optional(send_lag.max_us));
     }
 
-    /// Print the latency breakdown with `indent` before each label: one row
+    /// Format the latency breakdown with `indent` before each label: one row
     /// per part, with the mean, p50, p99, p99.9 and max in columns.
-    fn print_breakdown(breakdown: &LatencyBreakdownStats, indent: &str) {
+    fn format_breakdown(breakdown: &LatencyBreakdownStats, indent: &str) -> String {
         let width = 17 - indent.len();
-        let line = |label: &str, value: String| println!("{indent}{label:<width$}{value}");
-        println!("{indent}Latency breakdown (μs):");
+        let mut text = format!("{indent}Latency breakdown (μs):\n");
+        let mut line =
+            |label: &str, value: String| text += &format!("{indent}{label:<width$}{value}\n");
         line("  Clock:", breakdown.clock_name().to_string());
         line("  Split reqs:", breakdown.kernel_split_count.to_string());
         if let Some(missing) = &breakdown.kernel_split_missing {
@@ -1572,7 +1609,10 @@ impl DetailedExperimentResults {
             };
             line(&format!("  {label}:"), row);
         }
-        println!("{indent}  {BREAKDOWN_NOTE}");
+        for note in breakdown.notes() {
+            text += &format!("{indent}  {note}\n");
+        }
+        text
     }
 
     /// Print one line per worker thread's NIC clock calibration
@@ -1699,7 +1739,7 @@ impl DetailedExperimentResults {
             "",
         );
         println!();
-        Self::print_breakdown(&self.global.latency_breakdown, "");
+        print!("{}", Self::format_breakdown(&self.global.latency_breakdown, ""));
         println!();
         if !self.nic_clock_calibration.is_empty() {
             Self::print_nic_clock_calibration(&self.nic_clock_calibration);
@@ -1744,7 +1784,7 @@ impl DetailedExperimentResults {
                 "  ",
             );
             println!();
-            Self::print_breakdown(&group.stats.latency_breakdown, "  ");
+            print!("{}", Self::format_breakdown(&group.stats.latency_breakdown, "  "));
 
             if let Some(ref v) = group.verification {
                 Self::print_verification(v);
@@ -2469,6 +2509,51 @@ latency = ["mean == 5us", "p99 == 5us"]
             assert_eq!(json.get("percentile_sample_count"), Some(&serde_json::json!(0)));
             let decoded: LatencyStats = serde_json::from_value(json).unwrap();
             assert_eq!(decoded.percentile_sample_count, Some(0));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xylem_core::stats::{BreakdownStats, LatencyBreakdown};
+    use xylem_transport::{KernelClock, KernelTimestamp, Timestamp};
+
+    #[test]
+    fn console_breakdown_distinguishes_reversals_clamps_and_unknown_counts() {
+        // Reuse the same cycle reading so only the timestamp order changes.
+        let instant = Timestamp::now();
+        let clock = KernelClock::NicCalibrated;
+        let stamp = |nanos| instant.with_kernel(KernelTimestamp { nanos, clock });
+        let mut stats = BreakdownStats::default();
+        let mut record = |rx| {
+            stats.record(&LatencyBreakdown::between(&stamp(10), &stamp(rx)));
+            LatencyBreakdownStats::new(&stats.summary(), true)
+        };
+        let equal = record(10);
+        let clamped = record(11);
+        let mixed = record(9);
+        let mut legacy = serde_json::to_value(&mixed).unwrap();
+        legacy.as_object_mut().unwrap().remove("host_stack_clamped");
+        legacy["kernel_split_missing"].as_object_mut().unwrap().remove("reversed");
+        let legacy: LatencyBreakdownStats = serde_json::from_value(legacy).unwrap();
+        for indent in ["", "  "] {
+            let render = |stats| DetailedExperimentResults::format_breakdown(stats, indent);
+            let text = render(&equal);
+            assert!(text.contains("nic_calibrated"));
+            assert!(text.contains("host scheduling timestamp before DMA"));
+            assert!(text.contains("Host stack clamped to zero: 0"));
+            assert!(!text.contains("Reversed timestamps"));
+            assert!(render(&clamped).contains("Host stack clamped to zero: 1"));
+            let text = render(&mixed);
+            assert!(text.contains(&format!("{indent}  Reversed timestamps (RX before TX): 1")));
+            assert!(text.contains("user-space cycles for service and have no split"));
+            assert!(text.contains(&format!("{indent}  Host stack clamped to zero: 1")));
+            assert!(!text.contains("User RTT has those of Host stack + Net+server"));
+            let text = render(&legacy);
+            assert!(!text.contains("Reversed timestamps"));
+            assert!(!text.contains("Host stack clamped to zero:"));
+            assert!(!text.contains("User RTT has those of Host stack + Net+server"));
         }
     }
 }

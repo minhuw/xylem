@@ -2,29 +2,21 @@
 //!
 //! A request's latency is its send lag (recorded at the send, see
 //! [`super::SendLagStats`]) plus its service latency, from the actual send
-//! to the actual receive. When the send and the receive both carry a kernel
-//! or NIC timestamp from the same clock, the round trip also splits into
-//! the part outside the host's stack and the part inside it:
+//! to the actual receive. A kernel split requires TX and RX timestamps on
+//! the same clock with RX at or after TX. Each split records three durations.
 //!
-//! - `network_server`: kernel RX timestamp minus kernel TX timestamp, the
-//!   time from the request leaving the kernel (or the NIC) to the response
-//!   reaching it: network, server and the NICs.
-//! - `host_stack`: the user-space round trip (cycles read when the send and
-//!   receive calls returned) minus `network_server`, saturating at zero:
-//!   the time from the kernel RX timestamp to the receive call's return,
-//!   minus the time from the kernel TX timestamp to the send call's return
-//!   (negative when the NIC transmits after the call returned).
-//! - `user_round_trip`: the user-space round trip itself, unsaturated, so
-//!   one request's exact `network_server + host_stack` (the two differ only
-//!   where `host_stack` saturated at zero). Percentiles of the parts don't
-//!   add up; this part gives the percentiles of their sum.
+//! - `network_server` is RX minus TX, also used for service latency. Its
+//!   boundaries depend on the timestamp source (see [`BreakdownClock`]).
+//! - `user_round_trip` is measured in user-space cycles from the send call's
+//!   return to the receive call's return.
+//! - `host_stack` is the residual `user_round_trip - network_server`. If
+//!   negative, it is clamped to zero and counted in
+//!   [`BreakdownSummary::host_stack_clamped`]. The two original durations
+//!   stay unchanged. Even without clamping, percentiles do not add up.
 //!
-//! Only durations are subtracted, each measured in one clock; times from
-//! different clocks are never compared.
-//!
-//! A request without a kernel split says why ([`SplitMiss`]): its send had
-//! no kernel TX timestamp, its receive no kernel RX timestamp, or the two
-//! came from different clocks. [`BreakdownStats`] counts each cause.
+//! Each duration uses one clock. A missing timestamp, a clock mismatch or
+//! a reversed pair leaves the request without a split, so service uses the
+//! captured user-space cycles. [`BreakdownStats`] counts each [`SplitMiss`].
 
 use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize};
@@ -41,9 +33,9 @@ pub enum BreakdownClock {
     KernelSoftware,
     /// NIC hardware timestamps (the NIC's PHC)
     NicHardware,
-    /// A user-space stack's NIC timestamps on the user-space clock: NIC RX
-    /// hardware timestamps converted by a fitted calibration, and the time
-    /// the stack queued the request to the NIC
+    /// The host stack samples scheduled TX on the caller's clock before NIC
+    /// DMA, distinct from hardware TX completion. A fitted calibration
+    /// converts hardware RX to that same clock.
     NicCalibrated,
     /// Different requests of the scope used different clocks
     Mixed,
@@ -82,9 +74,9 @@ pub struct KernelSplit {
     pub network_server: Duration,
     /// User-space round trip minus the kernel round trip, zero if negative
     pub host_stack: Duration,
-    /// User-space round trip: cycles from the send call's return to the
-    /// receive call's return. Equals `network_server + host_stack` unless
-    /// `host_stack` saturated at zero, where it is less.
+    /// Cycles from the send call's return to the receive call's return.
+    /// Equals `network_server + host_stack` unless `network_server` alone
+    /// exceeds this interval.
     pub user_round_trip: Duration,
 }
 
@@ -99,6 +91,8 @@ pub enum SplitMiss {
     TxAndRx,
     /// Both had one, from different clocks
     ClockMismatch,
+    /// RX preceded TX on the same clock
+    Reversed,
 }
 
 /// Where one completed request's latency went, apart from its send lag
@@ -107,8 +101,7 @@ pub struct LatencyBreakdown {
     /// Actual receive minus actual send, in the clock the latency uses: the
     /// kernel round trip with a kernel split, the user-space one otherwise
     pub service: Duration,
-    /// Present when the send and the receive have kernel timestamps from
-    /// the same clock
+    /// Present for same-clock kernel timestamps with RX at or after TX
     pub kernel: Option<KernelSplit>,
     /// Why there is no kernel split; `None` exactly when `kernel` is set
     pub miss: Option<SplitMiss>,
@@ -129,23 +122,25 @@ impl LatencyBreakdown {
     #[inline]
     pub fn between(send: &Timestamp, recv: &Timestamp) -> Self {
         let miss = match (send.kernel(), recv.kernel()) {
-            (Some(tx), Some(rx)) if tx.clock == rx.clock => {
-                let kernel_rtt = Duration::from_nanos(rx.nanos.saturating_sub(tx.nanos));
-                let user_rtt = recv.cycles_duration_since(send);
-                return Self {
-                    service: kernel_rtt,
-                    kernel: Some(KernelSplit {
-                        clock: tx.clock,
-                        network_server: kernel_rtt,
-                        host_stack: user_rtt.saturating_sub(kernel_rtt),
-                        user_round_trip: user_rtt,
-                    }),
-                    miss: None,
-                    connect: None,
-                    connect_request: None,
-                };
+            (Some(tx), Some(rx)) if tx.clock != rx.clock => SplitMiss::ClockMismatch,
+            (Some(_), Some(_)) => {
+                if let Some((clock, kernel_rtt)) = recv.kernel_duration_since(send) {
+                    let user_rtt = recv.cycles_duration_since(send);
+                    return Self {
+                        service: kernel_rtt,
+                        kernel: Some(KernelSplit {
+                            clock,
+                            network_server: kernel_rtt,
+                            host_stack: user_rtt.saturating_sub(kernel_rtt),
+                            user_round_trip: user_rtt,
+                        }),
+                        miss: None,
+                        connect: None,
+                        connect_request: None,
+                    };
+                }
+                SplitMiss::Reversed
             }
-            (Some(_), Some(_)) => SplitMiss::ClockMismatch,
             (None, Some(_)) => SplitMiss::Tx,
             (Some(_), None) => SplitMiss::Rx,
             (None, None) => SplitMiss::TxAndRx,
@@ -274,7 +269,7 @@ pub struct PartSummary {
     pub max: Option<Duration>,
 }
 
-/// Requests without a kernel split, by what they lacked
+/// Requests without a kernel split, by cause
 ///
 /// A request with neither kernel timestamp counts in both `tx` and `rx`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +281,9 @@ pub struct SplitMissCounts {
     /// Requests whose send and receive had kernel timestamps of different
     /// clocks
     pub clock_mismatch: u64,
+    /// Requests whose RX timestamp preceded TX on the same clock
+    #[serde(default)]
+    pub reversed: u64,
 }
 
 impl SplitMissCounts {
@@ -299,6 +297,7 @@ impl SplitMissCounts {
                 self.rx += 1;
             }
             SplitMiss::ClockMismatch => self.clock_mismatch += 1,
+            SplitMiss::Reversed => self.reversed += 1,
         }
     }
 
@@ -306,6 +305,7 @@ impl SplitMissCounts {
         self.tx += other.tx;
         self.rx += other.rx;
         self.clock_mismatch += other.clock_mismatch;
+        self.reversed += other.reversed;
     }
 }
 
@@ -318,6 +318,7 @@ pub struct BreakdownStats {
     /// Recorded only for requests with a kernel split, like `network_server`
     /// and `user_round_trip`
     host_stack: PartStats,
+    host_stack_clamped: u64,
     network_server: PartStats,
     user_round_trip: PartStats,
     /// TCP connect latency (SW cycles), allocated lazily only when connections reconnect
@@ -342,6 +343,7 @@ impl BreakdownStats {
         self.service.record(breakdown.service);
         if let Some(split) = breakdown.kernel {
             self.host_stack.record(split.host_stack);
+            self.host_stack_clamped += u64::from(split.network_server > split.user_round_trip);
             self.network_server.record(split.network_server);
             self.user_round_trip.record(split.user_round_trip);
         }
@@ -363,6 +365,7 @@ impl BreakdownStats {
         self.clocks |= other.clocks;
         self.service.merge(&other.service);
         self.host_stack.merge(&other.host_stack);
+        self.host_stack_clamped += other.host_stack_clamped;
         self.network_server.merge(&other.network_server);
         self.user_round_trip.merge(&other.user_round_trip);
         if let Some(other_connect) = &other.connect {
@@ -389,6 +392,7 @@ impl BreakdownStats {
             kernel_split_missing: self.missing,
             service: self.service.summary(),
             host_stack: split(&self.host_stack),
+            host_stack_clamped: self.host_stack_clamped,
             network_server: split(&self.network_server),
             user_round_trip: split(&self.user_round_trip),
             connect: opt_part(&self.connect),
@@ -409,12 +413,13 @@ pub struct BreakdownSummary {
     pub service: PartSummary,
     /// `None` when no request had a kernel split
     pub host_stack: Option<PartSummary>,
+    /// Splits where `network_server` exceeded `user_round_trip`, leaving a
+    /// negative host residual that was recorded as zero
+    pub host_stack_clamped: u64,
     /// `None` when no request had a kernel split
     pub network_server: Option<PartSummary>,
-    /// The user-space round trip of the split requests, whose percentiles
-    /// are those of `host_stack + network_server` per request (see
-    /// [`KernelSplit::user_round_trip`]); `None` when no request had a
-    /// kernel split
+    /// The original user-space round trips of split requests, including
+    /// those whose host residual was clamped. `None` without a kernel split.
     pub user_round_trip: Option<PartSummary>,
     /// TCP handshake latency before sending the request (SW cycles);
     /// `None` when no request reconnected
@@ -433,11 +438,15 @@ mod tests {
         KernelTimestamp { nanos, clock }
     }
 
-    /// A send, and a receive 20 ms of cycles later
+    /// Leave room for a 1 ns kernel interval and a positive host residual.
     fn round_trip() -> (Timestamp, Timestamp) {
         let send = Timestamp::now();
-        std::thread::sleep(Duration::from_millis(20));
-        (send, Timestamp::now())
+        loop {
+            let recv = Timestamp::now();
+            if recv.cycles_duration_since(&send) > Duration::from_nanos(1) {
+                return (send, recv);
+            }
+        }
     }
 
     #[test]
@@ -449,30 +458,68 @@ mod tests {
             (KernelClock::NicHardware, BreakdownClock::NicHardware),
             (KernelClock::NicCalibrated, BreakdownClock::NicCalibrated),
         ] {
-            // A 5 ms kernel round trip inside the 20 ms user-space one
-            let send = send.with_kernel(kernel(1_000_000_000, clock));
-            let recv = recv.with_kernel(kernel(1_005_000_000, clock));
-            let breakdown = LatencyBreakdown::between(&send, &recv);
-            let kernel_rtt = Duration::from_millis(5);
-            assert_eq!(breakdown.service, kernel_rtt);
-            assert_eq!(breakdown.service, recv.duration_since(&send), "the latency's clock");
-            assert_eq!(
-                breakdown.kernel,
-                Some(KernelSplit {
-                    clock,
-                    network_server: kernel_rtt,
-                    host_stack: user_rtt - kernel_rtt,
-                    user_round_trip: user_rtt,
-                })
-            );
-            assert_eq!(breakdown.clock(), expected);
-            assert_eq!(breakdown.miss, None);
+            let send = send.with_kernel(kernel(0, clock));
+            for (nanos, host_stack) in [
+                (0, user_rtt),
+                (1, user_rtt - Duration::from_nanos(1)),
+                (u64::MAX, Duration::ZERO),
+            ] {
+                let recv = recv.with_kernel(kernel(nanos, clock));
+                let breakdown = LatencyBreakdown::between(&send, &recv);
+                let kernel_rtt = Duration::from_nanos(nanos);
+                assert_eq!(breakdown.service, kernel_rtt);
+                assert_eq!(breakdown.service, recv.duration_since(&send), "the latency's clock");
+                assert_eq!(
+                    breakdown.kernel,
+                    Some(KernelSplit {
+                        clock,
+                        network_server: kernel_rtt,
+                        host_stack,
+                        user_round_trip: user_rtt,
+                    })
+                );
+                assert_eq!(breakdown.clock(), expected);
+                assert_eq!(breakdown.miss, None);
+            }
         }
     }
 
     #[test]
+    fn reversed_timestamps_use_cycles_and_count_only_reversals() {
+        let (send, recv) = round_trip();
+        let user_rtt = recv.cycles_duration_since(&send);
+        let mut stats = BreakdownStats::default();
+        for clock in [KernelClock::Realtime, KernelClock::NicHardware, KernelClock::NicCalibrated] {
+            let send = send.with_kernel(kernel(u64::MAX, clock));
+            for rx in [u64::MAX - 1, 0] {
+                let recv = recv.with_kernel(kernel(rx, clock));
+                let breakdown = LatencyBreakdown::between(&send, &recv);
+                assert_eq!(breakdown.service, user_rtt);
+                assert_eq!(breakdown.service, recv.duration_since(&send));
+                assert_eq!(breakdown.clock(), BreakdownClock::UserSpace);
+                assert_eq!(breakdown.kernel, None);
+                assert_eq!(breakdown.miss, Some(SplitMiss::Reversed));
+                assert!(!breakdown.is_plain_service(user_rtt));
+                stats.record(&breakdown);
+            }
+        }
+        let summary = stats.summary();
+        assert_eq!(summary.service.sample_count, 6);
+        assert_eq!(summary.service.mean, Some(user_rtt));
+        assert_eq!(summary.kernel_split_count, 0);
+        assert_eq!(
+            summary.kernel_split_missing,
+            SplitMissCounts { reversed: 6, ..Default::default() }
+        );
+        assert_eq!(summary.host_stack_clamped, 0);
+        assert_eq!(summary.host_stack, None);
+        assert_eq!(summary.network_server, None);
+        assert_eq!(summary.user_round_trip, None);
+    }
+
+    #[test]
     fn no_or_mixed_kernel_timestamps_have_no_split() {
-        use KernelClock::{NicHardware as Hw, Realtime as Sw};
+        use KernelClock::{NicCalibrated as Cal, NicHardware as Hw, Realtime as Sw};
         let (send, recv) = round_trip();
         let user_rtt = recv.cycles_duration_since(&send);
         for (send_clock, recv_clock, miss) in [
@@ -483,9 +530,16 @@ mod tests {
             (None, Some(Hw), SplitMiss::Tx),
             (Some(Sw), Some(Hw), SplitMiss::ClockMismatch),
             (Some(Hw), Some(Sw), SplitMiss::ClockMismatch),
+            (Some(Cal), None, SplitMiss::Rx),
+            (None, Some(Cal), SplitMiss::Tx),
+            (Some(Cal), Some(Sw), SplitMiss::ClockMismatch),
+            (Some(Sw), Some(Cal), SplitMiss::ClockMismatch),
+            (Some(Cal), Some(Hw), SplitMiss::ClockMismatch),
+            (Some(Hw), Some(Cal), SplitMiss::ClockMismatch),
         ] {
-            let send = send_clock.map_or(send, |clock| send.with_kernel(kernel(1_000, clock)));
-            let recv = recv_clock.map_or(recv, |clock| recv.with_kernel(kernel(2_000, clock)));
+            // Even a numerically smaller RX is incomparable across clocks.
+            let send = send_clock.map_or(send, |clock| send.with_kernel(kernel(2_000, clock)));
+            let recv = recv_clock.map_or(recv, |clock| recv.with_kernel(kernel(1_000, clock)));
             let breakdown = LatencyBreakdown::between(&send, &recv);
             assert_eq!(
                 breakdown,
@@ -515,6 +569,7 @@ mod tests {
             (sw(send, 1_000), recv, 3),
             (send, recv, 2),
             (hw(send, 1_000), sw(recv, 2_000), 1),
+            (sw(send, 2_001), sw(recv, 2_000), 6),
         ] {
             for _ in 0..times {
                 stats.record(&LatencyBreakdown::between(&send, &recv));
@@ -522,48 +577,118 @@ mod tests {
         }
         let summary = stats.summary();
         assert_eq!(summary.kernel_split_count, 5);
-        assert_eq!(summary.service.sample_count, 15);
-        // Neither timestamp counts in both tx and rx
-        let missing = SplitMissCounts { tx: 4 + 2, rx: 3 + 2, clock_mismatch: 1 };
+        assert_eq!(summary.service.sample_count, 21);
+        // Requests missing both timestamps count in both tx and rx.
+        let missing = SplitMissCounts {
+            tx: 4 + 2,
+            rx: 3 + 2,
+            clock_mismatch: 1,
+            reversed: 6,
+        };
         assert_eq!(summary.kernel_split_missing, missing);
 
         let mut other = BreakdownStats::default();
         other.record(&LatencyBreakdown::between(&send, &sw(recv, 2_000)));
+        for _ in 0..2 {
+            other.record(&LatencyBreakdown::between(&hw(send, 2_001), &hw(recv, 2_000)));
+        }
         stats.merge(&other);
-        let merged = SplitMissCounts { tx: missing.tx + 1, ..missing };
+        let merged = SplitMissCounts {
+            tx: missing.tx + 1,
+            reversed: missing.reversed + 2,
+            ..missing
+        };
         assert_eq!(stats.summary().kernel_split_missing, merged);
     }
 
     #[test]
+    fn split_miss_counts_accept_legacy_data_and_emit_reversed() {
+        let legacy = serde_json::json!({"tx": 1, "rx": 2, "clock_mismatch": 3});
+        let counts: SplitMissCounts = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            counts,
+            SplitMissCounts {
+                tx: 1,
+                rx: 2,
+                clock_mismatch: 3,
+                reversed: 0,
+            }
+        );
+        for reversed in [0, 4] {
+            let counts = SplitMissCounts { reversed, ..counts };
+            let value = serde_json::to_value(counts).unwrap();
+            assert_eq!(value["reversed"], reversed);
+            assert_eq!(serde_json::from_value::<SplitMissCounts>(value).unwrap(), counts);
+        }
+    }
+
+    #[test]
     fn host_stack_saturates_when_the_kernel_round_trip_is_longer() {
-        // Cycles read back to back, kernel timestamps 1 ms apart
-        let send = Timestamp::now().with_kernel(kernel(1_000_000, KernelClock::Realtime));
-        let recv = Timestamp::now().with_kernel(kernel(2_000_000, KernelClock::Realtime));
-        assert!(recv.cycles_duration_since(&send) < Duration::from_millis(1));
-        let split = LatencyBreakdown::between(&send, &recv).kernel.unwrap();
+        // Identical captured cycles, kernel timestamps 1 ms apart.
+        let ts = Timestamp::now();
+        let send = ts.with_kernel(kernel(1_000_000, KernelClock::Realtime));
+        let recv = ts.with_kernel(kernel(2_000_000, KernelClock::Realtime));
+        assert_eq!(recv.cycles_duration_since(&send), Duration::ZERO);
+        let breakdown = LatencyBreakdown::between(&send, &recv);
+        assert_eq!(breakdown.service, Duration::from_millis(1));
+        let split = breakdown.kernel.unwrap();
         assert_eq!(split.network_server, Duration::from_millis(1));
         assert_eq!(split.host_stack, Duration::ZERO);
         // The user-space round trip stays unsaturated: less than the sum
         assert_eq!(split.user_round_trip, recv.cycles_duration_since(&send));
         assert!(split.user_round_trip < split.network_server + split.host_stack);
-        // A kernel RX timestamp before the TX one saturates too
-        let recv = Timestamp::now().with_kernel(kernel(500_000, KernelClock::Realtime));
-        assert_eq!(LatencyBreakdown::between(&send, &recv).service, Duration::ZERO);
+        let mut stats = BreakdownStats::default();
+        stats.record(&breakdown);
+        assert_eq!(stats.summary().host_stack_clamped, 1);
+        // Equal timestamps and equal cycles give a genuine zero residual.
+        stats.record(&LatencyBreakdown::between(&send, &send));
+        let summary = stats.summary();
+        assert_eq!(summary.kernel_split_count, 2);
+        assert_eq!(summary.host_stack_clamped, 1);
+        assert_eq!(summary.host_stack.unwrap().max, Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn host_stack_clamp_count_is_strict_and_merges() {
+        let (send, recv) = round_trip();
+        let user_rtt = recv.cycles_duration_since(&send);
+        let ns = user_rtt.as_nanos() as u64;
+        let clock = KernelClock::NicCalibrated;
+        let send = send.with_kernel(kernel(0, clock));
+        let mut stats = BreakdownStats::default();
+        for (network_ns, host_ns, clamped) in [(ns - 1, 1, 0), (ns, 0, 0), (ns + 1, 0, 1)] {
+            let recv = recv.with_kernel(kernel(network_ns, clock));
+            let breakdown = LatencyBreakdown::between(&send, &recv);
+            let split = breakdown.kernel.unwrap();
+            assert_eq!(breakdown.service, Duration::from_nanos(network_ns));
+            assert_eq!(split.network_server, breakdown.service);
+            assert_eq!(split.user_round_trip, user_rtt);
+            assert_eq!(split.host_stack, Duration::from_nanos(host_ns));
+            stats.record(&breakdown);
+            assert_eq!(stats.summary().host_stack_clamped, clamped);
+        }
+        let other = stats.clone();
+        stats.merge(&other);
+        let summary = stats.summary();
+        assert_eq!(summary.kernel_split_count, 6);
+        assert_eq!(summary.kernel_split_missing, SplitMissCounts::default());
+        assert_eq!(summary.host_stack_clamped, 2);
+        assert_eq!(summary.host_stack.unwrap().sample_count, 6);
+        assert_eq!(summary.network_server.unwrap().mean, Some(user_rtt));
+        assert_eq!(summary.user_round_trip.unwrap().mean, Some(user_rtt));
     }
 
     #[test]
     fn user_round_trip_is_recorded_unsaturated_for_split_requests_only() {
         let sw = |ts: Timestamp, nanos| ts.with_kernel(kernel(nanos, KernelClock::Realtime));
-        // 20 ms of cycles around a 5 ms kernel round trip
         let (send, recv) = round_trip();
         let long = recv.cycles_duration_since(&send);
-        let unsaturated = LatencyBreakdown::between(&sw(send, 1_000_000), &sw(recv, 6_000_000));
+        let unsaturated = LatencyBreakdown::between(&sw(send, 1_000_000), &sw(recv, 1_000_001));
         let split = unsaturated.kernel.unwrap();
         assert_eq!(split.user_round_trip, long);
         assert_eq!(split.user_round_trip, split.network_server + split.host_stack);
-        // Cycles read back to back around a 1 ms kernel round trip: host_stack
-        // saturates, the user-space round trip is shorter than the sum
-        let (send, recv) = (Timestamp::now(), Timestamp::now());
+        // Reuse one cycle sample for a zero user interval and a clamped host residual.
+        let recv = send;
         let short = recv.cycles_duration_since(&send);
         let saturated = LatencyBreakdown::between(&sw(send, 1_000_000), &sw(recv, 2_000_000));
         let split = saturated.kernel.unwrap();
@@ -612,6 +737,7 @@ mod tests {
         let summary = stats.summary();
         assert_eq!(summary.clock, Some(BreakdownClock::UserSpace));
         assert_eq!(summary.kernel_split_count, 0);
+        assert_eq!(summary.host_stack_clamped, 0);
         assert_eq!((summary.host_stack, summary.network_server), (None, None));
         assert_eq!(summary.user_round_trip, None);
         let service = summary.service;
@@ -635,7 +761,7 @@ mod tests {
         for us in 1..=10 {
             first.record(&split(KernelClock::Realtime, us, 10 * us));
         }
-        // Thread 1 got no TX timestamp for one request
+        // Thread 1 measured one request in user-space cycles alone
         let mut second = BreakdownStats::default();
         second.record(&split(KernelClock::Realtime, 50, 500));
         second.record(&user(700));

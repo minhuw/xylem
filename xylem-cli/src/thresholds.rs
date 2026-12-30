@@ -466,6 +466,7 @@ fn probe_stats() -> (Value, Value) {
         clock: Some(BreakdownClock::KernelSoftware),
         kernel_split_count: 0,
         kernel_split_missing: Some(Default::default()),
+        host_stack_clamped: Some(0),
         service_us: part.clone(),
         host_stack_us: Some(part.clone()),
         network_server_us: Some(part.clone()),
@@ -1241,37 +1242,45 @@ fn kernel_split(
         TimestampSourceConfig::Hardware(interface) => interface.as_str(),
         _ => "<interface>",
     };
+    let (tx_source, rx_source) = if nic {
+        ("host", "calibrated NIC")
+    } else if hardware {
+        ("hardware", "hardware")
+    } else {
+        ("kernel", "kernel")
+    };
+    let mut causes = Vec::new();
     let mut fixes = Vec::new();
     if missing.tx > 0 {
+        causes.push(format!("{} lacked a {tx_source} TX timestamp", missing.tx));
         fixes.push(if nic {
-            "no TX timestamps: ntcp did not report when it queued the requests to the NIC \
-             within `experiment.tx_timestamp_timeout` of their responses"
+            "no TX timestamps: ntcp records TX on the host before NIC DMA. Check whether it \
+             reported those timestamps within `experiment.tx_timestamp_timeout` of the responses"
                 .to_string()
         } else if hardware {
             format!(
-                "no TX timestamps: the NIC stamps no transmitted packet; check that \
-                 `ethtool -T {interface}` lists hardware-transmit and that its hardware \
-                 timestamping is on (`hwstamp_ctl -i {interface}` reports tx_type 1)"
+                "no TX timestamps: check that `ethtool -T {interface}` lists hardware-transmit \
+                 and that hardware timestamping is on (`hwstamp_ctl -i {interface}` reports \
+                 tx_type 1)"
             )
         } else {
             format!(
-                "no TX timestamps: the interface lacks software-transmit timestamping (its \
-                 driver never calls skb_tx_timestamp()); check `ethtool -T {interface}` on \
-                 the interface that reaches the target"
+                "no TX timestamps: check that `ethtool -T {interface}` lists software-transmit \
+                 on the interface that reaches the target and that its driver calls \
+                 skb_tx_timestamp()"
             )
         });
     }
     if missing.rx > 0 {
+        causes.push(format!("{} lacked a {rx_source} RX timestamp", missing.rx));
         fixes.push(if nic {
-            "no RX timestamps: the NIC stamped none of the packets that completed a response, \
-             or its clock was never fitted to xylem's; check `unconverted_rx_stamps` and \
-             `ns_per_tick` in `nic_clock_calibration`"
+            "no RX timestamps: check `unconverted_rx_stamps` and `ns_per_tick` in \
+             `nic_clock_calibration` for missing or unconverted NIC timestamps"
                 .to_string()
         } else if hardware {
             format!(
-                "no RX timestamps: the NIC's RX filter skips these packets; check that \
-                 `ethtool -T {interface}` lists hardware-receive and that the rx_filter \
-                 `hwstamp_ctl -i {interface}` reports covers them"
+                "no RX timestamps: check that `ethtool -T {interface}` lists hardware-receive \
+                 and that the rx_filter `hwstamp_ctl -i {interface}` reports covers these packets"
             )
         } else {
             format!(
@@ -1281,18 +1290,32 @@ fn kernel_split(
         });
     }
     if missing.clock_mismatch > 0 {
+        causes.push(format!(
+            "{} had TX and RX timestamps of different clocks",
+            missing.clock_mismatch
+        ));
         fixes.push(
             "TX and RX timestamps of different clocks: one direction was stamped by the NIC, \
              the other by the kernel"
                 .to_string(),
         );
     }
-    let stamped_by = if nic { "NIC" } else { "kernel" };
-    let causes = format!(
-        "{} lacked a {stamped_by} TX timestamp, {} a {stamped_by} RX timestamp, and {} had TX \
-         and RX timestamps of different clocks",
-        missing.tx, missing.rx, missing.clock_mismatch
-    );
+    if missing.reversed > 0 {
+        causes.push(format!(
+            "{} had reversed timestamps (RX before TX on the same clock)",
+            missing.reversed
+        ));
+        fixes.push(if nic {
+            "check `residual_rms_ns` and `max_residual_ns` in `nic_clock_calibration`. The NIC \
+             RX timestamp is converted to the host clock, where ntcp records TX before NIC DMA"
+                .to_string()
+        } else if hardware {
+            format!("check whether the NIC hardware clock on {interface} stepped backwards")
+        } else {
+            "check whether CLOCK_REALTIME stepped backwards".to_string()
+        });
+    }
+    let causes = causes.join(", ");
     let reason = if split == 0 {
         format!(
             "none of the {completed} completed requests had a kernel split with timestamps = \
@@ -2909,6 +2932,8 @@ nope = ["> 1"]
             "requests.errors,",
             "error_latency,",
             "latency_breakdown.kernel_split_count",
+            "latency_breakdown.kernel_split_missing.reversed",
+            "latency_breakdown.host_stack_clamped",
             "latency_breakdown.service_us,",
             "latency_breakdown.host_stack_us,",
             "latency_breakdown.network_server_us,",
@@ -3363,14 +3388,15 @@ enabled = false
     }
 
     /// Results of the test profile with `timestamps` on both groups, where
-    /// "api" completed 10 requests split as `splits` says and "batch" none
+    /// "api" completed one request per entry in `splits` and "batch" none
     fn kernel_results(
         timestamps: TimestampSourceConfig,
-        validity: &str,
+        extra: &str,
         splits: &[Option<xylem_core::stats::SplitMiss>],
     ) -> (ProfileConfig, DetailedExperimentResults) {
         use xylem_core::stats::{KernelSplit, LatencyBreakdown};
-        let mut config = profile(validity).unwrap();
+        use xylem_transport::KernelClock;
+        let mut config = profile(extra).unwrap();
         for group in &mut config.traffic_groups {
             group.timestamps = timestamps.clone();
         }
@@ -3378,10 +3404,15 @@ enabled = false
         stats.register_group_policy(0, SamplingPolicy::default());
         stats.register_group_policy(1, SamplingPolicy::default());
         let latency = Duration::from_micros(10);
+        let clock = match timestamps {
+            TimestampSourceConfig::Nic => KernelClock::NicCalibrated,
+            TimestampSourceConfig::Hardware(_) => KernelClock::NicHardware,
+            _ => KernelClock::Realtime,
+        };
         for &miss in splits {
             stats.record_latency(0, 0, latency);
             let kernel = miss.is_none().then_some(KernelSplit {
-                clock: xylem_transport::KernelClock::Realtime,
+                clock,
                 network_server: latency,
                 host_stack: Duration::ZERO,
                 user_round_trip: latency,
@@ -3422,13 +3453,13 @@ enabled = false
         assert!(
             reason.starts_with(
                 "none of the 10 completed requests had a kernel split with timestamps = \
-                 \"kernel\": 8 lacked a kernel TX timestamp, 2 a kernel RX timestamp, and 1 \
+                 \"kernel\": 8 lacked a kernel TX timestamp, 2 lacked a kernel RX timestamp, 1 \
                  had TX and RX timestamps of different clocks. Likely fix: no TX timestamps: \
-                 the interface lacks software-transmit timestamping"
+                 check that `ethtool -T <interface>` lists software-transmit"
             ),
             "{reason}"
         );
-        assert!(reason.contains("check `ethtool -T <interface>`"), "{reason}");
+        assert!(reason.contains("its driver calls skb_tx_timestamp()"), "{reason}");
         assert!(reason.contains("no RX timestamps: check that `ethtool -T"), "{reason}");
         assert!(reason.contains("TX and RX timestamps of different clocks: one"), "{reason}");
         // "batch" completed nothing: it has no kernel_split check
@@ -3444,7 +3475,7 @@ enabled = false
         let json = serde_json::to_value(&results).unwrap();
         let api = &json["traffic_groups"][0]["stats"]["latency_breakdown"];
         assert_eq!(api["kernel_split_count"], 0);
-        let missing = serde_json::json!({ "tx": 8, "rx": 2, "clock_mismatch": 1 });
+        let missing = serde_json::json!({ "tx": 8, "rx": 2, "clock_mismatch": 1, "reversed": 0 });
         assert_eq!(api["kernel_split_missing"], missing);
         assert_eq!(json["global"]["latency_breakdown"]["kernel_split_missing"], missing);
         assert!(json["validity"]
@@ -3452,6 +3483,120 @@ enabled = false
             .unwrap()
             .iter()
             .any(|c| c["check"] == "kernel_split" && c["ok"] == false));
+    }
+
+    #[test]
+    fn reversed_timestamps_alone_fail_the_split_check_for_each_clock() {
+        use xylem_core::stats::SplitMiss::Reversed;
+        for (timestamps, fix) in [
+            (TimestampSourceConfig::Kernel, "check whether CLOCK_REALTIME stepped backwards"),
+            (
+                TimestampSourceConfig::Hardware("data0".into()),
+                "check whether the NIC hardware clock on data0 stepped backwards",
+            ),
+            (
+                TimestampSourceConfig::Nic,
+                "check `residual_rms_ns` and `max_residual_ns` in `nic_clock_calibration`. The NIC \
+                 RX timestamp is converted to the host clock, where ntcp records TX before NIC DMA",
+            ),
+        ] {
+            let (config, mut results) = kernel_results(timestamps, "", &[Some(Reversed); 2]);
+            assert_eq!(evaluate(&mut results, &config), Verdict::InvalidRun);
+            let check = results.validity.iter().find(|c| c.check == ValidityCheck::KernelSplit);
+            let check = check.unwrap();
+            assert_eq!((check.observed, check.ok), (Some(0.0), false));
+            assert_eq!(
+                check.reason.as_deref().unwrap(),
+                format!(
+                    "none of the 2 completed requests had a kernel split with timestamps = \
+                     {}: 2 had reversed timestamps (RX before TX on the same clock). \
+                     Likely fix: {fix}",
+                    config.traffic_groups[0].timestamps
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_reversed_timestamp_warns_but_equal_and_clamped_splits_still_pass() {
+        use xylem_core::stats::LatencyBreakdown;
+        use xylem_transport::{KernelClock, KernelTimestamp, Timestamp};
+
+        let mut config = profile(
+            r#"
+[thresholds]
+"latency_breakdown.kernel_split_count" = ["== 2"]
+"latency_breakdown.host_stack_clamped" = ["== 1"]
+"latency_breakdown.host_stack_clamped{group=api}" = ["== 1", "rate > 0"]
+"latency_breakdown.kernel_split_missing.reversed" = ["== 1", "rate > 0"]
+"latency_breakdown.kernel_split_missing.reversed{group=api}" = ["== 1"]
+"#,
+        )
+        .unwrap();
+        config.traffic_groups[0].timestamps = TimestampSourceConfig::Nic;
+        let mut stats = TupleStatsCollector::new(SamplingPolicy::default(), Duration::from_secs(1));
+        stats.register_group_policy(0, SamplingPolicy::default());
+        stats.register_group_policy(1, SamplingPolicy::default());
+        // Reuse one cycle count so only the positive interval clamps the host stack.
+        let base = Timestamp::now();
+        let clock = KernelClock::NicCalibrated;
+        let at = |nanos| base.with_kernel(KernelTimestamp { nanos, clock });
+        for rx in [9, 10, 11] {
+            let breakdown = LatencyBreakdown::between(&at(10), &at(rx));
+            stats.record_latency(0, 0, breakdown.service);
+            stats.record_breakdown(0, &breakdown);
+        }
+        stats.record_tx_bytes(1, 0, 1);
+        let mut results = results_of(&config, &stats);
+        let breakdown = &results.traffic_groups[0].stats.latency_breakdown;
+        let split = kernel_split(&config.traffic_groups[0], breakdown).unwrap();
+        assert_eq!(
+            split.reason.as_deref(),
+            Some(
+                "2 of the 3 completed requests had a kernel split with timestamps = \"nic\"; \
+                 of the others, 1 had reversed timestamps (RX before TX on the same clock)"
+            )
+        );
+        assert_eq!(evaluate(&mut results, &config), Verdict::Pass);
+        let check = results.validity.iter().find(|c| c.check == ValidityCheck::KernelSplit);
+        let check = check.unwrap();
+        assert_eq!((check.observed, check.ok, &check.reason), (Some(2.0 / 3.0), true, &None));
+    }
+
+    #[test]
+    fn split_counter_thresholds_distinguish_missing_from_zero() {
+        use xylem_core::stats::SplitMiss::{Reversed, TxAndRx};
+        use xylem_core::traffic_group::TimestampSourceConfig::{Kernel, Nic, User};
+
+        let thresholds = r#"
+[validity]
+skip = ["kernel_split"]
+[thresholds]
+"latency_breakdown.host_stack_clamped" = [">= 0"]
+"latency_breakdown.host_stack_clamped{group=api}" = [">= 0"]
+"latency_breakdown.kernel_split_missing.reversed" = [">= 0"]
+"latency_breakdown.kernel_split_missing.reversed{group=api}" = [">= 0"]
+"#;
+        for (source, miss, clamped, reversed) in [
+            (Kernel, Some(Reversed), None, Some(1.0)),
+            (Kernel, None, Some(0.0), Some(0.0)),
+            (Nic, None, Some(0.0), None),
+            (User, Some(TxAndRx), None, None),
+        ] {
+            let (config, mut results) = kernel_results(source, thresholds, &[miss]);
+            let verdict = evaluate(&mut results, &config);
+            let expected = if clamped.is_some() && reversed.is_some() {
+                Verdict::Pass
+            } else {
+                Verdict::ThresholdsFailed
+            };
+            assert_eq!(verdict, expected);
+            assert_eq!(results.thresholds.len(), 4);
+            let counts = [clamped, clamped, reversed, reversed];
+            for (threshold, count) in results.thresholds.iter().zip(counts) {
+                assert_eq!((threshold.observed, threshold.ok), (count, count.is_some()));
+            }
+        }
     }
 
     #[test]
@@ -3485,11 +3630,9 @@ enabled = false
         assert!(
             reason.starts_with(
                 "none of the 3 completed requests had a kernel split with timestamps = { \
-                 hardware = \"data0\" }: 0 lacked a kernel TX timestamp, 3 a kernel RX \
-                 timestamp, and 0 had TX and RX timestamps of different clocks. Likely fix: \
-                 no RX timestamps: the NIC's RX filter skips these packets; check that \
-                 `ethtool -T data0` lists hardware-receive and that the rx_filter \
-                 `hwstamp_ctl -i data0` reports covers them"
+                 hardware = \"data0\" }: 3 lacked a hardware RX timestamp. Likely fix: \
+                 no RX timestamps: check that `ethtool -T data0` lists hardware-receive \
+                 and that the rx_filter `hwstamp_ctl -i data0` reports covers these packets"
             ),
             "{reason}"
         );
@@ -3658,7 +3801,7 @@ enabled = false
     /// request lacks a split has the same results as before the check
     #[test]
     fn nic_timestamps_are_checked_when_a_request_has_no_split() {
-        use xylem_core::stats::SplitMiss::Rx;
+        use xylem_core::stats::SplitMiss::{Rx, Tx};
         let run = |splits: &[_]| {
             let (config, mut results) = kernel_results(TimestampSourceConfig::Nic, "", splits);
             let verdict = evaluate(&mut results, &config);
@@ -3671,7 +3814,9 @@ enabled = false
             assert_eq!(group, missing(&json["global"]));
             (verdict, check, group)
         };
-        let missing = |rx: u64| Some(serde_json::json!({ "tx": 0, "rx": rx, "clock_mismatch": 0 }));
+        let missing = |rx: u64| {
+            Some(serde_json::json!({ "tx": 0, "rx": rx, "clock_mismatch": 0, "reversed": 0 }))
+        };
 
         let (verdict, check, group) = run(&[Some(Rx); 3]);
         let check = check.unwrap();
@@ -3680,12 +3825,18 @@ enabled = false
         let reason = check.reason.unwrap();
         assert!(
             reason.starts_with(
-                "none of the 3 completed requests had a kernel split with timestamps = \"nic\": 0 \
-                 lacked a NIC TX timestamp, 3 a NIC RX timestamp, and 0 had TX and RX timestamps \
-                 of different clocks. Likely fix: no RX timestamps: the NIC stamped none"
+                "none of the 3 completed requests had a kernel split with timestamps = \"nic\": 3 \
+                 lacked a calibrated NIC RX timestamp. Likely fix: no RX timestamps: check \
+                 `unconverted_rx_stamps` and `ns_per_tick` in `nic_clock_calibration`"
             ),
             "{reason}"
         );
+
+        let (verdict, check, _) = run(&[Some(Tx)]);
+        assert_eq!(verdict, Verdict::InvalidRun);
+        let reason = check.unwrap().reason.unwrap();
+        assert!(reason.contains("1 lacked a host TX timestamp"), "{reason}");
+        assert!(reason.contains("ntcp records TX on the host before NIC DMA"), "{reason}");
 
         let (verdict, check, group) = run(&[None, None, None, Some(Rx)]);
         let check = check.unwrap();

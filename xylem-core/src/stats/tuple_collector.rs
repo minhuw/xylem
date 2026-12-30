@@ -4603,6 +4603,67 @@ mod tests {
     }
 
     #[test]
+    fn reversed_timestamps_and_host_stack_clamps_merge_across_workers_and_groups() {
+        use crate::stats::SplitMissCounts;
+        use xylem_transport::{KernelClock, KernelTimestamp, Timestamp};
+
+        // Reuse one cycle reading so a positive kernel delta always clamps and zero never does.
+        let ts = Timestamp::now();
+        let clock = KernelClock::Realtime;
+        let stamp = |nanos| ts.with_kernel(KernelTimestamp { nanos, clock });
+        let tx = stamp(100);
+        let reversed = LatencyBreakdown::between(&tx, &stamp(99));
+        let equal = LatencyBreakdown::between(&tx, &tx);
+        let clamped = LatencyBreakdown::between(&tx, &stamp(110));
+        let missing_tx = LatencyBreakdown::between(&ts, &tx);
+
+        let [mut first, mut second] = [0, 1].map(|thread| {
+            let mut c = TupleStatsCollector::new(SamplingPolicy::Unlimited, BUCKET);
+            c.set_keep_records(false);
+            c.set_thread_id(thread);
+            c.register_group_policy(0, SamplingPolicy::Unlimited);
+            c
+        });
+        let mut reference = legacy::TupleStatsCollector::default();
+        let mut record = |c: &mut TupleStatsCollector, group, sample: LatencyBreakdown| {
+            c.record_response(group, 0, 8, sample.service, &sample);
+            reference.record_breakdown(group, &sample);
+        };
+        assert!(first.use_ordered_samples(0, 0));
+        record(&mut first, 0, LatencyBreakdown::user_space(Duration::from_nanos(20)));
+        assert!(first.ordered.is_some());
+        record(&mut first, 0, reversed);
+        assert!(first.ordered.is_none());
+        record(&mut first, 0, clamped);
+        record(&mut second, 0, reversed);
+        record(&mut second, 0, clamped);
+        record(&mut second, 1, missing_tx);
+        record(&mut second, 1, equal);
+        record(&mut second, 1, clamped);
+
+        let merged = TupleStatsCollector::merge(vec![first, second]);
+        let group0 = merged.latency_breakdown(0);
+        let group1 = merged.latency_breakdown(1);
+        let global = merged.latency_breakdown_global();
+        assert_eq!(group0, reference.latency_breakdown(0));
+        assert_eq!(group1, reference.latency_breakdown(1));
+        assert_eq!(global, reference.latency_breakdown_global());
+        let misses = |tx, rx, reversed| SplitMissCounts { tx, rx, clock_mismatch: 0, reversed };
+        for (summary, requests, splits, clamps, missing) in [
+            (group0, 5, 2, 2, misses(1, 1, 2)),
+            (group1, 3, 2, 1, misses(1, 0, 0)),
+            (global, 8, 4, 3, misses(2, 1, 2)),
+        ] {
+            assert_eq!(summary.service.sample_count, requests);
+            assert_eq!(summary.kernel_split_count, splits);
+            assert_eq!(summary.host_stack_clamped, clamps);
+            assert_eq!(summary.kernel_split_missing, missing);
+        }
+        assert_eq!(group1.network_server.unwrap().mean, Some(Duration::from_nanos(5)));
+        assert_eq!(global.host_stack.unwrap().max, Some(Duration::ZERO));
+    }
+
+    #[test]
     fn drained_latency_joins_the_last_bucket_without_counting_toward_throughput() {
         let start = crate::timing::time_ns();
         let mut collector = TupleStatsCollector::with_start_time(

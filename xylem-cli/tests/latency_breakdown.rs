@@ -115,8 +115,10 @@ fn kernel_timestamps_split_the_round_trip_over_tcp_and_udp() {
             let split = breakdown["kernel_split_count"].as_u64().unwrap();
             assert_eq!(split, samples, "{context}");
             assert_eq!(breakdown["clock"], "kernel_software", "{context}");
-            let missing = serde_json::json!({ "tx": 0, "rx": 0, "clock_mismatch": 0 });
+            let missing =
+                serde_json::json!({ "tx": 0, "rx": 0, "clock_mismatch": 0, "reversed": 0 });
             assert_eq!(breakdown["kernel_split_missing"], missing, "{context}");
+            assert!(breakdown["host_stack_clamped"].as_u64().unwrap() <= split, "{context}");
             let service = &breakdown["service_us"];
             assert_eq!(service["sample_count"], samples, "{context}");
             for part in ["host_stack_us", "network_server_us", "user_round_trip_us"] {
@@ -159,6 +161,7 @@ fn user_space_timestamps_report_only_the_service_latency() {
         assert_eq!(breakdown["clock"], "user_space", "{breakdown}");
         assert_eq!(breakdown["kernel_split_count"], 0, "{breakdown}");
         assert!(breakdown.get("kernel_split_missing").is_none(), "{breakdown}");
+        assert!(breakdown.get("host_stack_clamped").is_none(), "{breakdown}");
         assert!(breakdown["host_stack_us"].is_null(), "{breakdown}");
         assert!(breakdown["network_server_us"].is_null(), "{breakdown}");
         assert!(breakdown["user_round_trip_us"].is_null(), "{breakdown}");

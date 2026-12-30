@@ -388,7 +388,8 @@ sampling policy records every latency.
 "latency_breakdown": {
   "clock": "kernel_software",
   "kernel_split_count": 41230,
-  "kernel_split_missing": { "tx": 0, "rx": 0, "clock_mismatch": 0 },
+  "kernel_split_missing": { "tx": 0, "rx": 0, "clock_mismatch": 0, "reversed": 0 },
+  "host_stack_clamped": 0,
   "service_us": {
     "sample_count": 41230, "mean_us": 14.1, "p50_us": 13.9,
     "p99_us": 19.8, "p999_us": 31.2, "max_us": 212.4
@@ -408,65 +409,73 @@ sampling policy records every latency.
 }
 ```
 
-The parts of one request are:
+A kernel split requires [kernel or NIC timestamps](configuration/transport.md#timestamps)
+for both TX and RX. Xylem checks that they use the same clock before
+comparing their values. RX must be at or after TX. Equal timestamps give a
+valid split with zero service time. If either timestamp is missing, the
+clocks differ or RX precedes TX, xylem measures service from the two
+user-space cycle readings and skips the split. In all cases, the request's
+latency is its service time plus its send lag.
 
-- `service_us`: actual receive minus actual send, in the clock the latency
-  uses. A request's latency is its send lag plus this. Always present.
-- `network_server_us`: present when the send and the receive both carry a
-  kernel timestamp from the same clock, which needs kernel or NIC timestamps
-  (see [timestamps](configuration/transport.md#timestamps)). It is the kernel
-  round trip: the response's kernel RX timestamp minus the request's kernel
-  TX timestamp. With kernel software timestamps, that is from the request
-  leaving the kernel's stack for the driver to the response entering it, so
-  it covers the NICs, the network and the server; with NIC timestamps, from
-  the request leaving the client NIC to the response arriving at it. Such a
-  request's latency uses this round trip, so its `service_us` equals it.
-- `host_stack_us`: for the same requests, the user-space round trip (cycles
-  read when the send call and the receive call returned) minus the kernel
-  round trip, or zero if that is negative. That is the time from the
-  response's kernel RX timestamp to the receive call's return (the client's
-  receive stack, wakeup and syscall) minus the time from the request's kernel
-  TX timestamp to the send call's return. A kernel software TX timestamp is
-  taken inside the send call, so this subtracts the end of that call; a NIC
-  usually transmits after the call returned, so with NIC timestamps this adds
-  the send path through the stack, driver and NIC queue.
-- `user_round_trip_us`: for the same requests, the user-space round trip
-  itself: cycles from the send call's return to the receive call's return.
-  Per request it is `network_server_us + host_stack_us`, except where
-  `host_stack_us` saturated at zero, where it is less (the kernel round trip
-  was the longer). Its percentiles are those of that sum per request, which
-  the two parts' percentiles cannot give.
+- `service_us` records the service latency of every successful request.
+  For a split request it equals `network_server_us`.
+- `network_server_us` measures RX minus TX. With kernel software timestamps,
+  the interval starts when the request leaves the kernel's stack for the
+  driver and ends when the response enters the stack. With `nic_hardware`,
+  the NIC supplies both timestamps. With `nic_calibrated`, the interval
+  starts at scheduling on the host and can include transmit queueing time.
+- `host_stack_us` is the user-space round trip minus `network_server_us`,
+  with a minimum of zero. When TX falls inside the send call, the residual
+  subtracts the tail of that call from the time between RX and the receive
+  call's return. When TX follows the send call's return, the residual
+  includes that send delay.
+- `user_round_trip_us` measures the interval between the user-space cycle
+  readings for the send and receive. It equals `network_server_us` plus
+  `host_stack_us` unless the host residual was clamped. In that case the
+  measured user-space round trip is shorter than `network_server_us`.
 
-Each part's two terms are measured in one clock; xylem subtracts durations,
-never times from different clocks. `host_stack_us`, `network_server_us` and
-`user_round_trip_us` are `null` when no request had a kernel split. Requests
-whose TX or RX timestamp did not arrive, or came from different clocks, count
-in `service_us` alone.
+Only split requests contribute to `host_stack_us`, `network_server_us` and
+`user_round_trip_us`. All three are `null` when the scope has no splits.
 
-- `clock`: the clock of the service latencies: `user_space` (no kernel split),
-  `kernel_software`, `nic_hardware`, `nic_calibrated`, or `mixed` when the
-  scope's requests used different ones. `null` when no request completed.
-  `nic_calibrated` comes from `ntcp` groups with `timestamps = "nic"`: the RX
-  timestamp is the NIC's, converted to xylem's clock, and the TX timestamp is
-  the time ntcp queued the request's last byte to the NIC, before the NIC
-  sends it. `network_server_us` then includes the NIC's transmit delay, and
-  `host_stack_us` is the user-space stack's own time.
-- `kernel_split_count`: requests with a kernel split. Below
-  `service_us.sample_count`, some requests lacked a usable kernel timestamp.
-- `kernel_split_missing`: the requests without a kernel split, by what they
-  lacked: `tx`, no kernel TX timestamp (none arrived on the socket's error
-  queue within `experiment.tx_timestamp_timeout` of the response; see
-  [timestamps](./configuration/transport.md#timestamps)); `rx`, no kernel RX
-  timestamp on the response;
-  `clock_mismatch`, both, from different clocks. A request with neither
-  timestamp counts in both `tx` and `rx`. Present only for traffic groups
-  with `timestamps = "kernel"` or `{ hardware = ... }`, for those with
-  `timestamps = "nic"` when it counts any request (without it, each request had
-  a split), and in the global breakdown when any group has it. A group with
-  one of these timestamps that
-  completed requests but split none makes the run invalid (the
-  [`kernel_split` validity check](./thresholds.md#validity)); one that split
-  only some logs a warning with these counts.
+- `clock` identifies the clock used for service latency. It is `user_space`
+  for requests without a split, `kernel_software`, `nic_hardware` or
+  `nic_calibrated` for split requests, `mixed` for a combination of clocks
+  and `null` when there are no service samples.
+  With [ntcp NIC timestamps](transports/ntcp.md#nic-timestamps-dpdk),
+  `nic_calibrated` pairs a host-side pre-DMA TX scheduling timestamp for
+  the request's last byte with the NIC's hardware RX timestamp converted to
+  xylem's clock using the worker's clock fit. TX does not confirm successful
+  submission to the NIC or measure hardware TX completion or wire departure.
+- `kernel_split_count` counts the requests with a valid split.
+- `kernel_split_missing` counts requests without a split by cause. A missing
+  TX timestamp counts in `tx`, including when the wait for it expires
+  (`experiment.tx_timestamp_timeout`). A missing RX timestamp counts in `rx`.
+  A request with neither timestamp increments both counts. Timestamps from
+  different clocks count only in `clock_mismatch`. If RX is strictly earlier
+  than TX on the same clock, only `reversed` increases, by one.
+- `host_stack_clamped` counts split requests where `network_server_us`
+  exceeded `user_round_trip_us`. Each keeps its split and contributes zero
+  to `host_stack_us`. Equal durations give zero host time without a clamp.
+  JSON includes the numeric count, even `0`, in every scope with at least
+  one split and omits it elsewhere.
+
+Groups with `timestamps = "kernel"` or `{ hardware = ... }` always report
+`kernel_split_missing`. Groups with `timestamps = "nic"` report it only
+when at least one request lacked a split. Groups with `timestamps = "user"`
+omit it. The global breakdown includes the object when any group reports it.
+Whenever present, the object includes a numeric `reversed` count even if it
+is `0`.
+
+Xylem sums these counts across workers for each group and across groups for
+the run. The counts use existing readings and require no extra device reads
+or per-request fields. Older JSON files remain readable when `reversed` or
+`host_stack_clamped` is absent.
+
+By default, a group that requested kernel, hardware or ntcp NIC timestamps
+and recorded service samples fails the
+[`kernel_split` validity check](./thresholds.md#validity) if it split none
+of them. A group that split only some samples passes the check and logs a
+warning with the counts.
 
 Every part reports `sample_count`, an exact `mean_us` and `max_us`, and
 `p50_us`, `p99_us` and `p999_us` from an HDR histogram with three significant
@@ -474,12 +483,13 @@ digits; the values are `null` without samples. Each part's percentiles are
 taken over that part alone, so they do not add up: the p99 of
 `host_stack_us` plus the p99 of `network_server_us` is not the p99 of the
 latency, and the slowest requests of one part need not be the slowest of
-another. For the percentiles of the host stack and the network and server
-together, read `user_round_trip_us`, which records each split request's sum
-(see above for where `host_stack_us` saturated).
+another. For percentiles of the measured user-space round trip across split
+requests, read `user_round_trip_us`.
 
 The console prints the same parts in one row each, and the HTML report in a
-table per scope; both add the `kernel_split_missing` counts when present.
+table per scope. Both show the causes of missing splits and report reversed
+pairs when the count is positive. They show `host_stack_clamped` whenever
+it was measured, including zero.
 
 ### NIC clock calibration
 

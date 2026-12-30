@@ -190,7 +190,7 @@ the results.
 "requests.errors"                     = ["rate < 0.01"]   # error replies / requests.sent
 "error_latency"                       = ["p99 < 5ms"]
 "latency_breakdown.network_server_us" = ["p99 < 100us"]   # needs kernel or NIC timestamps
-"latency_breakdown.user_round_trip_us" = ["p99 < 150us"]  # host stack + network and server
+"latency_breakdown.user_round_trip_us" = ["p99 < 150us"]  # user-space round trip of split requests
 "latency_breakdown.kernel_split_count" = ["rate > 0.99"]  # the split covers the requests
 ```
 
@@ -279,14 +279,20 @@ A closed-loop group is exempt from `unsent` and `late_sends`: it sends
 whenever a response frees its pipeline, so it has no schedule to fall behind.
 Its `requests.unsent` counts only requests that were never written in full (see
 [request accounting](./output-formats.md#request-accounting)).
-`kernel_split` applies to every group with `timestamps = "kernel"`,
-`{ hardware = ... }` or `"nic"` that completed a request, closed loops
-included; for `"nic"` it appears in the results only if a request had no split. It
-fails when none of the group's completed requests had a kernel split: the
-latencies were all measured in user-space cycles, not with the configured
-timestamps. Its `reason` gives the group's `kernel_split_missing` counts and
-the likely fix. A group that split some but not all of its requests passes,
-and xylem logs a warning with the counts (also when the check is skipped).
+
+`kernel_split` applies to groups with `timestamps = "kernel"`,
+`{ hardware = ... }` or `"nic"` and at least one service sample, including
+closed loops. For `"nic"` the check appears only if a sample lacked a split.
+A same-clock RX timestamp earlier than TX counts in
+`kernel_split_missing.reversed` and leaves the sample unsplit. Equal
+timestamps give a valid split. A split counted in `host_stack_clamped`
+still counts toward `kernel_split_count`.
+
+If every sample fell back to user-space cycles (`clock = "user_space"`),
+the check fails. Its `reason` gives the group's `kernel_split_missing` counts
+and the likely fix. A group with partial coverage (`clock = "mixed"`) passes
+this check and logs a warning with the counts. Skipping the check or disabling
+validity leaves a warning in either case and omits the check from the results.
 
 ```toml
 [validity]

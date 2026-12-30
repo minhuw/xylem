@@ -1,29 +1,28 @@
 //! Timestamp types for latency measurement
 //!
-//! A [`Timestamp`] always holds the user-space cycle count (RDTSC) read when
-//! its send or receive call completed. It may also carry a kernel or NIC
-//! timestamp for the same event, tagged with the clock it was taken from.
+//! A [`Timestamp`] always holds the user-space counter read when its send
+//! or receive call completed. It may also carry a kernel, stack or
+//! NIC timestamp for the same event, tagged with its clock.
 
 use std::time::{Duration, Instant};
 
-/// Clock that a kernel-reported timestamp was taken from
+/// Clock of a kernel, stack or NIC timestamp
 ///
-/// Timestamps from different clocks are not comparable: the NIC's PTP
-/// hardware clock is not synchronised to the system clock.
+/// Compare timestamps only within a clock. The NIC's PTP hardware clock
+/// can have a different epoch and rate from the system clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelClock {
     /// Kernel software timestamp (`SOF_TIMESTAMPING_SOFTWARE`), CLOCK_REALTIME
     Realtime,
     /// Raw NIC hardware timestamp (`SOF_TIMESTAMPING_RAW_HARDWARE`), the NIC's PHC
     NicHardware,
-    /// The [`time_ns`] clock, for a user-space stack that owns the NIC: RX
-    /// timestamps are the NIC's hardware timestamps converted with a clock
-    /// calibration fitted while the group runs, and TX timestamps are the
-    /// time the stack handed the request's last byte to the NIC's queue
+    /// The caller's [`time_ns`] clock. The host stack samples scheduled TX
+    /// before NIC DMA, distinct from hardware TX completion. A calibration
+    /// fitted while the group runs converts hardware RX to the caller's clock.
     NicCalibrated,
 }
 
-/// A timestamp reported by the kernel or the NIC for one send or receive
+/// A kernel, stack or NIC timestamp for one send or receive
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelTimestamp {
     /// Nanoseconds since the epoch of `clock`
@@ -35,26 +34,26 @@ pub struct KernelTimestamp {
 /// Timestamp for request/response tracking
 ///
 /// Holds two views of one send or receive event:
-/// - **Cycles**: the CPU timestamp counter (RDTSC on x86_64, `Instant`
+/// - **Cycles**: the CPU timestamp counter (RDTSCP on x86_64, `Instant`
 ///   elsewhere), read in user space when the call completed. Always present.
 /// - **Kernel timestamp**: optional, from SO_TIMESTAMPING (Linux) or another
 ///   source of NIC/stack timestamps, with the clock it was taken from.
 ///
 /// [`duration_since`](Self::duration_since) uses kernel timestamps only when
-/// both events have one from the same clock; otherwise it uses the cycles of
-/// both events. It never mixes a kernel timestamp with cycles, or two clocks.
+/// both come from the same clock and the later event's timestamp is at least
+/// the earlier one's. Otherwise it uses the captured cycles of both events.
 #[derive(Debug, Clone, Copy)]
 pub struct Timestamp {
-    /// CPU cycle count (RDTSC) or nanoseconds since first use
+    /// CPU timestamp counter or nanoseconds since first use
     cycles: u64,
-    /// Kernel or NIC timestamp for the same event, if one was reported
+    /// Kernel, stack or NIC timestamp for the same event, if one was reported
     kernel: Option<KernelTimestamp>,
 }
 
 impl Timestamp {
     /// Create a new software timestamp from current time
     ///
-    /// Uses RDTSC for minimal overhead (~20 cycles vs ~200+ for clock_gettime).
+    /// Reads the timestamp counter with RDTSCP on x86_64.
     #[inline(always)]
     pub fn now() -> Self {
         Self { cycles: rdtsc(), kernel: None }
@@ -75,15 +74,15 @@ impl Timestamp {
         self.kernel
     }
 
-    /// Check if this timestamp carries a NIC hardware timestamp
+    /// Check if this timestamp carries a raw hardware timestamp on the NIC's clock
     pub fn is_hardware(&self) -> bool {
         matches!(self.kernel, Some(KernelTimestamp { clock: KernelClock::NicHardware, .. }))
     }
 
     /// Calculate duration since another timestamp
     ///
-    /// Uses the kernel timestamps if both have one from the same clock.
-    /// Otherwise uses the cycles of both, read when each call completed.
+    /// Uses [`Self::kernel_duration_since`] when available. Otherwise uses
+    /// the cycles of both events, read when each call completed.
     #[inline]
     pub fn duration_since(&self, earlier: &Timestamp) -> Duration {
         match self.kernel_duration_since(earlier) {
@@ -95,12 +94,14 @@ impl Timestamp {
     /// Time from `earlier` to this event by their kernel timestamps, with
     /// the clock they were taken from
     ///
-    /// `None` unless both events have a kernel timestamp from the same clock.
+    /// Returns `None` for missing timestamps, different clocks or a reversed
+    /// pair. Equal timestamps on the same clock give a zero duration.
     #[inline]
     pub fn kernel_duration_since(&self, earlier: &Timestamp) -> Option<(KernelClock, Duration)> {
         match (self.kernel, earlier.kernel) {
             (Some(later), Some(earlier)) if later.clock == earlier.clock => {
-                Some((later.clock, Duration::from_nanos(later.nanos.saturating_sub(earlier.nanos))))
+                let nanos = later.nanos.checked_sub(earlier.nanos)?;
+                Some((later.clock, Duration::from_nanos(nanos)))
             }
             _ => None,
         }
@@ -130,10 +131,10 @@ impl Timestamp {
 }
 
 // =============================================================================
-// TSC Calibration (same as before, moved from lib.rs)
+// TSC calibration
 // =============================================================================
 
-/// Calibration data for converting RDTSC cycles to nanoseconds
+/// Calibration data for converting counter cycles to nanoseconds
 struct TscCalibration {
     /// Cycle count at the start of calibration; `time_ns` counts from here
     start_cycles: u64,
@@ -255,6 +256,12 @@ mod tests {
         KernelTimestamp { nanos, clock }
     }
 
+    fn cycle_pair() -> (Timestamp, Timestamp) {
+        let send = Timestamp { cycles: 1_000_000, kernel: None };
+        let recv = Timestamp { cycles: 1_001_000_000, kernel: None };
+        (send, recv)
+    }
+
     #[test]
     fn test_with_kernel_keeps_event_cycles() {
         let ts = Timestamp::now();
@@ -266,19 +273,16 @@ mod tests {
         assert!(!ts.with_kernel(kernel(5, KernelClock::Realtime)).is_hardware());
     }
 
-    /// Every pairing of send and receive timestamp sources: kernel time is
-    /// used only when both sides come from the same clock, and otherwise each
-    /// side's own event cycles are, never a time read at decode.
+    /// For ordered timestamps, every source pairing uses either one kernel
+    /// clock or both events' captured cycles.
     #[test]
     fn test_duration_since_every_source_pairing() {
-        use KernelClock::{NicHardware as Hw, Realtime as Sw};
-        let send = Timestamp::now();
-        std::thread::sleep(Duration::from_millis(20));
-        let recv = Timestamp::now();
-        let cycles = recv.duration_since(&send);
+        use KernelClock::{NicCalibrated as Cal, NicHardware as Hw, Realtime as Sw};
+        let (send, recv) = cycle_pair();
+        let cycles = recv.cycles_duration_since(&send);
         assert!(cycles >= Duration::from_millis(15), "{cycles:?}");
 
-        // Kernel times 1 ms apart, far from the 20 ms between the cycles
+        // Keep the kernel interval distinct from the cycle interval.
         let kernel_delta = Duration::from_millis(1);
         for (send_clock, recv_clock, kernel_used) in [
             (None, None, false),
@@ -290,6 +294,13 @@ mod tests {
             (Some(Hw), Some(Sw), false),
             (Some(Sw), Some(Sw), true),
             (Some(Hw), Some(Hw), true),
+            (Some(Cal), None, false),
+            (None, Some(Cal), false),
+            (Some(Cal), Some(Hw), false),
+            (Some(Hw), Some(Cal), false),
+            (Some(Cal), Some(Sw), false),
+            (Some(Sw), Some(Cal), false),
+            (Some(Cal), Some(Cal), true),
         ] {
             let send = match send_clock {
                 Some(clock) => send.with_kernel(kernel(1_000_000_000, clock)),
@@ -308,9 +319,7 @@ mod tests {
     #[test]
     fn test_kernel_and_cycles_durations() {
         use KernelClock::{NicHardware as Hw, Realtime as Sw};
-        let send = Timestamp::now();
-        std::thread::sleep(Duration::from_millis(5));
-        let recv = Timestamp::now();
+        let (send, recv) = cycle_pair();
         let cycles = recv.cycles_duration_since(&send);
         assert!(cycles >= Duration::from_millis(4), "{cycles:?}");
         assert_eq!(recv.kernel_duration_since(&send), None);
@@ -325,10 +334,24 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_duration_saturates() {
-        let ts = Timestamp::now();
-        let earlier = ts.with_kernel(kernel(10, KernelClock::Realtime));
-        let later = ts.with_kernel(kernel(5, KernelClock::Realtime));
-        assert_eq!(later.duration_since(&earlier), Duration::ZERO);
+    fn test_kernel_duration_boundaries() {
+        let (send, recv) = cycle_pair();
+        let cycles = recv.cycles_duration_since(&send);
+        assert!(cycles > Duration::ZERO);
+        for clock in [KernelClock::Realtime, KernelClock::NicHardware, KernelClock::NicCalibrated] {
+            for (tx, rx, nanos) in [
+                (u64::MAX, u64::MAX - 1, None),
+                (u64::MAX, 0, None),
+                (u64::MAX, u64::MAX, Some(0)),
+                (u64::MAX - 1, u64::MAX, Some(1)),
+                (0, u64::MAX, Some(u64::MAX)),
+            ] {
+                let send = send.with_kernel(kernel(tx, clock));
+                let recv = recv.with_kernel(kernel(rx, clock));
+                let expected = nanos.map(Duration::from_nanos);
+                assert_eq!(recv.kernel_duration_since(&send), expected.map(|d| (clock, d)));
+                assert_eq!(recv.duration_since(&send), expected.unwrap_or(cycles));
+            }
+        }
     }
 }

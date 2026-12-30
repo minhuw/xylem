@@ -368,6 +368,7 @@ fn test_tuple_stats_merging_across_threads() {
 #[test]
 fn latency_breakdown_is_reported_per_group_and_globally() {
     use xylem_core::stats::{BreakdownClock, KernelSplit, LatencyBreakdown};
+    use xylem_core::traffic_group::TimestampSourceConfig;
     use xylem_transport::KernelClock;
     let mut stats = TupleStatsCollector::default();
     for us in 1..=100u64 {
@@ -391,7 +392,7 @@ fn latency_breakdown_is_reported_per_group_and_globally() {
         stats.record_latency(1, 0, Duration::from_micros(us));
         stats.record_breakdown(1, &LatencyBreakdown::user_space(Duration::from_micros(us)));
     }
-    let group = |name: &str| TrafficGroupConfig {
+    let group = |name: &str, timestamps| TrafficGroupConfig {
         name: name.to_string(),
         threads: vec![0],
         connections_per_thread: 1,
@@ -399,7 +400,7 @@ fn latency_breakdown_is_reported_per_group_and_globally() {
         max_requests_per_connection: None,
         request_timeout: None,
         on_error: OnError::Count,
-        timestamps: Default::default(),
+        timestamps,
         protocol: "xylem-echo".to_string(),
         target: "127.0.0.1:9999".to_string(),
         transport: "tcp".to_string(),
@@ -416,7 +417,10 @@ fn latency_breakdown_is_reported_per_group_and_globally() {
         "tcp".to_string(),
         Duration::from_secs(1),
         &stats,
-        &[group("nic"), group("user")],
+        &[
+            group("nic", TimestampSourceConfig::Hardware("eth0".into())),
+            group("user", TimestampSourceConfig::User),
+        ],
         false,
     );
     let json = serde_json::to_value(&results).unwrap();
@@ -424,6 +428,11 @@ fn latency_breakdown_is_reported_per_group_and_globally() {
     let nic = &json["traffic_groups"][0]["stats"]["latency_breakdown"];
     assert_eq!(nic["clock"], "nic_hardware");
     assert_eq!(nic["kernel_split_count"], 100);
+    assert_eq!(nic["host_stack_clamped"], 0);
+    assert_eq!(
+        nic["kernel_split_missing"],
+        serde_json::json!({ "tx": 0, "rx": 0, "clock_mismatch": 0, "reversed": 0 })
+    );
     assert_eq!(nic["service_us"]["sample_count"], 100);
     assert_eq!(nic["service_us"]["max_us"], 1000.0);
     assert_eq!(nic["host_stack_us"]["mean_us"], 50.5);
@@ -439,6 +448,8 @@ fn latency_breakdown_is_reported_per_group_and_globally() {
     let user = &json["traffic_groups"][1]["stats"]["latency_breakdown"];
     assert_eq!(user["clock"], "user_space");
     assert_eq!(user["kernel_split_count"], 0);
+    assert!(user.get("kernel_split_missing").is_none());
+    assert!(user.get("host_stack_clamped").is_none());
     assert_eq!(user["service_us"]["mean_us"], 50.5);
     assert!(user["host_stack_us"].is_null() && user["network_server_us"].is_null());
     assert!(user["user_round_trip_us"].is_null());
@@ -447,6 +458,8 @@ fn latency_breakdown_is_reported_per_group_and_globally() {
     let global = &json["global"]["latency_breakdown"];
     assert_eq!(global["clock"], "mixed");
     assert_eq!(global["kernel_split_count"], 100);
+    assert_eq!(global["host_stack_clamped"], 0);
+    assert_eq!(global["kernel_split_missing"]["reversed"], 0);
     assert_eq!(global["service_us"]["sample_count"], 200);
     assert_eq!(global["host_stack_us"]["sample_count"], 100);
     assert_eq!(global["user_round_trip_us"]["sample_count"], 100);
@@ -457,6 +470,127 @@ fn latency_breakdown_is_reported_per_group_and_globally() {
     let parsed: DetailedExperimentResults = serde_json::from_value(json).unwrap();
     assert_eq!(parsed.global.latency_breakdown.clock, Some(BreakdownClock::Mixed));
     assert_eq!(parsed.traffic_groups[0].stats.latency_breakdown.kernel_split_count, 100);
+}
+
+/// One fixed cycle reading makes every user RTT exactly zero. Relative to
+/// TX at 10,000 ns, the RX timestamps exercise reversal, equality and clamping.
+fn calibrated_results() -> DetailedExperimentResults {
+    use xylem_core::stats::LatencyBreakdown;
+    use xylem_transport::{KernelClock, KernelTimestamp, Timestamp};
+
+    let instant = Timestamp::now();
+    let clock = KernelClock::NicCalibrated;
+    let stamp = |nanos| instant.with_kernel(KernelTimestamp { nanos, clock });
+    let mut stats = TupleStatsCollector::default();
+    for (group, rx) in [(0, 9_000), (1, 10_000), (2, 9_999), (2, 12_000)] {
+        let breakdown = LatencyBreakdown::between(&stamp(10_000), &stamp(rx));
+        stats.record_response(group, 0, 1, breakdown.service, &breakdown);
+    }
+    let groups = ["reversed", "equal", "mixed"].map(|name| {
+        serde_json::from_value::<TrafficGroupConfig>(serde_json::json!({
+            "name": name, "threads": [0], "connections_per_thread": 1,
+            "protocol": "xylem-echo", "target": "unused", "transport": "ntcp",
+            "timestamps": "nic", "traffic_policy": { "type": "closed-loop" }
+        }))
+        .unwrap()
+    });
+    DetailedExperimentResults::from_tuple_stats(
+        "calibrated".into(),
+        None,
+        None,
+        "unused".into(),
+        "xylem-echo".into(),
+        "ntcp".into(),
+        Duration::from_secs(1),
+        &stats,
+        &groups,
+        false,
+    )
+}
+
+#[test]
+fn reversed_and_clamped_counts_follow_split_coverage_per_scope() {
+    let json = serde_json::to_value(calibrated_results()).unwrap();
+    let group = |id: usize| &json["traffic_groups"][id]["stats"]["latency_breakdown"];
+    let missing = |reversed: u64| serde_json::json!({ "tx": 0, "rx": 0, "clock_mismatch": 0, "reversed": reversed });
+    let reversed = group(0);
+    assert_eq!(reversed["clock"], "user_space");
+    assert_eq!(reversed["service_us"]["sample_count"], 1);
+    assert_eq!(reversed["kernel_split_count"], 0);
+    assert_eq!(reversed["kernel_split_missing"], missing(1));
+    assert!(reversed.get("host_stack_clamped").is_none());
+    for part in ["host_stack_us", "network_server_us", "user_round_trip_us"] {
+        assert_eq!(reversed.get(part), Some(&serde_json::Value::Null));
+    }
+
+    let equal = group(1);
+    assert_eq!(equal["clock"], "nic_calibrated");
+    assert_eq!(equal["kernel_split_count"], 1);
+    assert!(equal.get("kernel_split_missing").is_none());
+    assert_eq!(equal["network_server_us"]["mean_us"], 0.0);
+    assert_eq!(equal["host_stack_clamped"], 0);
+
+    for (scope, count) in [(group(2), 1), (&json["global"]["latency_breakdown"], 2)] {
+        assert_eq!(scope["clock"], "mixed");
+        assert_eq!(scope["service_us"]["sample_count"], 2 * count);
+        assert_eq!(scope["kernel_split_count"], count);
+        assert_eq!(scope["kernel_split_missing"], missing(count));
+        assert_eq!(scope["host_stack_clamped"], 1);
+        assert_eq!(scope["host_stack_us"]["sample_count"], count);
+        assert_eq!(scope["host_stack_us"]["max_us"], 0.0);
+        assert_eq!(scope["user_round_trip_us"]["max_us"], 0.0);
+        assert_eq!(scope["network_server_us"]["max_us"], 2.0);
+    }
+    let parsed: DetailedExperimentResults = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), json);
+}
+
+#[test]
+fn split_diagnostics_in_html_and_legacy_results() {
+    let report = |results: &DetailedExperimentResults| {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        html::generate_html_report(results, file.path().to_str().unwrap()).unwrap();
+        std::fs::read_to_string(file.path()).unwrap()
+    };
+    let results = calibrated_results();
+    let html = report(&results);
+    let sections: Vec<_> = html.split("<div class=\"group-section\">").collect();
+    assert_eq!(sections.len(), 4);
+    assert!(sections[0].contains("Reversed timestamps (RX before TX): 2"));
+    assert!(sections[0].contains("Host stack clamped to zero: 1"));
+    assert!(sections[1].contains("Reversed timestamps (RX before TX): 1"));
+    assert!(!sections[1].contains("Host stack clamped to zero:"));
+    assert!(sections[1].contains("User RTT is available only for split requests."));
+    assert!(sections[2].contains("Clock: nic_calibrated"));
+    assert!(sections[2].contains("host scheduling timestamp before DMA"));
+    assert!(sections[2].contains("Host stack clamped to zero: 0"));
+    assert!(!sections[2].contains("Reversed timestamps"));
+    assert!(sections[3].contains("Reversed timestamps (RX before TX): 1"));
+    assert!(sections[3].contains("Host stack clamped to zero: 1"));
+    assert!(!sections[3].contains("User RTT has those of Host stack + Net+server"));
+
+    let mut legacy = serde_json::to_value(results).unwrap();
+    for path in [
+        "/global",
+        "/traffic_groups/0/stats",
+        "/traffic_groups/1/stats",
+        "/traffic_groups/2/stats",
+    ] {
+        let scope = &mut legacy.pointer_mut(path).unwrap()["latency_breakdown"];
+        scope.as_object_mut().unwrap().remove("host_stack_clamped");
+        if let Some(missing) = scope.get_mut("kernel_split_missing") {
+            missing.as_object_mut().unwrap().remove("reversed");
+        }
+    }
+    let old: DetailedExperimentResults = serde_json::from_value(legacy).unwrap();
+    for scope in [&old.global.latency_breakdown, &old.traffic_groups[2].stats.latency_breakdown] {
+        assert_eq!(scope.kernel_split_missing.unwrap().reversed, 0);
+        assert_eq!(scope.host_stack_clamped, None);
+        assert!(serde_json::to_value(scope).unwrap().get("host_stack_clamped").is_none());
+    }
+    let html = report(&old);
+    assert!(!html.contains("Reversed timestamps"));
+    assert!(!html.contains("Host stack clamped to zero:"));
 }
 
 #[test]
