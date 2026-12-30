@@ -7539,10 +7539,15 @@ mod tests {
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.sent, counts.timed_out), (SENDS, SENDS), "{counts:?}");
         assert_eq!((counts.completed, counts.failed), (0, 0), "{counts:?}");
-        // The next one goes out no sooner than the timeout, and no poll
-        // waits past it
-        let (start_ns, end_ns) = worker.stats.measurement_window_ns().unwrap();
-        assert!(Duration::from_nanos(end_ns - start_ns) >= TIMEOUT * SENDS as u32);
+        // The first timeout starts when the transport accepts the datagram,
+        // before record_sent opens the stats window. The load loop spans all ten.
+        let opened_ns = worker.window_opened_ns.unwrap();
+        let closed_ns = worker.window_closed_ns.unwrap();
+        let (first_record_ns, end_ns) = worker.stats.measurement_window_ns().unwrap();
+        assert!((opened_ns..=closed_ns).contains(&first_record_ns));
+        assert_eq!(end_ns, closed_ns, "the quota ends the load loop");
+        let elapsed = Duration::from_nanos(closed_ns - opened_ns);
+        assert!(elapsed >= TIMEOUT * SENDS as u32, "{elapsed:?}");
         let longest_wait = factory.0.lock().unwrap().timeouts.iter().copied().max().unwrap();
         assert!(longest_wait <= TIMEOUT, "{longest_wait:?}");
         // At least 5 arrivals came due for each one sent
