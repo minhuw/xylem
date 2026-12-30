@@ -85,6 +85,38 @@ fn scan_diagnostics(dir: &Path) -> String {
     }
 }
 
+fn assert_limit_bracket(config: &Value, index: &Value) {
+    if config["scan"]["rates"].is_array() {
+        assert!(index.get("limit_bracket").is_none(), "{index}");
+        return;
+    }
+    if !index["limit_confirmed"].as_bool().unwrap() {
+        assert_eq!(index.get("limit_bracket"), Some(&Value::Null), "{index}");
+        return;
+    }
+
+    let bracket = index["limit_bracket"].as_object().unwrap();
+    assert_eq!(bracket.len(), 3, "{index}");
+    let low = bracket["low"].as_f64().unwrap();
+    let high = bracket["high"].as_f64().unwrap();
+    let gap = bracket["relative_gap"].as_f64().unwrap();
+    assert_eq!(bracket["low"], index["limit"]);
+    assert!(0.0 < low && low < high && 0.0 < gap && gap <= 0.03, "{index}");
+    // Parsing each endpoint can round it independently of the reported gap.
+    assert!((gap - (high - low) / low).abs() <= 4.0 * f64::EPSILON, "{index}");
+
+    // Ignore earlier proposals and probes. The final two upper checks surround the held low.
+    let loads = index["loads"].as_array().unwrap();
+    let mut checks = loads.iter().rev().filter(|load| load["role"] == "confirm");
+    for (key, share) in [("high", Value::Null), ("low", json!(1.0)), ("high", Value::Null)] {
+        let load = checks.next().expect("missing confirmation load");
+        assert_eq!(load.get("share"), Some(&share), "{load}");
+        assert_eq!(load["rate"], bracket[key], "{load}");
+        let over = matches!(load["outcome"].as_str().unwrap(), "over" | "failed");
+        assert_eq!(over, key == "high", "{load}");
+    }
+}
+
 fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -230,6 +262,7 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
         assert_eq!(requests, u64::from(counts.iter().sum::<u32>()));
         assert_eq!(bytes, requests * 16);
     }
+    assert_limit_bracket(&config, &index);
     (index, results)
 }
 

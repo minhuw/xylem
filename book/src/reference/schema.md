@@ -557,9 +557,41 @@ confirmation. This includes the first half-load and its repeats. Xylem excludes
 invalid loads from curve interpolation and from the comparison of half-load
 intervals. Disjoint intervals set `loads_affect_each_other`.
 
+With `search_from`, the index always includes `scan.limit_bracket`. When
+`scan.limit_confirmed` is true, this object gives the final rates `low` and
+`high` in requests per second and their `relative_gap`, `(high - low) / low`.
+`low` equals `scan.limit`. Confirmation requires `0 < low < high` and
+`(high - low) / low <= 0.03`.
+
+For all other `search_from` results, `scan.limit_confirmed` is false and
+`scan.limit_bracket` is JSON `null`. This includes a pending retry and any
+stop with status 3. Revoking confirmation leaves the numeric `scan.limit` in
+place. For a `rates` list, the index omits `scan.limit_bracket` with or
+without `accuracy`.
+
+If the search cannot make progress, it stops with status 3. `scan.ended`
+and the last load's `next` give the same reason.
+
+- `The search repeated the same unresolved bracket.` Confirmation sent the
+  same pair of bounds back for bisection twice, even across restarts.
+- `The search failed to narrow the bracket.` The first widened bracket that
+  confirmation sends back for bisection sets the initial width (`high - low`).
+  Each later bracket sent back must be at most 75% as wide as the narrowest
+  so far and must not contain any earlier one. Both checks start over on
+  each upward restart.
+- `The search cannot bisect the bracket further.` The midpoint falls on a bound.
+- `The search cannot advance the rate further.` The next step would leave the
+  rate unchanged or take it outside the range of positive finite rates.
+  The first held upper rate can restart the search freely. A later restart
+  fails with the same reason if the held upper rate is less than 1.5% above
+  the one that last restarted the search.
+
 Optional `max_duration` stops before a load whose preceding pause, warm-up,
 maximum window and full drain timeout would not fit. The first load has no
-preceding pause.
+preceding pause. Except for the full-duration retry above, this stop exits 0
+with `The next load would exceed max_duration.` If the search has yet to find
+a limit, both `scan.limit` and `scan.limit_bracket` are `null`. A budget stop
+during the curve preserves a confirmed bracket.
 
 ### Sampling Policy
 
