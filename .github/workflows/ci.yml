@@ -33,15 +33,15 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
 
-      - name: Setup Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
-
       - name: Evaluate Nix shell derivation
         id: nix_shell
         run: |
           drv=$(nix eval --raw .#devShells.x86_64-linux.ci-test.drvPath)
           test -n "$drv"
           echo "drv=${drv##*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Nix shell
+        run: nix develop -L .#ci-test --command true
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
@@ -86,9 +86,6 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
 
-      - name: Setup Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
-
       - name: Check formatting
         run: nix develop .#ci-lint --command cargo fmt --all -- --check
 
@@ -104,26 +101,44 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
 
-      - name: Setup Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
-
       - name: Evaluate Nix shell derivation
         id: nix_shell
         run: |
-          drv=$(nix eval --raw .#devShells.x86_64-linux.ci-all-features.drvPath)
-          test -n "$drv"
+          set -eu
+          drv=$(nix eval --raw .#devShells.x86_64-linux.ci-clippy.drvPath)
+          dpdk=$(nix eval --raw .#ci-dpdk.outPath)
+          cov=$(nix eval --raw .#ci-llvm-cov.outPath)
+          [[ -n "$drv" && -n "$dpdk" && -n "$cov" ]]
           echo "drv=${drv##*/}" >> "$GITHUB_OUTPUT"
+          echo "cache_key=xylem-nix-v1-${dpdk##*/}-${cov##*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore custom Nix outputs
+        id: nix_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/nix-custom-cache
+          key: ${{ steps.nix_shell.outputs.cache_key }}
+
+      - name: Prepare Nix shell
+        env:
+          CACHE_HIT: ${{ steps.nix_cache.outputs.cache-hit }}
+        run: |
+          args=()
+          if [[ "$CACHE_HIT" == true ]]; then
+            args=(--extra-substituters 'file:///tmp/nix-custom-cache?trusted=1')
+          fi
+          nix develop -L "${args[@]}" .#ci-clippy --command true
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          cmd-format: "nix develop .#ci-all-features --command {0}"
+          cmd-format: "nix develop .#ci-clippy --command {0}"
           key: ${{ steps.nix_shell.outputs.drv }}
           cache-bin: 'false'
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Run clippy
-        run: nix develop .#ci-all-features --command cargo clippy --all-targets --all-features -- -D warnings
+        run: nix develop .#ci-clippy --command cargo clippy --all-targets --all-features -- -D warnings
 
   msrv:
     name: MSRV
@@ -154,9 +169,6 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
 
-      - name: Setup Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
-
       # Fails on a known vulnerability; warnings, such as an unmaintained crate, pass
       - name: Run cargo audit
         run: nix develop .#ci-lint --command cargo audit
@@ -169,9 +181,6 @@ jobs:
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
-
-      - name: Setup Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
 
       - name: Run cargo deny
         run: nix develop .#ci-lint --command cargo deny check
@@ -186,20 +195,72 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
 
-      - name: Setup Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
-
       - name: Evaluate Nix shell derivation
         id: nix_shell
         run: |
-          drv=$(nix eval --raw .#devShells.x86_64-linux.ci-all-features.drvPath)
-          test -n "$drv"
+          set -eu
+          drv=$(nix eval --raw .#devShells.x86_64-linux.ci-coverage.drvPath)
+          dpdk=$(nix eval --raw .#ci-dpdk.outPath)
+          cov=$(nix eval --raw .#ci-llvm-cov.outPath)
+          [[ -n "$drv" && -n "$dpdk" && -n "$cov" ]]
           echo "drv=${drv##*/}" >> "$GITHUB_OUTPUT"
+          echo "cache_key=xylem-nix-v1-${dpdk##*/}-${cov##*/}" >> "$GITHUB_OUTPUT"
+          echo "dpdk=$dpdk" >> "$GITHUB_OUTPUT"
+          echo "cov=$cov" >> "$GITHUB_OUTPUT"
+
+      - name: Restore custom Nix outputs
+        id: nix_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/nix-custom-cache
+          key: ${{ steps.nix_shell.outputs.cache_key }}
+
+      - name: Prepare Nix shell
+        env:
+          CACHE_HIT: ${{ steps.nix_cache.outputs.cache-hit }}
+        run: |
+          args=()
+          if [[ "$CACHE_HIT" == true ]]; then
+            args=(--extra-substituters 'file:///tmp/nix-custom-cache?trusted=1')
+          fi
+          nix develop -L "${args[@]}" .#ci-coverage --command true
+
+      # Coverage is the sole writer for the shared immutable key.
+      - name: Collect custom Nix outputs
+        if: steps.nix_cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          DPDK: ${{ steps.nix_shell.outputs.dpdk }}
+          COV: ${{ steps.nix_shell.outputs.cov }}
+        run: |
+          set -eu
+          cache=/tmp/nix-custom-cache
+          stage=$(mktemp -d "$RUNNER_TEMP/nix-cache.XXXXXXXX")
+          trap 'rm -rf -- "$stage"' EXIT
+          # Nix needs the public references in the recursive copy. Keep only our two outputs.
+          nix copy --to "file://$stage?compression=none" "$DPDK" "$COV"
+          rm -rf -- "$cache"
+          mkdir -p "$cache/nar"
+          mv "$stage/nix-cache-info" "$cache/"
+          for path in "$DPDK" "$COV"; do
+            base=${path##*/}
+            info=$stage/${base%%-*}.narinfo
+            url=$(awk '$1 == "URL:" { print $2; exit }' "$info")
+            [[ $url == nar/*.nar ]]
+            mv "$info" "$cache/"
+            mv "$stage/$url" "$cache/nar/"
+          done
+
+      - name: Save custom Nix outputs
+        if: steps.nix_cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/nix-custom-cache
+          key: ${{ steps.nix_shell.outputs.cache_key }}
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          cmd-format: "nix develop .#ci-all-features --command {0}"
+          cmd-format: "nix develop .#ci-coverage --command {0}"
           key: ${{ steps.nix_shell.outputs.drv }}
           cache-bin: 'false'
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -207,13 +268,13 @@ jobs:
           workspaces: ". -> target/llvm-cov-target"
 
       - name: Verify the Docker daemon is reachable
-        run: nix develop .#ci-all-features --command bash -c 'docker version && docker compose version'
+        run: nix develop .#ci-coverage --command bash -c 'docker version && docker compose version'
 
       - name: Show CPU model
         run: grep -m1 '^model name' /proc/cpuinfo
 
       - name: Generate coverage (unit tests only for speed)
-        run: nix develop .#ci-all-features --command cargo llvm-cov nextest --all-features --workspace --lcov --output-path lcov.info --no-cfg-coverage --profile unit
+        run: nix develop .#ci-coverage --command cargo llvm-cov nextest --all-features --workspace --lcov --output-path lcov.info --no-cfg-coverage --profile unit
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4

@@ -239,6 +239,8 @@
           RUST_LOG = "info";
         };
 
+        cargoLlvmCov = pkgs.cargo-llvm-cov.overrideAttrs { doCheck = false; };
+
         mkDevShell = dpdkLibs: pkgs.mkShell (shellEnv // {
           buildInputs = buildInputs ++ [
             rustToolchain
@@ -257,7 +259,7 @@
             # Its tests fail in the nixpkgs sandbox, where nixpkgs' rustc writes
             # newer raw profiles than the sandbox's llvm-profdata reads. Here it
             # uses the toolchain's own llvm-tools-preview, which match rustc.
-            (pkgs.cargo-llvm-cov.overrideAttrs { doCheck = false; })
+            cargoLlvmCov
 
             # Pre-commit and formatting
             pkgs.pre-commit
@@ -341,9 +343,17 @@
         });
 
         # GitHub runners with different CPUs share the Nix cache, so avoid -march=native in CI.
-        ciDpdkInputs = dpdkInputsFor ntcp.packages.${system}.dpdk-mlx5-nehalem pkgs.zlib;
+        ciDpdk = ntcp.packages.${system}.dpdk-mlx5-nehalem;
+        ciDpdkInputs = dpdkInputsFor ciDpdk pkgs.zlib;
         ciRust = pkgs.rust-bin.stable.latest.minimal;
         ciTestTools = with pkgs; [ gitMinimal cargo-nextest docker-client nodejs ];
+
+        mkCiAllFeaturesShell = packages: pkgs.mkShell (shellEnv // {
+          inherit packages nativeBuildInputs;
+          buildInputs = ciDpdkInputs ++ [ pkgs.libbpf ];
+          NTCP_BPF_CLANG = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
+          NTCP_BPF_CFLAGS = "-isystem ${pkgs.linuxHeaders}/include";
+        });
       in
       {
         devShells = {
@@ -366,16 +376,15 @@
             XYLEM_NVMF_TGT = "${pkgs.spdk}/bin/nvmf_tgt";
           });
 
-          ci-all-features = pkgs.mkShell (shellEnv // {
-            packages = ciTestTools ++ [
-              (ciRust.override { extensions = [ "clippy" "llvm-tools-preview" ]; })
-              (pkgs.cargo-llvm-cov.overrideAttrs { doCheck = false; })
-            ];
-            inherit nativeBuildInputs;
-            buildInputs = ciDpdkInputs ++ [ pkgs.libbpf ];
-            NTCP_BPF_CLANG = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
-            NTCP_BPF_CFLAGS = "-isystem ${pkgs.linuxHeaders}/include";
-          });
+          ci-clippy = mkCiAllFeaturesShell [
+            (ciRust.override { extensions = [ "clippy" ]; })
+            pkgs.gitMinimal
+          ];
+
+          ci-coverage = mkCiAllFeaturesShell (ciTestTools ++ [
+            (ciRust.override { extensions = [ "llvm-tools-preview" ]; })
+            cargoLlvmCov
+          ]);
         };
 
         lib = { inherit packagesFor; };
@@ -384,6 +393,8 @@
         packages = {
           inherit (packagesFor "native") default;
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          ci-dpdk = ciDpdk;
+          ci-llvm-cov = cargoLlvmCov;
           ntcp-dpdk = (ntcpDpdkFor "native").package;
           ntcp-dpdk-broadwell = (ntcpDpdkFor "broadwell").package;
           # The RDMA transport. libibverbs loads the card's provider (mlx5, ...) at run time, from

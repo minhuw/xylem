@@ -27,11 +27,8 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
 
-      - name: Setup Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
-
       - name: Build mdBook
-        run: nix develop .#ci --command mdbook build book
+        run: nix develop .#ci-lint --command mdbook build book
 
       - name: Publish to Cloudflare Pages
         uses: cloudflare/wrangler-action@v3
