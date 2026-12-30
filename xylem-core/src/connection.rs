@@ -2024,6 +2024,8 @@ pub struct ConnectionPool<G: ConnectionGroup, ReqId: Eq + Hash + Clone> {
     tx_timestamps: Vec<TxTimestampInfo>,
     /// Whether the group carries datagrams, which are parsed one at a time
     datagram: bool,
+    /// See [`ConnectionGroup::spins_in_poll`].
+    spins_in_poll: bool,
     /// No pending request times out before this (a `timing::time_ns` value);
     /// `None` when none can. May be earlier than the true next deadline.
     next_deadline_ns: Option<u64>,
@@ -2256,6 +2258,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
 
         Ok(Self {
             datagram: group.is_datagram(),
+            spins_in_poll: group.spins_in_poll(),
             group,
             connection_states,
             generation: 0,
@@ -2369,6 +2372,10 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// Whether the connections carry datagrams (see [`ConnectionGroup::is_datagram`])
     pub fn is_datagram(&self) -> bool {
         self.datagram
+    }
+
+    pub(crate) fn spins_in_poll(&self) -> bool {
+        self.spins_in_poll
     }
 
     /// See [`ConnectionGroup::open_ntcp_window`].
@@ -6522,6 +6529,7 @@ pub(crate) mod test_support {
         pub echo: bool,
         /// Report a datagram group; read when the pool is built
         pub datagram: bool,
+        pub spins_in_poll: bool,
         pub user_stream: bool,
         /// The number of sends made when each `flush` was called
         pub flushes: Vec<usize>,
@@ -6636,6 +6644,7 @@ pub(crate) mod test_support {
                 live_timestamps: false,
                 echo: false,
                 datagram: false,
+                spins_in_poll: false,
                 user_stream: false,
                 flushes: Vec::new(),
                 accept_limit: None,
@@ -6827,6 +6836,10 @@ pub(crate) mod test_support {
 
         fn is_datagram(&self) -> bool {
             self.io.lock().unwrap().datagram
+        }
+
+        fn spins_in_poll(&self) -> bool {
+            self.io.lock().unwrap().spins_in_poll
         }
 
         fn flush(&mut self) -> xylem_transport::Result<()> {

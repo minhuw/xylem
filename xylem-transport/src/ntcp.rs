@@ -2308,6 +2308,10 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         }
     }
 
+    fn spins_in_poll(&self) -> bool {
+        self.network.backend().wait_fd().is_none()
+    }
+
     fn poll(&mut self, timeout: Duration, ready: &mut Vec<usize>) -> Result<()> {
         let deadline = self.deadline_after(timeout);
         if self.first_poll_ns.is_none() {
@@ -5472,6 +5476,23 @@ mod tests {
         let err = group.enable_nic_timestamps().unwrap_err();
         assert!(matches!(&err, Error::Config(m) if m.contains("RX hardware")), "{err}");
         assert!(group.clock_calibration().is_none());
+    }
+
+    #[test]
+    fn spinning_poll_counts_the_whole_idle_interval() {
+        let (a, b) = link();
+        let sleeping = client(a);
+        assert!(!sleeping.spins_in_poll());
+        let mut group =
+            NtcpConnectionGroup::new(network_config(CLIENT), NicWire(b, Arc::default())).unwrap();
+        assert!(group.spins_in_poll());
+        CLOCK_AHEAD.with(|c| c.set(group.last_tick));
+        group.clock = || CLOCK_AHEAD.with(|c| c.replace(c.get() + 1_000));
+        group.poll(Duration::from_micros(50), &mut Vec::new()).unwrap();
+        let counters = group.ntcp_counters().unwrap();
+        assert!(counters.polls > 1);
+        assert_eq!(counters.empty_polls, counters.polls);
+        assert_eq!(counters.empty_poll_ns, 50_000);
     }
 
     #[test]

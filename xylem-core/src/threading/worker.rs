@@ -991,7 +991,6 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 }
                 let now_ns = timing::time_ns();
                 let poll_timeout = self.poll_timeout(now_ns, warmup_end_ns);
-                let poll_timeout = self.busy_poll_timeout(poll_timeout, now_ns);
                 if let Err(error) = self.process_responses(poll_timeout) {
                     break Err(error);
                 }
@@ -1147,7 +1146,6 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             let now_ns = timing::time_ns();
 
             let poll_timeout = self.poll_timeout(now_ns, end_ns.min(self.next_bucket));
-            let poll_timeout = self.busy_poll_timeout(poll_timeout, now_ns);
             if let Err(error) = self.process_responses(poll_timeout) {
                 break Err(error);
             }
@@ -1661,7 +1659,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 self.last_io_ns = now_ns;
             }
             let poll_timeout = self.poll_timeout(now_ns, wait_end_ns);
-            self.process_responses(self.busy_poll_timeout(poll_timeout, now_ns))?;
+            self.process_responses(poll_timeout)?;
             let now_ns = timing::time_ns();
             if !self.ready_ids.is_empty() {
                 self.last_io_ns = now_ns;
@@ -2133,13 +2131,14 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     }
 
     /// Bound every receive wait by the experiment deadline, the next
-    /// request timeout, the next connect timeout, any draining-for-reconnect
-    /// TX timestamp deadline, and the next setup deadline. A closed-loop entry
-    /// has no timestamp, so test readiness before interpreting an empty peek.
+    /// request timeout, the next connect timeout, TX timestamp deadlines
+    /// when spinning or draining for reconnect, and the next setup deadline.
+    /// A closed-loop entry has no timestamp, so test readiness before
+    /// interpreting an empty peek.
     fn poll_timeout(&self, now_ns: u64, end_ns: u64) -> Duration {
         let end_ns = self.pool.next_request_deadline().map_or(end_ns, |next| next.min(end_ns));
         let end_ns = self.pool.next_connect_deadline().map_or(end_ns, |next| next.min(end_ns));
-        let end_ns = if self.pool.draining_for_reconnect_count() > 0 {
+        let end_ns = if self.pool.spins_in_poll() || self.pool.draining_for_reconnect_count() > 0 {
             self.pool.next_deferred_deadline().map_or(end_ns, |next| next.min(end_ns))
         } else {
             end_ns
@@ -2150,19 +2149,29 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         } else {
             end_ns.saturating_sub(now_ns)
         };
+        // Let a spinning group drive the transport continuously until the next
+        // send. The preload barrier and deferred TX stamps need worker polls:
+        // neither wakes the transport when it becomes ready.
+        let spin_in_poll =
+            self.pool.spins_in_poll() && !self.pool.is_preloading() && !self.pool.has_deferred();
         let wait_ns = if self.pool.has_ready(now_ns) {
             0
         } else {
-            // Wake a millisecond early and spin for rate-policy precision.
+            let early_ns = if spin_in_poll { 0 } else { 1_000_000 };
             self.pool
                 .peek_next_ready_time()
-                .map_or(remaining_ns, |next| next.saturating_sub(now_ns).saturating_sub(1_000_000))
+                .map_or(remaining_ns, |next| next.saturating_sub(now_ns).saturating_sub(early_ns))
         };
         let wait = Duration::from_nanos(wait_ns.min(remaining_ns));
         // Notice in time that another thread failed
-        match self.run_abort {
+        let wait = match self.run_abort {
             Some(_) => wait.min(ABORT_POLL),
             None => wait,
+        };
+        if spin_in_poll {
+            wait
+        } else {
+            self.busy_poll_timeout(wait, now_ns)
         }
     }
 
@@ -4993,15 +5002,55 @@ mod tests {
 
     #[test]
     fn ready_work_after_send_cap_polls_without_waiting() {
-        let factory = FakeFactory::default();
-        let mut worker = fake_worker(&factory, 32, Box::new(UniformPolicyScheduler::closed_loop()));
-        worker.send_requests().unwrap();
-        assert_eq!(sent_requests(&factory), 16);
-        assert_eq!(worker.pool.peek_next_ready_time(), None);
-        let timeout = worker.poll_timeout(100, 100_000_100);
-        assert_eq!(timeout, Duration::ZERO);
-        worker.process_responses(timeout).unwrap();
-        assert_eq!(factory.0.lock().unwrap().timeouts, vec![Duration::ZERO]);
+        for spins_in_poll in [false, true] {
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().spins_in_poll = spins_in_poll;
+            let mut worker =
+                fake_worker(&factory, 32, Box::new(UniformPolicyScheduler::closed_loop()));
+            worker.send_requests().unwrap();
+            assert_eq!(sent_requests(&factory), 16);
+            assert_eq!(worker.pool.peek_next_ready_time(), None);
+            let timeout = worker.poll_timeout(100, 100_000_100);
+            assert_eq!(timeout, Duration::ZERO);
+            worker.process_responses(timeout).unwrap();
+            assert_eq!(factory.0.lock().unwrap().timeouts, vec![Duration::ZERO]);
+        }
+    }
+
+    #[test]
+    fn spinning_poll_waits_for_the_next_group_send_then_the_window_end() {
+        use crate::scheduler::FixedRatePolicy;
+        for spins_in_poll in [false, true] {
+            let _clock = timing::test_clock::TestClock::start();
+            let factory = FakeFactory::default();
+            factory.0.lock().unwrap().spins_in_poll = spins_in_poll;
+            let mut worker = group_worker(&factory, 2, 1, Box::new(FixedRatePolicy::new(2000.0)));
+            worker.set_busy_poll(Some(Duration::from_micros(50)));
+            worker.config.duration = Duration::from_micros(750);
+            worker.config.drain_timeout = Duration::ZERO;
+            let start = timing::time_ns();
+            worker.run_at(start).unwrap();
+
+            let io = factory.0.lock().unwrap();
+            assert_eq!(io.sent_on, [0, 1]);
+            if spins_in_poll {
+                // One poll each to the 500 us arrival and the end, even inside
+                // the busy budget. The fake reads its clock once on poll entry.
+                assert_eq!(io.timeouts.len(), 2);
+                for (i, deadline) in [500_000, 750_000].into_iter().enumerate() {
+                    let end = io.poll_times[i] - start + io.timeouts[i].as_nanos() as u64;
+                    assert_eq!(end, deadline + timing::test_clock::TICK_NS);
+                }
+            } else {
+                // A sleeping group wakes early for the send, then spins after it.
+                assert_eq!(io.timeouts[0], Duration::ZERO);
+                assert!(io
+                    .poll_times
+                    .iter()
+                    .zip(&io.timeouts)
+                    .any(|(&time, wait)| { time >= start + 500_000 && wait.is_zero() }));
+            }
+        }
     }
 
     #[test]

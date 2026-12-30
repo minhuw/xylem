@@ -595,6 +595,12 @@ pub trait ConnectionGroup {
         false
     }
 
+    /// Whether a positive [`Self::poll`] timeout always spins, without sleeping.
+    /// The worker can leave the spin up to the group until the next send.
+    fn spins_in_poll(&self) -> bool {
+        false
+    }
+
     /// Wait for readable connections
     ///
     /// Clears `ready`, waits up to `timeout` (zero means do not wait), and
