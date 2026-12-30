@@ -1,0 +1,115 @@
+{
+  "query_samples": {
+    "kernel_tcp": {
+      "package": "default",
+      "options": {
+        "port": 6379,
+        "threads": 4,
+        "traffic_groups": [
+          {"name": "redis", "protocol": "redis", "transport": "tcp", "connections_per_thread": 16, "traffic_policy": {"type": "closed-loop"}}
+        ]
+      }
+    },
+    "sparse_logical_threads": {
+      "package": "default",
+      "options": {
+        "traffic_groups": [
+          {"name": "g", "protocol": "redis", "threads": [2, 3], "connections_per_thread": 4, "traffic_policy": {"type": "closed-loop"}}
+        ]
+      }
+    },
+    "explicit_overrides_default_threads": {
+      "package": "default",
+      "options": {
+        "threads": 2,
+        "traffic_groups": [
+          {"name": "g", "protocol": "redis", "threads": [0], "connections_per_thread": 4, "traffic_policy": {"type": "closed-loop"}}
+        ]
+      }
+    },
+    "implicit_dpdk_single_ip": {
+      "package": "ntcp-dpdk",
+      "options": {
+        "ntcp": {"backend": "dpdk", "dpdk": {"local_ips": ["10.70.0.10"], "prefix_len": 24}},
+        "traffic_groups": [
+          {"name": "dpdk1", "protocol": "xylem-echo", "transport": "ntcp", "target": "10.70.0.2:9000", "connections_per_thread": 2, "traffic_policy": {"type": "closed-loop"}}
+        ]
+      }
+    },
+    "local_unix": {
+      "package": "default",
+      "options": {
+        "traffic_groups": [
+          {"name": "local", "protocol": "stream", "transport": "unix", "target": "/tmp/xylem.sock", "threads": [0, 1], "connections_per_thread": 2, "traffic_policy": {"type": "closed-loop"}, "protocol_config": {"direction": "send", "bytes": 1048576}}
+        ]
+      }
+    },
+    "ntcp_dpdk_mtu9000": {
+      "package": "ntcp-dpdk",
+      "options": {
+        "port": 11211,
+        "ntcp": {"backend": "dpdk", "mtu": 9000, "dpdk": {"local_ip_start": "10.80.0.100", "device_args": "dv_flow_en=1"}},
+        "traffic_groups": [
+          {"name": "mc", "protocol": "memcached-binary", "transport": "ntcp", "threads": [2, 3], "connections_per_thread": 16, "traffic_policy": {"type": "closed-loop"}}
+        ]
+      }
+    },
+    "ntcp_dpdk_no_huge": {
+      "package": "ntcp-dpdk",
+      "options": {
+        "ntcp": {"backend": "dpdk", "dpdk": {"device": "net_tap0", "eal_args": ["--no-huge"], "local_ips": ["10.70.0.10"], "prefix_len": 24}},
+        "traffic_groups": [
+          {"name": "vdev", "protocol": "xylem-echo", "transport": "ntcp", "target": "10.70.0.2:9000", "connections_per_thread": 2, "traffic_policy": {"type": "closed-loop"}}
+        ]
+      }
+    },
+    "ntcp_mlx5": {
+      "package": "ntcp-dpdk",
+      "options": {
+        "ntcp": {"backend": "mlx5", "mlx5": {"local_ip_start": "10.80.0.50"}},
+        "traffic_groups": [
+          {"name": "mlx5", "protocol": "xylem-echo", "transport": "ntcp", "threads": [0, 1], "connections_per_thread": 8, "traffic_policy": {"type": "closed-loop"}}
+        ]
+      }
+    },
+    "rdma": {
+      "package": "rdma",
+      "options": {
+        "rdma": {"slots": 64},
+        "traffic_groups": [
+          {"name": "rdma", "protocol": "masstree", "transport": "rdma", "connections_per_thread": 4, "traffic_policy": {"type": "closed-loop"}}
+        ]
+      }
+    },
+    "invalid_missing_local_ip": {
+      "package": "ntcp-dpdk",
+      "expect_valid_options": false,
+      "options": {
+        "ntcp": {"backend": "dpdk", "dpdk": {}},
+        "traffic_groups": [
+          {"name": "bad", "protocol": "redis", "transport": "ntcp", "connections_per_thread": 1, "traffic_policy": {"type": "closed-loop"}}
+        ]
+      }
+    },
+    "invalid_both_local_ip_sources": {
+      "package": "ntcp-dpdk",
+      "expect_valid_options": false,
+      "options": {
+        "ntcp": {"backend": "dpdk", "dpdk": {"local_ips": ["10.80.0.10"], "local_ip_start": "10.80.0.10"}},
+        "traffic_groups": [
+          {"name": "bad", "protocol": "redis", "transport": "ntcp", "connections_per_thread": 1, "traffic_policy": {"type": "closed-loop"}}
+        ]
+      }
+    },
+    "invalid_unknown_option": {
+      "package": "default",
+      "expect_valid_options": false,
+      "options": {
+        "unknown_field": 123,
+        "traffic_groups": [
+          {"name": "bad", "protocol": "redis", "connections_per_thread": 1, "traffic_policy": {"type": "closed-loop"}}
+        ]
+      }
+    }
+  }
+}

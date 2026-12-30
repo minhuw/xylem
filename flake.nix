@@ -89,11 +89,26 @@
         };
         inherit (buildRule "native") rustPlatform;
 
+        queryLib = import ./query.nix { inherit (pkgs) lib; };
+        planPython = pkgs.python3.withPackages (ps: [ ps.tomli-w ]);
+        installPlan = ''
+          install -Dm755 ${./tools/xylem_plan.py} $out/bin/xylem-plan
+          substituteInPlace $out/bin/xylem-plan \
+            --replace-fail '#!/usr/bin/env python3' '#!${planPython}/bin/python3 -IB'
+        '';
+
         # xylem built by the build rule at march
         packagesFor = march:
           let rule = buildRule march; in
           {
-            default = rule.rustPlatform.buildRustPackage (commonPackage // rule.rustflags);
+            default = rule.rustPlatform.buildRustPackage (commonPackage // rule.rustflags // {
+              passthru = (commonPackage.passthru or { }) // {
+                query = queryLib.makeQuery {
+                  variant = "default";
+                  features = [ "evalsync" ];
+                };
+              };
+            });
           };
 
         # The DPDK and the libraries that `pkg-config --static libdpdk` names,
@@ -145,6 +160,12 @@
             package = rule.rustPlatform.buildRustPackage (commonPackage // rule.rustflags // {
               buildFeatures = [ "xylem-cli/evalsync" "xylem-cli/ntcp-dpdk" "xylem-cli/ntcp-mlx5" ];
               buildInputs = buildInputs ++ inputs;
+              passthru = (commonPackage.passthru or { }) // {
+                query = queryLib.makeQuery {
+                  variant = if march == "native" then "ntcp-dpdk" else "ntcp-dpdk-${march}";
+                  features = [ "evalsync" "ntcp-dpdk" "ntcp-mlx5" ];
+                };
+              };
             });
           };
 
@@ -208,6 +229,9 @@
           # is set in the cargo profile (the cargo build hook already turns its stripping off).
           separateDebugInfo = true;
           CARGO_PROFILE_RELEASE_DEBUG = "limited";
+
+          # Install Rhea v1 plan entrypoint beside bin/xylem inside the same package
+          postInstall = installPlan;
 
           # Rhea's bench packaging contract: debug/share/rhea/sources has the source trees that DWARF
           # paths refer to, in a directory for each component; profilers then need nothing else.
@@ -274,7 +298,7 @@
             # tests/ntcp/loss_vs_linux.sh
             pkgs.redis
             pkgs.nodejs # Runs the HTML report's JavaScript in its test
-            pkgs.python3 # tests/ntcp/tun_netns.sh, tools/tfs-predict-request.py
+            (pkgs.python3.withPackages (ps: [ ps.tomli-w ps.jsonschema ])) # tests/ntcp/tun_netns.sh, tools/xylem_plan.py, tests/query/test_query_plan.py
 
             # Additional utilities
             pkgs.tokei # Code statistics
@@ -402,6 +426,12 @@
           rdma = rustPlatform.buildRustPackage (commonPackage // (buildRule "native").rustflags // {
             buildFeatures = [ "xylem-cli/evalsync" "xylem-cli/rdma" ];
             buildInputs = buildInputs ++ [ pkgs.rdma-core ];
+            passthru = (commonPackage.passthru or { }) // {
+              query = queryLib.makeQuery {
+                variant = "rdma";
+                features = [ "evalsync" "rdma" ];
+              };
+            };
           });
         };
 
@@ -461,6 +491,32 @@
               bash ${./tests/zmq/command_chunks.sh} ${drvs.default}/bin/xylem ${drvs.ntcp-dpdk}/bin/xylem ${drvs.rdma}/bin/xylem
               touch $out
             '';
+            # Rhea v1 query + plan contract tests (pkg.query + installed bin/xylem-plan + schema validation)
+            query-plan =
+              let
+                cases = builtins.fromJSON (builtins.readFile ./tests/query/cases.json);
+                evalSample = s:
+                  let
+                    pkg = drvs.${s.package};
+                    q = pkg.query { role = s.role or "client"; options = s.options; };
+                  in
+                  {
+                    query = q;
+                    inherit (s) options;
+                    expect_valid_options = s.expect_valid_options or true;
+                  };
+                samplesJson = pkgs.writeText "xylem-query-samples.json" (builtins.toJSON (builtins.mapAttrs (_: evalSample) cases.query_samples));
+                planBin = pkgs.runCommand "xylem-plan-wrapper" { } installPlan;
+                testPython = pkgs.python3.withPackages (ps: [ ps.tomli-w ps.jsonschema ]);
+              in
+              pkgs.runCommand "xylem-query-plan-test" { nativeBuildInputs = [ testPython ]; } ''
+                QUERY_SAMPLES_JSON=${samplesJson} \
+                XYLEM_PLAN_BIN=${planBin}/bin/xylem-plan \
+                XYLEM_SCHEMA_PATH=${./schema/profile.schema.json} \
+                XYLEM_CASES_PATH=${./tests/query/cases.json} \
+                  python3 -IB ${./tests/query/test_query_plan.py}
+                touch $out
+              '';
           }
         );
       }
