@@ -11,7 +11,7 @@
     # The DPDK SDK of the `ntcp-dpdk` feature, from the ntcp commit that
     # xylem-transport/Cargo.toml pins; built from this flake's nixpkgs
     ntcp = {
-      url = "github:minhuw/ntcp/e04e4190b0f2aa1033eb4c3d6ba4069bbc6be94a";
+      url = "github:minhuw/ntcp/702a718f347a60cffe045787cea45d22f818d99d";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     # Stackbench's build rule (deps/libs/native) and provenance gates
@@ -191,7 +191,7 @@
             lockFile = ./Cargo.lock;
             # One hash covers every crate of a git repository at its pinned rev
             outputHashes = {
-              "ntcp-native-0.0.1" = "sha256-G6ySJ7eXZxdU8GAEFQDwfUlYARTCXduSJN5snkMtECo=";
+              "ntcp-native-0.0.1" = "sha256-SbRG7Abw49XaKbEB50+aJgT+YV7DrQahHH2DzRtpaNo=";
             };
           };
 
