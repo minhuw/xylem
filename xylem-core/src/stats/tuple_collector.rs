@@ -245,8 +245,8 @@ impl Reservoir {
 /// discernible value is 1, as every policy makes them, counts a value: the
 /// index of its count in the crate's counts array, called its bin here.
 ///
-/// This mirrors the crate's private index arithmetic, so a map of bins to
-/// counts holds what the crate's counts array holds, without the
+/// This mirrors the crate's private index arithmetic, so a list of (bin,
+/// count) pairs holds what the crate's counts array holds, without the
 /// zero counts of every bin up to the largest value.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct HdrLayout {
@@ -347,17 +347,14 @@ impl HdrLayout {
 #[derive(Debug, Clone, PartialEq)]
 struct HdrBins {
     layout: HdrLayout,
-    counts: FastHashMap<u32, u64>,
+    /// (bin, count) of every bin with a count, in ascending bin order
+    counts: Vec<(u32, u64)>,
     total: u64,
 }
 
 impl HdrBins {
     fn new(layout: HdrLayout) -> Self {
-        Self {
-            layout,
-            counts: FastHashMap::default(),
-            total: 0,
-        }
+        Self { layout, counts: Vec::new(), total: 0 }
     }
 
     /// Record `value`; returns whether it was clamped to the highest
@@ -379,15 +376,38 @@ impl HdrBins {
 
     fn add(&mut self, bin: usize, count: u64) {
         let bin = u32::try_from(bin).expect("HDR bin fits in u32");
-        let bin_count = self.counts.entry(bin).or_default();
-        *bin_count = bin_count.saturating_add(count);
+        match self.counts.binary_search_by_key(&bin, |&(b, _)| b) {
+            Ok(i) => self.counts[i].1 = self.counts[i].1.saturating_add(count),
+            Err(i) => self.counts.insert(i, (bin, count)),
+        }
         self.total = self.total.saturating_add(count);
     }
 
     fn merge(&mut self, other: &Self) {
-        for (&bin, &count) in &other.counts {
-            self.add(bin as usize, count);
+        if self.counts.is_empty() {
+            self.counts.clone_from(&other.counts);
+            self.total = other.total;
+            return;
         }
+        let mut merged = Vec::with_capacity(self.counts.len() + other.counts.len());
+        let (mut mine, mut theirs) =
+            (self.counts.iter().peekable(), other.counts.iter().peekable());
+        loop {
+            let next = match (mine.peek(), theirs.peek()) {
+                (Some(&&(a, x)), Some(&&(b, y))) if a == b => {
+                    mine.next();
+                    theirs.next();
+                    (a, x.saturating_add(y))
+                }
+                (Some(&&(a, _)), Some(&&(b, _))) if b < a => *theirs.next().unwrap(),
+                (Some(_), _) => *mine.next().unwrap(),
+                (None, Some(_)) => *theirs.next().unwrap(),
+                (None, None) => break,
+            };
+            merged.push(next);
+        }
+        self.counts = merged;
+        self.total = self.total.saturating_add(other.total);
     }
 
     /// Add every count of the crate's histogram `hist`
@@ -399,7 +419,7 @@ impl HdrBins {
 
     /// Add every count to the crate's histogram `hist`
     fn add_to(&self, hist: &mut Histogram<u64>) -> Result<(), &'static str> {
-        for (&bin, &count) in &self.counts {
+        for &(bin, count) in &self.counts {
             hist.record_n(self.layout.lowest(bin as usize), count)
                 .map_err(|_| "HDR histogram merge failed")?;
         }
@@ -407,11 +427,11 @@ impl HdrBins {
     }
 
     /// `Histogram::value_at_quantile` of the same counts
-    fn value_at_quantile(&self, sorted_counts: &[(u32, u64)], quantile: f64) -> u64 {
+    fn value_at_quantile(&self, quantile: f64) -> u64 {
         let quantile = if quantile > 1.0 { 1.0 } else { quantile };
         let count_at_quantile = ((quantile * self.total as f64).ceil() as u64).max(1);
         let mut total_to_current_bin = 0u64;
-        for &(bin, count) in sorted_counts {
+        for &(bin, count) in &self.counts {
             total_to_current_bin += count;
             if total_to_current_bin >= count_at_quantile {
                 return if quantile == 0.0 {
@@ -520,8 +540,7 @@ impl LatencyStorage {
     /// Storage like [`Self::from_policy`]'s whose memory grows with the
     /// latencies recorded: an HDR histogram keeps only its bins with a
     /// count. Its percentiles, counts and merges are those of the policy's
-    /// histogram. Recording updates a bin by hash lookup. Percentile queries
-    /// sort the populated bins once per batch.
+    /// histogram; recording costs a search of its bins.
     pub fn compact_from_policy(policy: &SamplingPolicy) -> Self {
         let SamplingPolicy::HdrHistogram { sigfigs, max_value_us } = policy else {
             return Self::from_policy(policy);
@@ -722,9 +741,7 @@ impl LatencyStorage {
                 ps.iter().map(|&p| hist.value_at_quantile(p)).collect()
             }
             Quantiles::HdrBins { bins, .. } => {
-                let mut counts: Vec<_> = bins.counts.iter().map(|(&bin, &n)| (bin, n)).collect();
-                counts.sort_unstable();
-                ps.iter().map(|&p| bins.value_at_quantile(&counts, p)).collect()
+                ps.iter().map(|&p| bins.value_at_quantile(p)).collect()
             }
         }
     }
@@ -2179,7 +2196,7 @@ impl TupleStatsCollector {
                     Quantiles::HdrHistogram { hist, .. } => hist.iter_recorded().for_each(|bin| {
                         add(counts, bin.value_iterated_to(), bin.count_at_value());
                     }),
-                    Quantiles::HdrBins { bins, .. } => bins.counts.iter().for_each(|(&bin, &n)| {
+                    Quantiles::HdrBins { bins, .. } => bins.counts.iter().for_each(|&(bin, n)| {
                         add(counts, bins.layout.highest(bin as usize), n);
                     }),
                     _ => unreachable!(),
@@ -4988,7 +5005,7 @@ mod tests {
 
     /// Everything a storage reports
     fn storage_outputs(storage: &LatencyStorage) -> String {
-        let ps = [0.5, 0.0, 1e-9, 0.25, 0.9, 0.99, 0.999, 0.99999, 1.0, 1.5];
+        let ps = [0.0, 1e-9, 0.25, 0.5, 0.9, 0.99, 0.999, 0.99999, 1.0, 1.5];
         format!(
             "{:?} {} {} {:?} {:?} {:?} {:?} {:?}",
             storage.percentiles(&ps),
