@@ -813,10 +813,10 @@ pub struct NicClockCalibration {
     pub outliers: usize,
     /// Readings refused because a clock did not move forward
     pub rejected_samples: u64,
-    /// Receives whose RX hardware timestamp was converted
+    /// Reads whose last byte had a convertible RX hardware timestamp
     pub converted_rx_stamps: u64,
-    /// Receives without a convertible RX hardware timestamp; their requests
-    /// have no kernel split
+    /// Reads whose last byte lacked a convertible RX hardware timestamp.
+    /// Earlier replies in the same read can still have a kernel split.
     pub unconverted_rx_stamps: u64,
 }
 

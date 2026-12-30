@@ -265,10 +265,10 @@ pub struct ClockCalibrationReport {
     pub outliers: usize,
     /// Paired readings refused because a clock did not move forward
     pub rejected_samples: u64,
-    /// Receives whose hardware timestamp was converted
+    /// Reads whose last byte had a convertible RX hardware timestamp
     pub converted: u64,
-    /// Receives without a hardware timestamp of the NIC clock, or read
-    /// before the first fit: their latencies have no kernel split
+    /// Reads whose last byte lacked a convertible RX hardware timestamp.
+    /// Earlier replies in the same read can still have a kernel split.
     pub unconverted: u64,
 }
 
@@ -597,6 +597,15 @@ pub trait ConnectionGroup {
         _ready_at: Option<&Timestamp>,
     ) -> Result<RecvOutcome> {
         self.recv(conn_id, buf)
+    }
+
+    /// Timestamp of the byte at absolute stream `offset` in the most recent
+    /// successful read. Keep `read`'s cycles and replace its kernel timestamp
+    /// where the stream reports timestamps by byte range, including gaps.
+    /// The default uses the read's timestamp for every byte.
+    #[inline]
+    fn recv_timestamp_at(&mut self, read: Timestamp, _offset: u64) -> Timestamp {
+        read
     }
 
     /// Whether the group's connections carry datagrams rather than a byte stream

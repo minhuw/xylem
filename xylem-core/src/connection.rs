@@ -229,10 +229,10 @@ impl ReadTime {
         if self.timestamp.cycles() >= sent.cycles() {
             return self.timestamp;
         }
-        *self.after_write.get_or_insert_with(|| {
-            let now = Timestamp::now();
-            self.timestamp.kernel().map_or(now, |kernel| now.with_kernel(kernel))
-        })
+        // Later sends share only the cycle sample. Their replies may end in
+        // different packets of this read.
+        let now = *self.after_write.get_or_insert_with(Timestamp::now);
+        self.timestamp.kernel().map_or(now, |kernel| now.with_kernel(kernel))
     }
 }
 
@@ -1809,7 +1809,8 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         self.recv_buffer[self.recv_len..needed].copy_from_slice(data);
         let mut responses = ReadBatch::new();
         let mut time = ReadTime::new(recv_ts);
-        self.process_received(data.len(), &mut time, false, &mut responses, process_fn)?;
+        let at = |_| recv_ts;
+        self.process_received(data.len(), &mut time, at, false, &mut responses, process_fn)?;
         Ok(responses.into_vec())
     }
 
@@ -1845,6 +1846,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         &mut self,
         len: usize,
         read_time: &mut ReadTime,
+        mut timestamp_at: impl FnMut(u64) -> Timestamp,
         accepts_unsolicited: bool,
         responses: &mut ReadBatch<ReqId>,
         mut process_fn: F,
@@ -1895,6 +1897,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             let error = error
                 .map(|error| self.error_replies.report(self.group_id, self.connection_id, &error))
                 .transpose()?;
+            read_time.timestamp = timestamp_at(self.recv_consumed + cursor as u64 - 1);
             match self.complete(req_id, read_time, false, accepts_unsolicited, error, miss) {
                 Ok(Some(completion)) => responses.push(completion),
                 Ok(None) => {}
@@ -3456,7 +3459,14 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         let parsed = if self.datagram {
             state.process_datagram(len, &mut read_time, accepts_unsolicited, responses, process_fn)
         } else {
-            state.process_received(len, &mut read_time, accepts_unsolicited, responses, process_fn)
+            state.process_received(
+                len,
+                &mut read_time,
+                |offset| self.group.recv_timestamp_at(timestamp, offset),
+                accepts_unsolicited,
+                responses,
+                process_fn,
+            )
         };
         if let Err(error) = parsed {
             responses.clear();
@@ -6099,13 +6109,14 @@ mod tests {
 
     #[test]
     fn error_replies_complete_their_requests_with_a_kind() {
+        let ready = Timestamp::now();
         for datagram in [false, true] {
             let (factory, mut pool) = fake_pool(datagram, 8);
             for id in 1..=5 {
                 pool.send(0, &[0], id, false).unwrap();
             }
-            // Pipelined successes and error replies, in one read
-            let data = [
+            // Pipelined successes and error replies, completed in one read
+            let mut data = [
                 frame(1, 8),
                 error_frame(2, "WRONGTYPE"),
                 frame(3, 8),
@@ -6113,9 +6124,35 @@ mod tests {
                 error_frame(5, "WRONGTYPE"),
             ]
             .concat();
+            if !datagram {
+                // Consume four stream bytes and buffer part of the first reply.
+                let prefix = [b"Frag".to_vec(), data.drain(..3).collect()].concat();
+                factory.0.lock().unwrap().responses.push_back(Ok(prefix));
+                assert!(pool.recv_responses(0, parse_error_frame).unwrap().is_empty());
+                // The poll preceded the sends. Only the later cycle sample is shared.
+                factory.0.lock().unwrap().timestamp = ready;
+                pool.group.timestamp_at = |read, byte| match byte {
+                    11 | 28 | 36 | 64 => read.with_kernel(sw(100 + byte)),
+                    47 => read,
+                    _ => panic!("unexpected last byte {byte}"),
+                };
+                let state = pool.get_state_mut(0).unwrap();
+                state.set_tx_timestamp(2, true, sw(100), &mut Vec::new());
+            }
             factory.0.lock().unwrap().responses.push_back(Ok(data));
             let responses = pool.recv_responses(0, parse_error_frame).unwrap();
             assert_eq!(pool.get_state(0).unwrap().pending_count(), 0);
+            if !datagram {
+                let split = |i: usize| responses[i].breakdown.kernel.unwrap();
+                assert_eq!(split(0).network_server.as_nanos(), 11);
+                assert_eq!(split(1).network_server.as_nanos(), 28);
+                assert_eq!(split(0).user_round_trip, split(1).user_round_trip);
+                assert!(responses[2].deferred);
+                let mut samples = Vec::new();
+                pool.get_state_mut(0).unwrap().set_tx_timestamp(3, true, sw(100), &mut samples);
+                assert_eq!(samples[0].latency.as_nanos(), 36);
+                assert_eq!(responses[3].breakdown.miss, Some(crate::stats::SplitMiss::TxAndRx));
+            }
             let kinds: Vec<_> = responses
                 .iter()
                 .map(|r| (r.id, r.bytes_consumed, r.error.map(|kind| pool.error_kind(0, kind))))
@@ -6123,7 +6160,7 @@ mod tests {
             assert_eq!(
                 kinds,
                 [
-                    (1, 8, None),
+                    (1, if datagram { 8 } else { 12 }, None),
                     (2, 17, Some("WRONGTYPE")),
                     (3, 8, None),
                     (4, 11, Some("OOM")),
@@ -6737,6 +6774,7 @@ pub(crate) mod test_support {
     pub struct FakeGroup {
         io: Arc<Mutex<FakeIo>>,
         connections: usize,
+        pub(super) timestamp_at: fn(Timestamp, u64) -> Timestamp,
     }
 
     impl FakeGroup {
@@ -6882,6 +6920,10 @@ pub(crate) mod test_support {
                 io.timestamp
             };
             Ok(RecvOutcome::Data { len: data.len(), timestamp })
+        }
+
+        fn recv_timestamp_at(&mut self, read: Timestamp, offset: u64) -> Timestamp {
+            (self.timestamp_at)(read, offset)
         }
 
         fn is_datagram(&self) -> bool {
@@ -7143,7 +7185,11 @@ pub(crate) mod test_support {
         type Group = FakeGroup;
 
         fn create_group(&self) -> xylem_transport::Result<Self::Group> {
-            Ok(FakeGroup { io: self.0.clone(), connections: 0 })
+            Ok(FakeGroup {
+                io: self.0.clone(),
+                connections: 0,
+                timestamp_at: |read, _| read,
+            })
         }
     }
 }

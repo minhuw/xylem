@@ -114,8 +114,8 @@ const UNITS_PER_SECOND: u64 = 1_000_000_000;
 ///
 /// Each unread segment takes one: ntcp joins neighbours only if their
 /// timestamps are equal, and a NIC's are not. With all taken, ntcp drops the
-/// timestamp of the segment that arrives, so a response read late loses its
-/// last byte's, the only one a read reports. This many hold a response of
+/// timestamp of the segment that arrives, so a response read late can lose
+/// its last byte's timestamp. This many hold a response of
 /// 128 KiB at an MTU of 1500, however late it is read: 91 full segments, or
 /// 96 from a server that writes 4 KiB at a time. They take 10 KiB a
 /// connection (80 bytes each) from its start, and ntcp compares each
@@ -574,6 +574,12 @@ struct NicClock {
     rejected_samples: u64,
     converted: u64,
     unconverted: u64,
+    /// Sorted spans of the last read, shared by all connections in the group.
+    rx_ranges: Box<[RxReadTimestamps]>,
+    rx_count: usize,
+    rx_end: u64,
+    /// Last span converted for a message, keyed by its exclusive end.
+    rx_cached: (u64, Option<KernelTimestamp>),
 }
 
 impl NicClock {
@@ -590,27 +596,18 @@ impl NicClock {
         }
     }
 
-    /// A read's hardware timestamp on the group's clock, if it has one of
-    /// this NIC's clock and a fit exists
+    /// A hardware timestamp on the group's clock, if it belongs to this NIC
+    /// and a fit exists.
     fn convert<P: PacketIo>(
-        &mut self,
+        &self,
         network: &Network<P>,
-        stamps: Option<RxReadTimestamps>,
+        stamps: Option<&RxReadTimestamps>,
     ) -> Option<KernelTimestamp> {
         let nanos = stamps
             .and_then(|stamps| stamps.timestamps.hardware)
             .filter(|stamp| network.backend_clock(stamp.clock) == Some(self.clock))
-            .and_then(|stamp| self.calibration.to_caller(stamp.value));
-        match nanos {
-            Some(nanos) => {
-                self.converted += 1;
-                Some(KernelTimestamp { nanos, clock: KernelClock::NicCalibrated })
-            }
-            None => {
-                self.unconverted += 1;
-                None
-            }
-        }
+            .and_then(|stamp| self.calibration.to_caller(stamp.value))?;
+        Some(KernelTimestamp { nanos, clock: KernelClock::NicCalibrated })
     }
 
     fn report(&self) -> ClockCalibrationReport {
@@ -873,9 +870,9 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     /// [`NIC_RX_TIMESTAMP_RANGES`]) and `tx_timestamp_phases` (a connection's
     /// most requests in flight plus [`NIC_TX_TIMESTAMP_SPARE`]). From then
     /// on each send requests ntcp's Scheduled TX timestamp, reported by
-    /// `poll_tx_timestamps`, and each receive converts the RX hardware
-    /// timestamp of its last byte to the group's clock with a calibration
-    /// fitted from paired clock readings. Takes the first readings before
+    /// `poll_tx_timestamps`. Reads and individual responses use the RX hardware
+    /// timestamp of their own last byte, converted to the group's clock with
+    /// a fit from paired clock readings. Takes the first readings before
     /// it returns (about 100 ms), so that receives right after it have a fit.
     pub fn enable_nic_timestamps(&mut self) -> Result<()> {
         let config = self.network.config();
@@ -893,6 +890,11 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         })?;
         let calibration =
             ClockCalibration::new(CALIBRATION_WINDOW).expect("the window is within ntcp's bounds");
+        let empty = RxReadTimestamps {
+            start: 0,
+            end: 0,
+            timestamps: Default::default(),
+        };
         let mut nic = NicClock {
             clock,
             calibration,
@@ -901,6 +903,10 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             rejected_samples: 0,
             converted: 0,
             unconverted: 0,
+            rx_ranges: vec![empty; config.rx_timestamp_ranges].into_boxed_slice(),
+            rx_count: 0,
+            rx_end: 0,
+            rx_cached: (0, None),
         };
         for sample in 0..CALIBRATION_SEED_SAMPLES {
             if sample > 0 {
@@ -2286,8 +2292,17 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         ready_at: Option<&Timestamp>,
     ) -> Result<RecvOutcome> {
         let conn = self.slots.handle(conn_id)?;
-        match self.network.try_read(conn, buf) {
-            Ok(ReadOutcome::Data { len, last_byte_timestamps, .. }) => {
+        let read = if let Some(nic) = &mut self.nic {
+            let result = self.network.try_read_with_rx_ranges(conn, buf, &mut nic.rx_ranges);
+            result.map(|(read, count)| {
+                nic.rx_count = count;
+                read
+            })
+        } else {
+            self.network.try_read(conn, buf)
+        };
+        match read {
+            Ok(ReadOutcome::Data { len, range, last_byte_timestamps }) => {
                 let mut timestamp = Timestamp::received(ready_at, None);
                 // ntcp's `try_read` copies min(buf.len(), readable bytes) as
                 // of the call (ntcp-native `Network::try_read`, confirmed by
@@ -2296,8 +2311,15 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
                 // Readable event for the next arrival
                 self.slots.set_readable(conn_id, len == buf.len());
                 if let Some(nic) = &mut self.nic {
-                    if let Some(stamp) = nic.convert(&self.network, last_byte_timestamps) {
+                    nic.rx_end = range.end;
+                    nic.rx_cached = (0, None);
+                    // Calibration reports count reads, independent of message boundaries.
+                    let stamp = nic.convert(&self.network, last_byte_timestamps.as_ref());
+                    if let Some(stamp) = stamp {
+                        nic.converted += 1;
                         timestamp = timestamp.with_kernel(stamp);
+                    } else {
+                        nic.unconverted += 1;
                     }
                 }
                 Ok(RecvOutcome::Data { len, timestamp })
@@ -2315,6 +2337,24 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
             }
             Err(e) => Err(self.network_error("ntcp recv", e)),
         }
+    }
+
+    fn recv_timestamp_at(&mut self, read: Timestamp, offset: u64) -> Timestamp {
+        let Some(nic) = &mut self.nic else {
+            return read;
+        };
+        let ranges = &nic.rx_ranges[..nic.rx_count];
+        let index = ranges.partition_point(|span| span.end <= offset);
+        let Some(span) = ranges.get(index).filter(|span| span.start <= offset) else {
+            return Timestamp::received(Some(&read), None);
+        };
+        if span.end == nic.rx_end {
+            return read;
+        }
+        if span.end != nic.rx_cached.0 {
+            nic.rx_cached = (span.end, nic.convert(&self.network, Some(span)));
+        }
+        Timestamp::received(Some(&read), nic.rx_cached.1)
     }
 
     fn spins_in_poll(&self) -> bool {
@@ -5410,7 +5450,24 @@ mod tests {
             };
             assert!(buf[..len] == data[..], "round {round}: another echo");
             assert!(timestamp.kernel().is_some(), "round {round}: no stamp, {held:?}");
+            let nic = group.nic.as_mut().unwrap();
+            assert_eq!(nic.rx_count, held.retained_ranges);
+            let first = nic.rx_ranges[0];
+            let last = nic.rx_ranges[nic.rx_count - 1];
+            // Leave one byte uncovered and one span without hardware metadata.
+            nic.rx_ranges[1].start += 1;
+            let third = nic.rx_ranges[2].start;
+            nic.rx_ranges[2].timestamps.hardware = None;
+            let start = group.recv_timestamp_at(timestamp, first.start);
+            assert_eq!(start.cycles(), timestamp.cycles());
+            assert!(start.kernel().unwrap().nanos < timestamp.kernel().unwrap().nanos);
+            assert_eq!(group.recv_timestamp_at(timestamp, first.end - 1).kernel(), start.kernel());
+            assert_eq!(group.recv_timestamp_at(timestamp, first.end).kernel(), None);
+            assert!(group.recv_timestamp_at(timestamp, first.end + 1).kernel().is_some());
+            assert_eq!(group.recv_timestamp_at(timestamp, third).kernel(), None);
+            assert_eq!(group.recv_timestamp_at(timestamp, last.start).kernel(), timestamp.kernel());
         }
+        assert_eq!(group.clock_calibration().unwrap().converted, 5);
         assert_eq!(group.clock_calibration().unwrap().unconverted, 0);
         group.close_all().unwrap();
         stop.store(true, Ordering::Relaxed);
