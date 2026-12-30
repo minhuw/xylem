@@ -329,6 +329,7 @@ def plan(text: str, *, xylem_bin: Path | None = None, dpdk_queue_pages: int | No
             "env": {},
             "cpus": list(cpus),
             "completion": "driver",
+            "allowed_exit_codes": [0, 2, 3],
             "ready": None,
             "sync_agents": ["xylem"],
             "stop": {"signal": "SIGINT", "timeout_s": DEFAULT_STOP_TIMEOUT_S},

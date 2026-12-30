@@ -188,6 +188,7 @@ class TestQueryPlanContract(unittest.TestCase):
             task = out["tasks"][0]
             self.assertEqual((out["version"], out["hooks"]), (1, {}))
             self.assertEqual((task["name"], task["completion"], task["ready"], task["sync_agents"]), ("xylem", "driver", None, ["xylem"]))
+            self.assertEqual(task["allowed_exit_codes"], [0, 2, 3])
             self.assertEqual((task["cpus"], task["stop"]), (req["cpus"], {"signal": "SIGINT", "timeout_s": 30}))
             profile_path = Path(req["workdir"]) / "xylem_profile.toml"
             self.assertTrue(task["argv"][0].endswith("/xylem") and task["argv"][1:] == ["-P", str(profile_path)])
