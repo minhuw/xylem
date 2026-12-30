@@ -1,6 +1,8 @@
 //! Scan decisions from finished, equally spaced buckets.
+use crate::output::Outcome;
 use crate::thresholds::T95;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 pub type Block = BTreeMap<i32, u64>;
 const T99: [f64; 14] = [
@@ -88,15 +90,54 @@ pub struct Look {
     pub decisions: Vec<serde_json::Value>,
 }
 
-impl Look {
-    pub fn next_reason(&self, role: &str) -> &'static str {
-        if self.over {
-            "Over"
-        } else if role == "confirm" && !self.below {
-            "Undecided"
-        } else {
-            "Held"
+/// The live look and the finished load can cover different windows. Some
+/// outcomes also take precedence over the timeout and cap checks.
+#[derive(Clone, Copy)]
+pub struct Measurement<'a> {
+    pub look: &'a Look,
+    pub outcome: &'a Outcome,
+    pub timed_out: u64,
+    pub cap_blocked: bool,
+    pub shortened: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Held,
+    Undecided,
+    Over,
+    Capped,
+    Retry,
+    Stop(&'static str),
+}
+
+impl Action {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Held => "Held",
+            Self::Undecided => "Undecided",
+            Self::Over => "Over",
+            Self::Capped => "Over (cap-blocked sends)",
+            Self::Retry => "Invalid. Retry at full duration",
+            Self::Stop(reason) => reason,
         }
+    }
+}
+
+impl Look {
+    fn live_action(&self, role: &str) -> Action {
+        if self.over {
+            Action::Over
+        } else if role == "confirm" && !self.below {
+            Action::Undecided
+        } else {
+            Action::Held
+        }
+    }
+
+    /// The live signal alone, before the load finishes.
+    pub fn next_reason(&self, role: &str) -> &'static str {
+        self.live_action(role).reason()
     }
 
     pub fn decide(
@@ -142,6 +183,8 @@ pub struct Search {
     upwards: bool,
     pub limit_found: bool,
     pub invalid_confirmation: bool,
+    revoked: bool,
+    pub retry: bool,
     pub affected: Option<bool>,
     order: Vec<f64>,
     points: Vec<(f64, Option<f64>)>,
@@ -162,17 +205,90 @@ impl Search {
         self.low
     }
 
-    pub fn advance(&mut self, rate: f64, look: &Look, seed: u64, invalid: bool) -> Option<f64> {
-        if self.role == "confirm" && invalid {
-            self.invalid_confirmation = true;
-            // A live overload can still rule a rate out if there's a low to try.
-            // An invalid load can never show that a rate holds.
-            if !look.over || self.low == 0.0 {
-                return None;
-            }
+    pub fn cap(&self, duration: Duration) -> Duration {
+        if self.role == "search" && !self.retry {
+            duration / 4
+        } else {
+            duration
         }
-        let (q, over) = (look.p99, look.over);
+    }
+
+    pub fn limit_confirmed(&self) -> bool {
+        self.limit_found && !self.invalid_confirmation && !self.revoked && !self.retry
+    }
+
+    fn action(&self, m: &Measurement<'_>) -> Action {
+        let invalid = if self.role == "confirm" {
+            Action::Stop("The confirmation was invalid.")
+        } else {
+            Action::Stop("The load was invalid.")
+        };
+        match (m.outcome.name.as_str(), m.outcome.reason.as_str()) {
+            ("fault", _) => Action::Stop("The load reported a fault."),
+            ("invalid", "client idle time") => Action::Stop("Client idle time too low."),
+            ("invalid", "client idle time not measured") => {
+                Action::Stop("Client idle time not measured.")
+            }
+            _ if m.timed_out > 0 => Action::Stop("Requests timed out."),
+            ("invalid", "window too short" | "backlog not measured") => {
+                // An incomplete window can still rule a rate out. Without
+                // negative evidence, only a longer measurement can help.
+                if self.role == "confirm" && self.low == 0.0 {
+                    invalid
+                } else if m.cap_blocked {
+                    Action::Capped
+                } else if m.look.over {
+                    Action::Over
+                } else if m.shortened && !self.retry {
+                    Action::Retry
+                } else {
+                    invalid
+                }
+            }
+            ("invalid", _) => invalid,
+            _ if m.cap_blocked => Action::Capped,
+            ("over" | "failed", _) => Action::Over,
+            _ if m.look.over => Action::Stop("Live overload disagreed with the finished outcome."),
+            _ => m.look.live_action(self.role),
+        }
+    }
+
+    /// Only a completed curve returns Ok(None). An inconclusive load can also
+    /// stop a scan after the limit has been found.
+    pub fn advance(
+        &mut self,
+        rate: f64,
+        seed: u64,
+        m: Measurement<'_>,
+    ) -> Result<Option<(f64, &'static str)>, &'static str> {
+        let action = self.action(&m);
+        let invalid = m.outcome.name == "invalid";
+        self.invalid_confirmation |= self.role == "confirm" && invalid;
+        self.retry = action == Action::Retry;
+        if let Action::Stop(reason) = action {
+            self.revoked = true;
+            return Err(reason);
+        }
+        if self.retry {
+            return Ok(Some((rate, action.reason())));
+        }
+        self.revoked |=
+            action == Action::Capped && matches!(m.outcome.name.as_str(), "good" | "undecided");
+        let q = if invalid { None } else { m.look.p99 };
+        let next = self.next_rate(rate, seed, q, action);
+        Ok(next.map(|next| (next, action.reason())))
+    }
+
+    fn next_rate(
+        &mut self,
+        rate: f64,
+        seed: u64,
+        q: Option<[f64; 3]>,
+        action: Action,
+    ) -> Option<f64> {
+        let over = matches!(action, Action::Over | Action::Capped);
         if over {
+            self.revoked |= self.share.is_some_and(|s| s < 1.0);
             self.over_rates.push(rate);
         }
         if self.role == "search" {
@@ -188,7 +304,7 @@ impl Search {
         }
         if self.share.is_none() {
             // First or second confirmation of high
-            if !over && !look.below {
+            if action == Action::Undecided {
                 self.high = rate * 1.03;
                 return Some(self.high);
             }
@@ -197,6 +313,7 @@ impl Search {
                 *self = Self {
                     over_rates,
                     invalid_confirmation: self.invalid_confirmation,
+                    revoked: self.revoked,
                     ..Self::new(true)
                 };
                 self.low = rate;
@@ -214,7 +331,7 @@ impl Search {
             self.order.insert(self.order.iter().position(|&s| s == 0.1).unwrap(), 0.5);
         } else {
             let share = self.share.unwrap();
-            if share == 1.0 && (over || !look.below) {
+            if share == 1.0 && action != Action::Held {
                 if over {
                     self.high = rate;
                 }
@@ -327,6 +444,26 @@ mod tests {
         assert!((h - 6.60306088442915).abs() < 1e-12);
     }
 
+    fn outcome(name: &str, reason: &str) -> Outcome {
+        Outcome {
+            name: name.into(),
+            reason: reason.into(),
+            observed: None,
+            limit: None,
+            backlog_growth: vec![],
+        }
+    }
+
+    fn measured<'a>(look: &'a Look, outcome: &'a Outcome) -> Measurement<'a> {
+        Measurement {
+            look,
+            outcome,
+            timed_out: 0,
+            cap_blocked: false,
+            shortened: false,
+        }
+    }
+
     fn probe(plan: &mut Search, rate: f64, over: bool, q: f64) -> Option<f64> {
         let look = Look {
             over,
@@ -334,7 +471,8 @@ mod tests {
             p99: Some([q, q * 0.98, q * 1.02]),
             ..Look::default()
         };
-        plan.advance(rate, &look, 7, false)
+        let result = outcome(if over { "over" } else { "good" }, "");
+        plan.advance(rate, 7, measured(&look, &result)).unwrap().map(|(rate, _)| rate)
     }
 
     #[test]
@@ -342,7 +480,11 @@ mod tests {
         let mut p = Search { low: 100.0, ..Search::new(true) };
         assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
         assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
-        assert_eq!(p.advance(100.0, &Look::default(), 7, false), Some(97.0));
+        let result = outcome("undecided", "");
+        assert_eq!(
+            p.advance(100.0, 7, measured(&Look::default(), &result)),
+            Ok(Some((97.0, "Undecided")))
+        );
         assert_eq!((p.role, p.share, p.limit_found), ("confirm", Some(1.0), false));
         assert_eq!(probe(&mut p, 97.0, false, 1.0), Some(48.5));
         assert_eq!(probe(&mut p, 48.5, false, 1.0), Some(102.0));
@@ -350,18 +492,275 @@ mod tests {
         assert_eq!((p.limit_found, p.low), (true, 97.0));
     }
 
+    fn checking_high(second: bool) -> Search {
+        let mut p = Search { low: 100.0, ..Search::new(true) };
+        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
+        if second {
+            assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
+            assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(50.0));
+            assert_eq!(probe(&mut p, 50.0, false, 1.0), Some(102.0));
+        }
+        p
+    }
+
+    #[test]
+    fn finished_over_or_failed_bounds_both_high_checks_but_live_over_alone_stops() {
+        for (second, over) in [(false, true), (false, false), (true, true), (true, false)] {
+            for (name, negative) in
+                [("good", false), ("undecided", false), ("over", true), ("failed", true)]
+            {
+                let result = outcome(name, "");
+                let look = Look { over, below: !over, ..Look::default() };
+                let m = measured(&look, &result);
+                let mut search = Search::new(true);
+                let search_step = search.advance(102.0, 7, m);
+                let mut p = checking_high(second);
+                let check = p.advance(102.0, 7, m);
+                if negative {
+                    assert_eq!(search_step, Ok(Some((51.0, "Over"))));
+                    assert_eq!((search.low, search.high), (0.0, 102.0));
+                    let (next, why) = check.unwrap().unwrap();
+                    assert_eq!((why, p.low, p.limit_found), ("Over", 100.0, second));
+                    assert_eq!(next, 100.0 * p.share.unwrap());
+                } else if over {
+                    let conflict = Err("Live overload disagreed with the finished outcome.");
+                    assert_eq!(search_step, conflict);
+                    assert_eq!(check, conflict);
+                    assert_eq!((search.low, search.high), (0.0, 0.0));
+                    assert_eq!((p.low, p.share, p.limit_found), (100.0, None, false));
+                } else {
+                    assert_eq!(search_step, Ok(Some((204.0, "Held"))));
+                    assert_eq!(check, Ok(Some((102.0 * 1.1, "Held"))));
+                }
+                assert_eq!((look.over, look.below, result.name.as_str()), (over, !over, name));
+            }
+        }
+    }
+
+    #[test]
+    fn masked_timeout_stops_even_with_a_cap_and_a_cap_alone_bounds_search() {
+        for (reason, over) in [
+            ("window too short", false),
+            ("window too short", true),
+            ("backlog not measured", false),
+            ("backlog not measured", true),
+        ] {
+            let invalid = outcome("invalid", reason);
+            let look = Look { over, below: !over, ..Look::default() };
+            for (timed_out, cap_blocked) in [(1, false), (1, true), (0, true)] {
+                let mut p = Search::new(true);
+                let m = Measurement {
+                    timed_out,
+                    cap_blocked,
+                    shortened: true,
+                    ..measured(&look, &invalid)
+                };
+                let next = p.advance(100.0, 7, m);
+                if timed_out > 0 {
+                    assert_eq!(next, Err("Requests timed out."));
+                    assert_eq!(p.high, 0.0);
+                } else {
+                    assert_eq!(next, Ok(Some((50.0, "Over (cap-blocked sends)"))));
+                    assert_eq!(p.high, 100.0);
+                }
+                assert_eq!(p.low, 0.0);
+                assert!(!p.retry && !p.invalid_confirmation);
+            }
+        }
+        // A hidden worker cap still bounds a high, without confirming a
+        // limit against an otherwise non-negative finished outcome.
+        for name in ["good", "undecided"] {
+            let mut p = checking_high(true);
+            let result = outcome(name, "");
+            let below = Look { below: true, ..Look::default() };
+            let m = Measurement {
+                cap_blocked: true,
+                ..measured(&below, &result)
+            };
+            let (_, reason) = p.advance(102.0, 7, m).unwrap().unwrap();
+            assert_eq!(reason, "Over (cap-blocked sends)");
+            assert!(p.limit_found && !p.limit_confirmed());
+        }
+    }
+
+    #[test]
+    fn invalid_nonconfirmation_retries_once_without_consuming_a_curve_point() {
+        let look = Look {
+            below: true,
+            p99: Some([10.0, 9.0, 11.0]),
+            ..Look::default()
+        };
+        for (role, share, found) in [
+            ("search", None, false),
+            ("curve", Some(0.5), false),
+            ("curve", Some(0.8), true),
+            ("repeat", Some(0.5), true),
+        ] {
+            let mut p = Search {
+                role,
+                share,
+                low: 100.0,
+                high: 102.0,
+                limit_found: found,
+                ..Search::default()
+            };
+            let rate = share.map_or(101.0, |s| 100.0 * s);
+            let invalid = outcome("invalid", "backlog not measured");
+            let m = Measurement {
+                shortened: true,
+                ..measured(&look, &invalid)
+            };
+            assert_eq!(p.advance(rate, 7, m), Ok(Some((rate, "Invalid. Retry at full duration"))));
+            assert_eq!((p.role, p.share, p.limit_found), (role, share, found));
+            assert!(p.retry && !p.limit_confirmed());
+            assert_eq!(p.cap(Duration::from_secs(192)), Duration::from_secs(192));
+            // Even a second short report cannot schedule another retry.
+            assert_eq!(p.advance(rate, 7, m), Err("The load was invalid."));
+            assert!(!p.retry && !p.limit_confirmed());
+            assert_eq!((p.low, p.high), (100.0, 102.0));
+            assert!(p.points.is_empty() && p.halves.is_empty() && p.affected.is_none());
+        }
+    }
+
+    #[test]
+    fn inconclusive_stops_are_not_curve_completion() {
+        for (name, reason, over, cap_blocked, timed_out, stop) in [
+            ("invalid", "window too short", false, false, 0, "The load was invalid."),
+            ("invalid", "CPU wait", true, true, 0, "The load was invalid."),
+            ("invalid", "client idle time", true, true, 1, "Client idle time too low."),
+            (
+                "invalid",
+                "client idle time not measured",
+                false,
+                true,
+                0,
+                "Client idle time not measured.",
+            ),
+            ("fault", "error replies", true, true, 1, "The load reported a fault."),
+            ("over", "cap-blocked sends", false, true, 1, "Requests timed out."),
+            ("good", "", true, false, 0, "Live overload disagreed with the finished outcome."),
+        ] {
+            let mut p = Search {
+                role: "curve",
+                share: Some(0.8),
+                low: 100.0,
+                limit_found: true,
+                ..Search::default()
+            };
+            assert!(p.limit_confirmed());
+            let result = outcome(name, reason);
+            let look = Look { over, below: !over, ..Look::default() };
+            let m = Measurement {
+                timed_out,
+                cap_blocked,
+                ..measured(&look, &result)
+            };
+            assert_eq!(p.advance(80.0, 7, m), Err(stop));
+            assert!(p.limit_found && !p.limit_confirmed() && !p.invalid_confirmation);
+            assert!(p.points.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_recovered_confirmation_stays_invalid_but_only_valid_halves_count() {
+        let mut p = checking_high(false);
+        let result = outcome("invalid", "window too short");
+        let look = Look {
+            below: true,
+            p99: Some([20.0, 19.0, 21.0]),
+            ..Look::default()
+        };
+        let m = Measurement {
+            shortened: true,
+            ..measured(&look, &result)
+        };
+        assert_eq!(p.advance(102.0, 7, m), Ok(Some((102.0, "Invalid. Retry at full duration"))));
+        assert!(p.invalid_confirmation);
+        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
+        assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(50.0));
+        assert_eq!(p.advance(50.0, 7, m), Ok(Some((50.0, "Invalid. Retry at full duration"))));
+        assert_eq!(probe(&mut p, 50.0, false, 1.0), Some(102.0));
+        let mut next = probe(&mut p, 102.0, true, 1.0);
+        assert!(p.limit_found && p.invalid_confirmation && !p.limit_confirmed());
+        while let Some(rate) = next {
+            next = probe(&mut p, rate, false, 1.0);
+        }
+        assert_eq!(p.affected, Some(false));
+        assert_eq!(p.points.len(), 11);
+    }
+
+    #[test]
+    fn masked_cap_excludes_invalid_p99_from_midpoints_and_half_comparisons() {
+        let mut p = Search {
+            role: "curve",
+            share: Some(0.5),
+            low: 100.0,
+            limit_found: true,
+            points: vec![(1.0, Some(1.0))],
+            halves: vec![Some([1.0, 0.9, 1.1])],
+            ..Search::default()
+        };
+        let look = Look {
+            below: true,
+            p99: Some([20.0, 19.0, 21.0]),
+            ..Look::default()
+        };
+        let invalid = outcome("invalid", "backlog not measured");
+        let m = Measurement {
+            cap_blocked: true,
+            ..measured(&look, &invalid)
+        };
+        assert_eq!(p.advance(50.0, 7, m), Ok(Some((50.0, "Over (cap-blocked sends)"))));
+        assert!(!p.limit_confirmed());
+        assert_eq!(p.middle(), None);
+        assert_eq!(p.affected, None);
+        assert_eq!(probe(&mut p, 50.0, false, 1.0), None);
+        assert_eq!(p.affected, None);
+        assert_eq!(look.p99, Some([20.0, 19.0, 21.0]));
+    }
+
+    #[test]
+    fn sublimit_failures_revoke_confirmation_across_restarts_and_repeats() {
+        let below = Look { below: true, ..Look::default() };
+        for name in ["over", "failed"] {
+            let result = outcome(name, "");
+            let m = measured(&below, &result);
+            for restart in [false, true] {
+                let mut p = checking_high(false);
+                assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
+                assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(50.0));
+                assert_eq!(p.advance(50.0, 7, m), Ok(Some((102.0, "Over"))));
+                let mut rate = probe(&mut p, 102.0, !restart, 1.0).unwrap();
+                while !p.limit_found {
+                    rate = probe(&mut p, rate, rate > 110.0, 1.0).unwrap();
+                }
+                assert!(!p.invalid_confirmation && !p.limit_confirmed());
+            }
+            for (role, share) in [("curve", 0.95), ("repeat", 0.5)] {
+                let mut p = Search {
+                    role,
+                    share: Some(share),
+                    low: 100.0,
+                    limit_found: true,
+                    ..Search::default()
+                };
+                assert!(p.limit_confirmed());
+                assert_eq!(p.advance(100.0 * share, 7, m), Ok(Some((50.0, "Over"))));
+                assert!(p.limit_found && !p.limit_confirmed() && !p.invalid_confirmation);
+            }
+        }
+    }
+
     #[test]
     fn undecided_high_retries_above_the_same_low_on_either_check() {
         for second in [false, true] {
-            let mut p = Search { low: 100.0, ..Search::new(true) };
-            assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
-            if second {
-                assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
-                assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(50.0));
-                assert_eq!(probe(&mut p, 50.0, false, 1.0), Some(102.0));
-            }
+            let mut p = checking_high(second);
             let higher = 102.0 * 1.03;
-            assert_eq!(p.advance(102.0, &Look::default(), 7, false), Some(higher));
+            let result = outcome("undecided", "");
+            assert_eq!(
+                p.advance(102.0, 7, measured(&Look::default(), &result)),
+                Ok(Some((higher, "Undecided")))
+            );
             assert_eq!((p.role, p.share, p.low, p.limit_found), ("confirm", None, 100.0, false));
             let next = probe(&mut p, higher, true, 1.0);
             assert_eq!(p.limit_found, second);
@@ -375,29 +774,26 @@ mod tests {
     #[test]
     fn invalid_high_cannot_restart_the_search_on_either_check() {
         for second in [false, true] {
-            let mut p = Search { low: 100.0, ..Search::new(true) };
-            assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
-            if second {
-                assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
-                assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(50.0));
-                assert_eq!(probe(&mut p, 50.0, false, 1.0), Some(102.0));
-            }
+            let mut p = checking_high(second);
             let below = Look { below: true, ..Look::default() };
-            let next = p.advance(102.0, &below, 7, true);
+            let invalid = outcome("invalid", "CPU wait");
             assert_eq!(
-                (next, p.role, p.low, p.invalid_confirmation),
-                (None, "confirm", 100.0, true)
+                p.advance(102.0, 7, measured(&below, &invalid)),
+                Err("The confirmation was invalid.")
             );
+            assert_eq!((p.role, p.low, p.invalid_confirmation), ("confirm", 100.0, true));
             assert!(!p.limit_found);
         }
     }
 
     #[test]
     fn invalid_high_without_a_low_cannot_propose_a_rate() {
-        for over in [false, true] {
+        for (over, cap_blocked) in [(false, false), (true, false), (false, true)] {
             let mut p = Search { role: "confirm", ..Search::default() };
             let look = Look { over, ..Look::default() };
-            assert_eq!(p.advance(102.0, &look, 7, true), None);
+            let invalid = outcome("invalid", "window too short");
+            let m = Measurement { cap_blocked, ..measured(&look, &invalid) };
+            assert_eq!(p.advance(102.0, 7, m), Err("The confirmation was invalid."));
             assert!(p.invalid_confirmation && !p.limit_found);
         }
     }
@@ -408,7 +804,11 @@ mod tests {
         assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
         assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
         let below = Look { below: true, ..Look::default() };
-        assert_eq!(p.advance(100.0, &below, 7, true), None);
+        let invalid = outcome("invalid", "backlog not measured");
+        assert_eq!(
+            p.advance(100.0, 7, measured(&below, &invalid)),
+            Err("The confirmation was invalid.")
+        );
         assert!(p.invalid_confirmation && !p.limit_found && p.points.is_empty());
     }
 
@@ -418,7 +818,8 @@ mod tests {
         assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
         assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
         let over = Look { over: true, ..Look::default() };
-        assert_eq!(p.advance(100.0, &over, 7, true), Some(97.0));
+        let invalid = outcome("invalid", "window too short");
+        assert_eq!(p.advance(100.0, 7, measured(&over, &invalid)), Ok(Some((97.0, "Over"))));
         assert_eq!(probe(&mut p, 97.0, false, 1.0), Some(48.5));
         assert_eq!(probe(&mut p, 48.5, false, 1.0), Some(100.0));
         assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(100.0 * 1.1));
@@ -493,7 +894,12 @@ mod tests {
             }
             assert_eq!(probe(&mut p, rate, true, 1.0), Some(100.0));
             let over = Look { over: true, ..Look::default() };
-            assert_eq!(p.advance(100.0, &over, 7, invalid), Some(97.0));
+            let result = outcome(if invalid { "invalid" } else { "over" }, "window too short");
+            let m = Measurement {
+                cap_blocked: true,
+                ..measured(&over, &result)
+            };
+            assert_eq!(p.advance(100.0, 7, m), Ok(Some((97.0, "Over (cap-blocked sends)"))));
             assert_eq!(probe(&mut p, 97.0, false, 10.0), Some(48.5));
             assert_eq!(probe(&mut p, 48.5, false, 1.0), Some(100.0));
             let mut job = probe(&mut p, 100.0, true, 1.0);

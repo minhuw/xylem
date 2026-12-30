@@ -12,7 +12,7 @@ use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use xylem_cli::multi_protocol::MultiProtocol;
-use xylem_cli::scan::{Block, Look, Search};
+use xylem_cli::scan::{Block, Look, Measurement, Search};
 use xylem_core::stats::{SamplingPolicy, TupleStatsCollector};
 use xylem_core::threading::affinity::with_scan_controller_affinity;
 use xylem_core::threading::worker::{unix_time_us, ScanBucket, SCAN_STOP};
@@ -230,11 +230,11 @@ enum Event {
 }
 type LoadReport = (WorkerResult, bool, RunAbort, mpsc::Sender<Next>, Option<u64>, Option<u64>);
 
-type Job = (f64, Option<u64>, Option<Duration>);
+type Job = (f64, Option<u64>, Option<Duration>, Option<&'static str>);
 fn next_load(
     config: &mut ProfileConfig,
     completed: usize,
-    previous: Option<(&output::Outcome, &mut Look, f64)>,
+    previous: Option<(f64, Measurement<'_>)>,
     exhausted: bool,
     plan: &mut Search,
     elapsed: Duration,
@@ -244,33 +244,38 @@ fn next_load(
     }
     let scan = config.scan.as_ref().unwrap();
     let seed = config.experiment.seed;
-    let next = match (previous, &scan.rates) {
-        (Some((o, _, _)), _) if o.name == "fault" => {
+    let (next, reason) = match (previous, &scan.rates) {
+        (Some((_, m)), Some(_)) if m.outcome.name == "fault" => {
             return Err(("The load reported a fault.", Verdict::InvalidRun))
         }
-        (Some((o, _, _)), None) if o.name == "invalid" && o.reason == "client idle time" => {
-            return Err(("Client idle time too low.", Verdict::InvalidRun))
+        (_, Some(list)) => {
+            let rate = *list.get(completed).ok_or(("The list is complete.", Verdict::Pass))?;
+            (rate, None)
         }
-        (Some((o, _, _)), None)
-            if o.name == "invalid" && o.reason == "client idle time not measured" =>
-        {
-            return Err(("Client idle time not measured.", Verdict::InvalidRun))
-        }
-        (_, Some(list)) => *list.get(completed).ok_or(("The list is complete.", Verdict::Pass))?,
-        (None, _) => scan.search_from.unwrap(),
-        (Some((o, look, rate)), _) => {
-            look.over |= matches!(o.name.as_str(), "over" | "failed");
-            match plan.advance(rate, look, seed.unwrap_or_default(), o.name == "invalid") {
-                Some(next) => next,
-                None if plan.limit_found => return Err(("The curve is complete.", Verdict::Pass)),
-                None => return Err(("The confirmation was invalid.", Verdict::InvalidRun)),
-            }
+        (None, _) => (scan.search_from.unwrap(), None),
+        (Some((rate, m)), _) => {
+            let (rate, why) = plan
+                .advance(rate, seed.unwrap_or_default(), m)
+                .map_err(|why| (why, Verdict::InvalidRun))?
+                .ok_or(("The curve is complete.", Verdict::Pass))?;
+            (rate, Some(why))
         }
     };
     let e = &config.experiment;
-    let cap = e.duration.unwrap() / if plan.role == "search" { 4 } else { 1 };
-    let reserved = elapsed + e.warmup + cap + e.drain_timeout;
+    let cap = plan.cap(e.duration.unwrap());
+    let pause = if completed == 0 {
+        Duration::ZERO
+    } else {
+        scan.pause
+    };
+    let reserved = elapsed + pause + e.warmup + cap + e.drain_timeout;
     if scan.max_duration.is_some_and(|max| reserved > max) {
+        if plan.retry {
+            return Err((
+                "The full-duration retry would exceed max_duration.",
+                Verdict::InvalidRun,
+            ));
+        }
         return Err(("The next load would exceed max_duration.", Verdict::Pass));
     }
     match &mut config.traffic_groups[0].traffic_policy {
@@ -278,7 +283,7 @@ fn next_load(
         _ => unreachable!(),
     }
     let seed = seed.map(|s| xylem_core::seed::derive_seed(s, &format!("scan/{completed}")));
-    Ok((next, seed, scan.accuracy.map(|_| cap)))
+    Ok((next, seed, scan.accuracy.map(|_| cap), reason))
 }
 
 fn run_scan(
@@ -295,8 +300,9 @@ fn run_scan(
     loop {
         let width = config.stats.bucket_duration;
         let tick = width.as_nanos() as u64;
-        let total = (config.experiment.duration.unwrap().as_nanos() / width.as_nanos()) as usize;
-        let end = total / if plan.role == "search" { 4 } else { 1 };
+        let duration = config.experiment.duration.unwrap();
+        let total = (duration.as_nanos() / width.as_nanos()) as usize;
+        let end = (plan.cap(duration).as_nanos() / width.as_nanos()) as usize;
         let probe = plan.role == "search" || plan.role == "confirm" && plan.share.is_none();
         let mut reports = Vec::new();
         let mut look = Look::default();
@@ -326,8 +332,11 @@ fn run_scan(
             bins[k - 1].1 += bucket.sum_ns as f64 / (tick as f64 * rate);
             seen[k - 1] += 1;
             let first = probe || plan.role == "confirm";
-            let due =
-                [total / 8, total / 4, total / 2, total].contains(&k) || first && k == total / 16;
+            let due = if plan.retry {
+                k == end
+            } else {
+                [total / 8, total / 4, total / 2, total].contains(&k) || first && k == total / 16
+            };
             if seen[k - 1] == count
                 && due
                 && look.decide(&bins[..k], &blocks[..=b], config, probe, first, k == end)
@@ -366,21 +375,23 @@ fn run_scan(
             std::mem::take(&mut *accounts.lock().unwrap_or_else(PoisonError::into_inner));
         let target = (group.target.clone(), group.protocol.clone());
         let file = path.with_extension(format!("load-{number:02}.json"));
-        let duration = config.experiment.duration;
-        config.experiment.duration = chosen.or(duration);
+        config.experiment.duration = Some(chosen.unwrap_or(duration));
         let (result, sorted, written) = finish_load(config, results, accounts, target, &file)?;
-        config.experiment.duration = duration;
+        config.experiment.duration = Some(duration);
         let (role, share) = (plan.role, plan.share);
-        let elapsed = start.elapsed() + config.scan.as_ref().unwrap().pause;
+        let elapsed = start.elapsed();
         let outcome = result.outcome.unwrap();
-        look.reached &= outcome.name != "over";
-        let previous = Some((&outcome, &mut look, rate));
-        let next = next_load(config, number, previous, exhausted, &mut plan, elapsed);
+        let measurement = Measurement {
+            look: &look,
+            outcome: &outcome,
+            timed_out: result.global.requests.timed_out,
+            cap_blocked: result.worker_threads.iter().any(|w| w.cap_blocked_sends > 0),
+            shortened: chosen.is_some_and(|d| d < duration),
+        };
+        let next =
+            next_load(config, number, Some((rate, measurement)), exhausted, &mut plan, elapsed);
         let reason = match next {
-            Ok((r, ..)) if config.scan.as_ref().unwrap().search_from.is_some() => {
-                let why = look.next_reason(role);
-                format!("{why}. Next {} load at {r}.", plan.role)
-            }
+            Ok((r, .., Some(why))) => format!("{why}. Next {} load at {r}.", plan.role),
             Ok((r, ..)) => format!("The next listed rate is {r}."),
             Err((reason, _)) => reason.to_owned(),
         };
@@ -395,16 +406,16 @@ fn run_scan(
         if config.scan.as_ref().unwrap().accuracy.is_some() {
             let fields = json!({"role":role, "share":share, "p99_us":look.p99.map(|p|p[0]),
                 "p99_low_us":look.p99.map(|p|p[1]), "p99_high_us":look.p99.map(|p|p[2]),
-                "accuracy_reached":look.reached, "decisions":look.decisions});
+                "accuracy_reached":look.reached && outcome.name != "over", "decisions":look.decisions});
             let entry = loads.last_mut().unwrap().as_object_mut().unwrap();
             entry.extend(fields.as_object().unwrap().clone());
         }
-        write_index(config, &loads, &plan, next.err().map(|e| e.0))?;
+        write_index(config, &loads, &plan, next.err())?;
         if let Err((_, status)) = next {
             return Ok(status);
         }
         let (seed, cap);
-        (rate, seed, cap) = next.unwrap();
+        (rate, seed, cap, _) = next.unwrap();
         // The whole pause follows the scan file, so that whoever waits for it can read counters
         std::thread::sleep(config.scan.as_ref().unwrap().pause);
         for (reply, ticket) in replies.into_iter().zip(StartGate::tickets(count, abort)) {
@@ -419,13 +430,14 @@ fn write_index(
     config: &ProfileConfig,
     loads: &[serde_json::Value],
     plan: &Search,
-    ended: Option<&str>,
+    ended: Option<(&str, Verdict)>,
 ) -> anyhow::Result<()> {
     let path = &config.output.file;
-    let mut top = json!({"loads":loads,"ended":ended});
+    let mut top = json!({"loads":loads,"ended":ended.map(|e| e.0)});
     if config.scan.as_ref().unwrap().accuracy.is_some() {
         top["limit"] = plan.limit_found.then_some(plan.low).into();
-        top["limit_confirmed"] = (plan.limit_found && !plan.invalid_confirmation).into();
+        let invalid = matches!(ended, Some((_, Verdict::InvalidRun)));
+        top["limit_confirmed"] = (plan.limit_confirmed() && !invalid).into();
         top["loads_affect_each_other"] = plan.affected.into();
     }
     let temp = path.with_extension("json.tmp");
@@ -675,11 +687,11 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
 
     let (reports, scan, arrival_seed, cap) = if let Some(s) = &config.scan {
         let mut plan = Search::new(s.search_from.is_some());
-        let (rate, seed, cap) =
+        let (rate, seed, cap, _) =
             match next_load(&mut config, 0, None, false, &mut plan, Duration::ZERO) {
                 Ok(job) => job,
                 Err((why, status)) => {
-                    write_index(&config, &[], &plan, Some(why))?;
+                    write_index(&config, &[], &plan, Some((why, status)))?;
                     return Ok(status);
                 }
             };
@@ -2033,16 +2045,12 @@ mod tests {
         );
         assert_eq!((failed.observed, failed.limit), (Some(161.0 / 160_000.0), Some(0.001)));
 
+        let stop = Err(("The confirmation was invalid.", Verdict::InvalidRun));
         for (outcome, role, over, expected) in [
-            (&invalid, "search", false, Ok(20_000.0)),
-            (&failed, "search", false, Ok(5_000.0)),
-            (
-                &invalid,
-                "confirm",
-                false,
-                Err(("The confirmation was invalid.", Verdict::InvalidRun)),
-            ),
-            (&invalid, "confirm", true, Ok(9_800.0)),
+            (&invalid, "search", false, Err(("The load was invalid.", Verdict::InvalidRun))),
+            (&failed, "search", false, Ok((5_000.0, Some("Over")))),
+            (&invalid, "confirm", false, stop),
+            (&invalid, "confirm", true, stop),
         ] {
             let mut plan = Search::new(true);
             if role == "confirm" {
@@ -2056,14 +2064,81 @@ mod tests {
             let mut look = Look::default();
             assert!(look.decide(&bins, &blocks, &cfg, true, true, false));
             assert_eq!(look.over, over);
-            let previous = Some((outcome, &mut look, rate));
-            let next = next_load(&mut cfg, 1, previous, false, &mut plan, Duration::ZERO);
-            assert_eq!(next.map(|job| job.0), expected, "{role}: {outcome:?}");
+            let m = Measurement {
+                look: &look,
+                outcome,
+                timed_out: 0,
+                cap_blocked: false,
+                shortened: true,
+            };
+            let next = next_load(&mut cfg, 1, Some((rate, m)), false, &mut plan, Duration::ZERO);
+            assert_eq!(next.map(|job| (job.0, job.3)), expected, "{role}: {outcome:?}");
+            assert_eq!((look.over, look.below), (over, !over));
             assert_eq!(plan.invalid_confirmation, role == "confirm");
-            if role == "search" {
-                assert_eq!(look.over, outcome.name == "failed");
-                assert_eq!(plan.low, if look.over { 0.0 } else { rate });
+            assert_eq!(plan.low, if role == "confirm" { 9_800.0 } else { 0.0 });
+        }
+    }
+
+    #[test]
+    fn scan_search_retry_reserves_the_full_window_and_advances_the_seed() {
+        let mut cfg = search_profile(Path::new("unused.json"), "xylem-echo", 256);
+        cfg.experiment.seed = Some(7);
+        cfg.experiment.warmup = Duration::from_secs(4);
+        cfg.experiment.drain_timeout = Duration::from_secs(3);
+        cfg.scan.as_mut().unwrap().pause = Duration::from_secs(2);
+        let elapsed = Duration::from_secs(10);
+        let budget = Duration::from_secs(10 + 2 + 4 + 192 + 3);
+        let look = Look { below: true, ..Look::default() };
+        let outcome = output::Outcome {
+            name: "invalid".into(),
+            reason: "window too short".into(),
+            observed: None,
+            limit: None,
+            backlog_growth: vec![],
+        };
+        for max in [budget - Duration::from_nanos(1), budget] {
+            cfg.scan.as_mut().unwrap().max_duration = Some(max);
+            let mut plan = Search::new(true);
+            let first = next_load(&mut cfg, 0, None, false, &mut plan, Duration::ZERO).unwrap();
+            assert_eq!(first.2, Some(Duration::from_secs(48)));
+            let m = Measurement {
+                look: &look,
+                outcome: &outcome,
+                timed_out: 0,
+                cap_blocked: false,
+                shortened: true,
+            };
+            let job = next_load(&mut cfg, 1, Some((first.0, m)), false, &mut plan, elapsed);
+            assert_eq!((plan.role, plan.share, plan.low), ("search", None, 0.0));
+            if max < budget {
+                assert_eq!(
+                    job,
+                    Err((
+                        "The full-duration retry would exceed max_duration.",
+                        Verdict::InvalidRun
+                    ))
+                );
+                continue;
             }
+            let seed = |i| Some(xylem_core::seed::derive_seed(7, &format!("scan/{i}")));
+            assert_eq!(
+                job,
+                Ok((
+                    first.0,
+                    seed(1),
+                    cfg.experiment.duration,
+                    Some("Invalid. Retry at full duration")
+                ))
+            );
+            let good = output::Outcome {
+                name: "good".into(),
+                reason: String::new(),
+                ..outcome.clone()
+            };
+            let m = Measurement { outcome: &good, shortened: false, ..m };
+            let job = next_load(&mut cfg, 2, Some((first.0, m)), false, &mut plan, elapsed);
+            assert_eq!(job, Ok((2.0 * first.0, seed(2), first.2, Some("Held"))));
+            assert!(!plan.retry);
         }
     }
 
@@ -2129,6 +2204,285 @@ mod tests {
         assert_eq!(load["outcome"]["reason"], "write-blocked sends");
         assert_eq!(load["outcome"]["observed"], 1.0);
         assert_eq!(load["outcome"]["limit"], 0.001);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Probe {
+        Short,
+        Missing,
+        Capped,
+        TimedOut,
+    }
+
+    // Each expected search row specifies its rate, measured seconds and worker evidence.
+    fn check_invalid_search(rows: &[(f64, u64, Probe)], limited: bool) {
+        use xylem_core::stats::{LatencyBreakdown, ReceivedAt, StatsRecorder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scan.json");
+        let mut cfg = search_profile(&file, "xylem-echo", 256);
+        if limited {
+            // A quarter fits. The full 192s fits only if warmup, drain or pause is omitted.
+            cfg.experiment.warmup = Duration::from_secs(4);
+            cfg.experiment.drain_timeout = Duration::from_secs(4);
+            let scan = cfg.scan.as_mut().unwrap();
+            scan.pause = Duration::from_secs(2);
+            scan.max_duration = Some(Duration::from_secs(201));
+        }
+        let (tx, rx) = mpsc::channel();
+        let (reply, jobs) = mpsc::channel();
+        let mut deadlines = Vec::new();
+        for &(_, seconds, probe) in rows {
+            // Keep the deadline at the first look so it cannot hide an early stop.
+            let deadline = Arc::new(AtomicU64::new(3));
+            let width = cfg.stats.bucket_duration;
+            let tick = width.as_nanos() as u64;
+            let mut stats =
+                TupleStatsCollector::with_start_time(SamplingPolicy::Unlimited, width, 0);
+            // Flat 4s medians exceed 2% even at 192s. One reply leaves growth unmeasured.
+            let ns = if probe == Probe::Short { tick } else { 1_000 };
+            let latency = Duration::from_nanos(ns);
+            let split = LatencyBreakdown::user_space(latency);
+            for k in 1..=seconds / 4 {
+                let mut bucket = ScanBucket::default();
+                if k == 1 || probe == Probe::Short {
+                    let at = ReceivedAt { ns: (k - 1) * tick, drained: false };
+                    stats.record_sent(0, None, false);
+                    stats.record_response_at(0, 0, 8, latency, &split, at);
+                    bucket.sum_ns = ns;
+                    bucket.histogram.record(ns).unwrap();
+                }
+                tx.send(Event::Bucket(k as usize, deadline.clone(), bucket)).unwrap();
+            }
+            deadlines.push(deadline);
+            if probe == Probe::TimedOut {
+                stats.record_sent(0, None, false);
+                stats.record_timed_out(0, 0, 1);
+            }
+            stats.end_measurement(seconds * 1_000_000_000);
+            let mut thread =
+                output::WorkerThread::new(0, xylem_core::threading::MemoryPolicy::none());
+            thread.cap_blocked_sends = u64::from(probe == Probe::Capped);
+            let result = ((stats, Default::default()), thread);
+            let report = (result, false, RunAbort::default(), reply.clone(), None, None);
+            tx.send(Event::Done(Box::new(report))).unwrap();
+        }
+        drop(tx);
+        let status =
+            run_scan(&mut cfg, 10_000.0, Search::new(true), 1, &Mutex::default(), rx).unwrap();
+        assert_eq!(status, Verdict::InvalidRun);
+        let read = |path: &Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let index = read(&file);
+        let scan = &index["scan"];
+        let loads = scan["loads"].as_array().unwrap();
+        assert_eq!(loads.len(), rows.len());
+        assert_eq!(scan["limit"], serde_json::Value::Null);
+        assert_eq!(scan["limit_confirmed"], false);
+        assert!(scan["ended"].is_string());
+        assert_eq!(loads.last().unwrap()["next"], scan["ended"]);
+        for (i, &(rate, seconds, probe)) in rows.iter().enumerate() {
+            if i > 0 {
+                let (_, policy, _, cap) = jobs.try_recv().unwrap();
+                let PolicyConfig::FixedRate { rate: scheduled, .. } = policy else {
+                    panic!("expected fixed rate")
+                };
+                assert_eq!(scheduled, rate);
+                assert_eq!(cap, Some(Duration::from_secs(if seconds == 192 { 192 } else { 48 })));
+            }
+            assert_eq!(deadlines[i].load(Ordering::Acquire), SCAN_STOP | (seconds / 4));
+            let row = &loads[i];
+            assert_eq!(row["role"], "search");
+            assert_eq!(row["rate"], rate);
+            assert_eq!(row["outcome"], "invalid");
+            let last = row["decisions"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["at_secs"], if seconds == 192 { 192.0 } else { 12.0 });
+            let load = read(&dir.path().join(row["file"].as_str().unwrap()));
+            assert_eq!(load["experiment"]["duration_secs"], seconds as f64);
+            assert_eq!(load["experiment"]["measured_duration_secs"], seconds as f64);
+            assert_eq!(load["traffic_groups"][0]["policy"], format!("fixed-rate({rate})"));
+            assert_eq!(load["outcome"]["name"], "invalid");
+            let reason = if probe == Probe::Short {
+                "window too short"
+            } else {
+                "backlog not measured"
+            };
+            assert_eq!(load["outcome"]["reason"], reason);
+            let requests = &load["global"]["requests"];
+            let worker = &load["worker_threads"][0];
+            assert_eq!(requests["timed_out"], u64::from(probe == Probe::TimedOut));
+            assert_eq!(worker["cap_blocked_sends"], u64::from(probe == Probe::Capped));
+        }
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn scan_search_retries_a_missing_or_short_window_once_at_full_duration() {
+        for first in [Probe::Missing, Probe::Short] {
+            check_invalid_search(&[(10_000.0, 16, first), (10_000.0, 192, Probe::Short)], false);
+        }
+    }
+
+    #[test]
+    fn scan_search_reserves_warmup_full_retry_drain_and_pause() {
+        check_invalid_search(&[(10_000.0, 16, Probe::Short)], true);
+    }
+
+    #[test]
+    fn scan_search_masked_cap_sets_high_and_masked_timeout_stops() {
+        check_invalid_search(
+            &[(10_000.0, 16, Probe::Capped), (5_000.0, 16, Probe::TimedOut)],
+            false,
+        );
+        // If the first invalid had established a low, the cap would confirm 10k instead.
+        check_invalid_search(
+            &[
+                (10_000.0, 16, Probe::Missing),
+                (10_000.0, 192, Probe::Capped),
+                (5_000.0, 16, Probe::TimedOut),
+            ],
+            false,
+        );
+    }
+
+    #[test]
+    fn scan_search_confirms_a_deterministic_2000_rps_service_curve() {
+        use xylem_core::stats::{LatencyBreakdown, ReceivedAt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scan.json");
+        let mut cfg = search_profile(&file, "xylem-echo", 4096);
+        let start = cfg.scan.as_ref().unwrap().search_from.unwrap();
+        let width = Duration::from_millis(10);
+        let duration = Duration::from_millis(960);
+        cfg.experiment.seed = Some(7);
+        cfg.stats.bucket_duration = width;
+        cfg.experiment.duration = Some(duration);
+        cfg.validate().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let serve = move |rate: f64, cap: Duration, deadline: Arc<AtomicU64>| {
+            assert!(rate > 0.0 && rate <= 10_000.0 && cap <= duration);
+            let mut stats =
+                TupleStatsCollector::with_start_time(SamplingPolicy::Unlimited, width, 0);
+            let end = cap.as_nanos() as u64;
+            let tick = width.as_nanos() as u64;
+            let mut buckets: Vec<_> = (0..end / tick).map(|_| ScanBucket::default()).collect();
+            // Fixed-rate arrivals from time zero. Service slots are 500us apart.
+            // Time is relative to the first reply. Excess requests finish in the drain.
+            for i in 0..(rate * cap.as_secs_f64()).ceil() as u64 {
+                let sent = (i as f64 * 1e9 / rate) as u64;
+                let ns = sent.max(i * 500_000);
+                let delay = ns - sent + 1_000;
+                let latency = Duration::from_nanos(delay);
+                let split = LatencyBreakdown::user_space(latency);
+                let at = ReceivedAt { ns, drained: ns >= end };
+                stats.record_sent(0, None, false);
+                stats.record_response_at(0, 0, 8, latency, &split, at);
+                if !at.drained {
+                    let bucket = &mut buckets[(ns / tick) as usize];
+                    bucket.sum_ns += delay;
+                    bucket.histogram.record(delay).unwrap();
+                }
+            }
+            stats.end_measurement(end);
+            // The virtual worker has entered the last bucket before the first live look.
+            deadline.store(buckets.len() as u64, Ordering::Release);
+            for (i, bucket) in buckets.into_iter().enumerate() {
+                tx.send(Event::Bucket(i + 1, deadline.clone(), bucket)).unwrap();
+            }
+            let (reply, next) = mpsc::channel();
+            let thread = output::WorkerThread::new(0, xylem_core::threading::MemoryPolicy::none());
+            let result = ((stats, Default::default()), thread);
+            let report = (result, false, RunAbort::default(), reply, None, None);
+            tx.send(Event::Done(Box::new(report))).unwrap();
+            next.recv().ok()
+        };
+        let worker = std::thread::spawn(move || {
+            let mut jobs = vec![(start, duration / 4)];
+            let mut next = serve(start, duration / 4, Arc::default());
+            while let Some((ticket, policy, _, cap)) = next {
+                assert!(jobs.len() < 24, "unexpected extra load: {jobs:?}");
+                let PolicyConfig::FixedRate { rate, .. } = policy else {
+                    unreachable!()
+                };
+                let cap = cap.unwrap();
+                jobs.push((rate, cap));
+                next = serve(rate, cap, ticket.deadline());
+            }
+            jobs
+        });
+        let status =
+            run_scan(&mut cfg, start, Search::new(true), 1, &Mutex::default(), rx).unwrap();
+        let jobs = worker.join().unwrap();
+        assert_eq!(status, Verdict::Pass);
+        assert_eq!(status.exit_code(), 0);
+        let read = |path: &Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let index = read(&file);
+        let scan = &index["scan"];
+        // Bisection from 10k first brackets 2k within 3% at [1992.1875, 2031.25].
+        const LIMIT: f64 = 1992.1875;
+        assert_eq!(scan["limit"], LIMIT);
+        assert_eq!(scan["limit_confirmed"], true);
+        assert_eq!(scan["loads_affect_each_other"], false);
+        assert_eq!(scan["ended"], "The curve is complete.");
+        let loads = scan["loads"].as_array().unwrap();
+        assert_eq!(loads.len(), 24);
+        assert_eq!(jobs.len(), loads.len());
+        let rates: Vec<_> = jobs.iter().map(|j| j.0).collect();
+        let probes = [10_000.0, 5000.0, 2500.0, 1250.0, 1875.0, 2187.5, 2031.25, 1953.125, LIMIT];
+        assert_eq!(rates[..9], probes);
+        assert_eq!(rates[9..13], [2031.25, LIMIT, LIMIT / 2.0, 2031.25]);
+        let mut shares = Vec::new();
+        for (i, &(rate, cap)) in jobs.iter().enumerate() {
+            let row = &loads[i];
+            let role = match i {
+                0..=8 => "search",
+                9 | 10 | 12 => "confirm",
+                _ if i > 12 && rate == LIMIT / 2.0 => "repeat",
+                _ => "curve",
+            };
+            assert_eq!(row["role"], role);
+            assert_eq!(row["rate"], rate);
+            assert_eq!(cap, duration / if i < 9 { 4 } else { 1 });
+            let share = row["share"].as_f64();
+            assert_eq!(share, (i >= 10 && i != 12).then_some(rate / LIMIT));
+            assert_eq!(row["accuracy_reached"], share.is_some());
+            if i >= 11 && i != 12 {
+                shares.push(share.unwrap());
+            }
+            let load = read(&dir.path().join(row["file"].as_str().unwrap()));
+            let seconds = cap.as_secs_f64();
+            assert_eq!(load["experiment"]["duration_secs"], seconds);
+            assert_eq!(load["experiment"]["measured_duration_secs"], seconds);
+            assert_eq!(load["traffic_groups"][0]["policy"], format!("fixed-rate({rate})"));
+            let q = &load["global"]["requests"];
+            let offered = q["sent"].as_u64().unwrap();
+            let slack = (-rate).mul_add(cap.as_millis() as f64, 1000.0 * offered as f64);
+            assert!((0.0..1000.0).contains(&slack));
+            assert_eq!(q["completed"], offered);
+            assert_eq!(q["unsent"], 0);
+            assert_eq!(q["timed_out"], 0);
+            assert_eq!(load["global"]["total_requests"], offered.min((2000.0 * seconds) as u64));
+            let over = rate > 2000.0;
+            let growth = &load["outcome"]["backlog_growth"][0];
+            assert_eq!(growth["low"].as_f64().unwrap() > 0.001, over);
+            assert_eq!(load["verdict"], "pass");
+            assert_eq!(row["outcome"], if over { "over" } else { "good" });
+            assert_eq!(load["outcome"]["name"], row["outcome"]);
+            if let Some(next) = loads.get(i + 1) {
+                let why = if over { "Over" } else { "Held" };
+                let role = next["role"].as_str().unwrap();
+                assert_eq!(row["next"], format!("{why}. Next {role} load at {}.", rates[i + 1]));
+            } else {
+                assert_eq!(row["next"], scan["ended"]);
+            }
+        }
+        shares.sort_by(f64::total_cmp);
+        assert_eq!(shares, [0.1, 0.2, 0.3, 0.4, 0.5, 0.5, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95]);
     }
 
     #[test]

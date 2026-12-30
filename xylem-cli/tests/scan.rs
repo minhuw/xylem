@@ -176,13 +176,18 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
     std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
     let output = common::cli_output(Command::new(env!("CARGO_BIN_EXE_xylem")).arg("-P").arg(path));
     let counts = common::join_server(server, addr, 2).unwrap();
-    assert_eq!(
-        output.status.code(),
-        Some(status),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stderr),
-        scan_diagnostics(dir.path())
-    );
+    let check_status = |expected| {
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            scan_diagnostics(dir.path())
+        );
+    };
+    if mode != "paced" {
+        check_status(status);
+    }
     let read = |name: &str| read_result(dir.path(), name).unwrap();
     let index = read("echo.run.json")["scan"].take();
     let mut results = Vec::new();
@@ -214,6 +219,12 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
             requests += conn["requests_sent"].as_u64().unwrap();
         }
         results.push(r);
+    }
+    if mode == "paced" {
+        let late = results.last().unwrap()["outcome"]["reason"] == "unblocked late sends";
+        check_status(if late { 3 } else { status });
+        let next = dir.path().join(format!("echo.run.load-{:02}.json", results.len() + 1));
+        assert!(!next.try_exists().unwrap(), "{index}");
     }
     if mode == "echo" {
         assert_eq!(requests, u64::from(counts.iter().sum::<u32>()));
@@ -407,6 +418,43 @@ fn empty_buckets_from_an_idle_worker_reach_every_look() {
     assert_eq!(results[0]["experiment"]["duration_secs"], 0.48);
 }
 
+// A delayed client can invalidate a probe even when the live growth check held.
+fn assert_paced_late_stop(index: &Value, entry: &Value, result: &Value) {
+    let reason = match entry["role"].as_str().unwrap() {
+        "confirm" => "The confirmation was invalid.",
+        "search" => "The load was invalid.",
+        "curve" if entry["share"] == 0.5 => "The load was invalid.",
+        _ => panic!("Unexpected stop after finding the limit: {index}"),
+    };
+    assert_eq!(entry["next"], reason);
+    assert_eq!(index["ended"], reason);
+    assert_eq!(index.get("limit"), Some(&Value::Null));
+    assert_eq!(index["limit_confirmed"], false);
+
+    let q = &result["global"]["requests"];
+    assert_eq!(*q, result["traffic_groups"][0]["stats"]["requests"]);
+    let sent = q["sent"].as_u64().unwrap();
+    let late = q["unblocked_late_sends"].as_u64().unwrap();
+    assert!(late > 0 && late <= sent, "{q}");
+    assert_eq!(q["late_sends"], late);
+    assert_eq!(q["completed"], sent);
+    assert_eq!(q["errors"], 0);
+    assert_eq!(q["failed"], 0);
+    assert_eq!(q["unsent"], 0);
+    let ratio = late as f64 / sent as f64;
+    let outcome = &result["outcome"];
+    assert_eq!(outcome["name"], "invalid");
+    assert_eq!(outcome["limit"], 0.005);
+    assert!(ratio > 0.005);
+    assert!((outcome["observed"].as_f64().unwrap() - ratio).abs() <= f64::EPSILON);
+    let checks = result["validity"].as_array().unwrap();
+    let pacing = checks.iter().find(|v| v["check"] == "late_sends").unwrap();
+    assert_eq!(pacing["limit"], 0.01);
+    assert_eq!(pacing["observed"], outcome["observed"]);
+    assert_eq!(pacing["ok"], ratio <= 0.01);
+    assert!(checks.iter().all(|v| v["ok"] == true || v == pacing));
+}
+
 #[test]
 fn search_measures_a_paced_echo_server() {
     let mut v = profile();
@@ -422,25 +470,78 @@ fn search_measures_a_paced_echo_server() {
     v["scan"] = json!({"search_from":1300,"accuracy":0.5});
     let (index, results) = scan(v, "paced", 0);
     let loads = index["loads"].as_array().unwrap();
-    let valid = loads
-        .iter()
-        .filter(|e| e["role"] == "confirm")
-        .all(|e| e["outcome"] != "invalid");
-    assert_eq!(index["limit_confirmed"], valid, "{index}");
-    let limit = index["limit"].as_f64().unwrap();
-    assert!((1800.0..=2160.0).contains(&limit), "{index}");
-    for (entry, result) in loads.iter().zip(results) {
+    let mut confirmed = true;
+    let mut retry = false;
+    for (i, (entry, result)) in loads.iter().zip(results).enumerate() {
         let t = result["experiment"]["duration_secs"].as_f64().unwrap();
         let q = &result["global"]["requests"];
+        assert_eq!(q["timed_out"], 0, "{entry}");
+        assert_eq!(q["unsent_capped"], false);
         let count = q["sent"].as_u64().unwrap() + q["unsent"].as_u64().unwrap();
         assert!((count as f64 - t * entry["rate"].as_f64().unwrap()).abs() <= 1.0);
-        if entry["role"] == "search" {
+        // Slots start at zero, so count = ceil(rate * ms / 1000). Use the rate
+        // printed by the policy and fuse the subtraction to retain fractional slots.
+        let policy = result["traffic_groups"][0]["policy"].as_str().unwrap();
+        let rate = policy.strip_prefix("fixed-rate(").unwrap().strip_suffix(')').unwrap();
+        let ms = (t * 1000.0).round();
+        let slack = (-rate.parse::<f64>().unwrap()).mul_add(ms, 1000.0 * count as f64);
+        assert!((0.0..1000.0).contains(&slack), "{policy} for {t}s: {q}");
+
+        if retry {
+            for key in ["rate", "role", "share"] {
+                assert_eq!(entry[key], loads[i - 1][key], "{index}");
+            }
+            assert_eq!(t, 0.96, "{entry}");
+        } else if entry["role"] == "search" {
             assert!(t <= 0.24);
         }
         if entry["role"] == "search" || entry["outcome"] == "over" {
             assert_eq!(entry["accuracy_reached"], false);
         }
+
+        // A short window can mask a full pipeline in the finished outcome.
+        let outcome = &result["outcome"];
+        let invalid = outcome["name"] == "invalid";
+        let capped = result["worker_threads"][0]["cap_blocked_sends"].as_u64().unwrap() > 0;
+        let last = entry["decisions"].as_array().unwrap().last().unwrap();
+        let over = capped
+            || matches!(outcome["name"].as_str().unwrap(), "over" | "failed")
+            || last["text"].as_str().unwrap().starts_with("Backlog growth above limit.");
+        if outcome["reason"] == "unblocked late sends" {
+            assert_eq!(i + 1, loads.len(), "{index}");
+            assert!(!over, "{entry}");
+            assert_paced_late_stop(&index, entry, &result);
+            return;
+        }
+        if entry["role"] == "confirm" && invalid
+            || entry["share"].as_f64().is_some_and(|s| s < 1.0) && over
+        {
+            confirmed = false;
+        }
+        let next = entry["next"].as_str().unwrap();
+        if i + 1 < loads.len() {
+            assert_eq!(next.starts_with("Over"), over, "{entry}");
+        }
+        if invalid {
+            assert!(matches!(
+                outcome["reason"].as_str().unwrap(),
+                "window too short" | "backlog not measured"
+            ));
+            if entry["role"] == "search" {
+                let rate = entry["rate"].as_f64().unwrap();
+                assert!(loads[i + 1]["rate"].as_f64().unwrap() <= rate, "{entry}");
+            }
+        }
+        let retry_next = invalid && !over;
+        assert_eq!(next.starts_with("Invalid. Retry at full duration."), retry_next, "{entry}");
+        if retry_next {
+            assert!(!retry && i + 1 < loads.len(), "{index}");
+        }
+        retry = retry_next;
     }
+    let limit = index["limit"].as_f64().unwrap();
+    assert!((1800.0..=2160.0).contains(&limit), "{index}");
+    assert_eq!(index["limit_confirmed"], confirmed, "{index}");
 }
 
 #[test]
