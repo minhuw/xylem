@@ -90,6 +90,11 @@ struct GateState {
     abandoned: bool,
     /// The start of the measured run, once the last thread finished preloading
     measure_ns: Option<u64>,
+    /// Whether any worker needs a rendezvous after warmup or a start hook.
+    window_required: bool,
+    /// Window participants that have yet to finish warmup, including those
+    /// with zero warmup or still waiting to run.
+    warming_up: usize,
 }
 
 impl StartGate {
@@ -103,6 +108,8 @@ impl StartGate {
                 preloading: count,
                 abandoned: false,
                 measure_ns: None,
+                window_required: false,
+                warming_up: count,
             }),
             released: Condvar::new(),
             abort,
@@ -110,8 +117,14 @@ impl StartGate {
     }
 
     pub fn tickets(count: usize, abort: RunAbort) -> Vec<StartTicket> {
-        let gate = Self::new(count, abort);
-        (0..count).map(|_| StartTicket { gate: Some(Arc::clone(&gate)) }).collect()
+        let gate = Self::new(count, abort.clone());
+        let window = Self::new(0, abort);
+        (0..count)
+            .map(|_| StartTicket {
+                gate: Some(Arc::clone(&gate)),
+                window: Arc::clone(&window),
+            })
+            .collect()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
@@ -139,6 +152,7 @@ impl StartGate {
 /// set and every waiting thread returns it.
 pub struct StartTicket {
     gate: Option<Arc<StartGate>>,
+    window: Arc<StartGate>,
 }
 
 impl StartTicket {
@@ -152,6 +166,19 @@ impl StartTicket {
     /// The run's stop signal, which the runtime sets once a thread failed
     pub fn run_abort(&self) -> RunAbort {
         self.gate.as_ref().expect("a ticket arrives once").abort.clone()
+    }
+
+    /// Count only participants in the measurement window. Register before
+    /// arriving at the start gate, so the count is final when it opens.
+    fn window_ticket(&self, required: bool) -> PreloadTicket {
+        let mut state = self.window.lock();
+        state.window_required |= required;
+        state.preloading += 1;
+        state.warming_up += 1;
+        PreloadTicket {
+            gate: Arc::clone(&self.window),
+            arrived: false,
+        }
     }
 
     /// Wait until every thread has arrived; returns the shared start time, a
@@ -258,6 +285,11 @@ pub struct PreloadTicket {
 }
 
 impl PreloadTicket {
+    /// A shared NIC baseline must follow every participant's warmup.
+    fn finish_warmup(&self) {
+        self.gate.lock().warming_up -= 1;
+    }
+
     /// Count this thread's preload as finished, once; the last thread to
     /// finish sets the start of the measured run
     pub fn arrive(&mut self) {
@@ -389,6 +421,8 @@ impl Drop for IdleHoldGuard {
 /// until `on_start` has returned `Ok(())`, `on_start` strictly happens-before
 /// `on_end`, and if `on_start` returns an error then `on_end` is never invoked.
 pub struct MeasurementHook {
+    /// Workers sharing a hook through `run_at` have no `StartTicket`.
+    standalone: Option<Arc<StartGate>>,
     remaining_start: AtomicUsize,
     remaining_end: AtomicUsize,
     on_start: Box<dyn Fn() -> Result<()> + Send + Sync>,
@@ -407,6 +441,8 @@ impl MeasurementHook {
     {
         assert!(total_threads > 0, "MeasurementHook requires at least one thread");
         Self {
+            standalone: (total_threads > 1)
+                .then(|| StartGate::new(total_threads, RunAbort::default())),
             remaining_start: AtomicUsize::new(total_threads),
             remaining_end: AtomicUsize::new(total_threads),
             on_start: Box::new(on_start),
@@ -690,15 +726,12 @@ impl ThreadingRuntime {
         T: Send + 'static,
     {
         let abort = RunAbort::default();
-        let after_warmup = prepare.then(|| StartGate::new(self.thread_ids.len(), abort.clone()));
         let tickets = StartGate::tickets(self.thread_ids.len(), abort.clone());
         let preparation = self.preparation();
         let mut handles = Vec::new();
 
         for (&thread_id, ticket) in self.thread_ids.iter().zip(tickets) {
-            let prepared = after_warmup
-                .as_ref()
-                .map(|gate| PreloadTicket { gate: Arc::clone(gate), arrived: false });
+            let prepared = prepare.then(|| ticket.window_ticket(true));
             let worker_factory = worker_factory.clone();
             let abort = abort.clone();
             // Pinned and bound before the worker allocates anything

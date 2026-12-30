@@ -850,13 +850,20 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// the worker preloads from `start_ns` on, and the measured run, its
     /// schedules and its time buckets start once preload is done instead.
     ///
-    /// Without preload, a worker that reads its NIC port's TX counter (see
+    /// Timed warmup and a measurement start hook also precede the window.
+    /// Without warmup or preload, a worker that reads its NIC port's TX counter (see
     /// [`ConnectionGroup::nic_tx_packets`]) reads it here, after the caller
     /// chose `start_ns`: the read takes from the time left before it.
     /// [`Self::run_with_start`] reads before the start is set.
     pub fn run_at(&mut self, start_ns: u64) -> Result<()> {
         let preload = self.has_preload().then_some(PreloadBarrier::Alone(None));
-        if preload.is_none() && !self.warmup_rendezvous() {
+        if self.warmup_preparation.is_none() {
+            self.warmup_preparation = self
+                .start_hook()
+                .and_then(|hook| hook.standalone.clone())
+                .map(|gate| PreloadTicket { gate, arrived: false });
+        }
+        if self.warmup.is_zero() && preload.is_none() && self.warmup_preparation.is_none() {
             self.read_nic_tx_start();
             self.read_nic_rx_drops_start();
         }
@@ -894,9 +901,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
 
     fn run_from_gate(&mut self, start: StartTicket) -> Result<()> {
         let preload = self.has_preload();
-        // If another thread preloads, this one reads again before the
-        // preload barrier
-        if !preload && !self.warmup_rendezvous() {
+        // Register before arrival. Every worker, including one without warmup,
+        // learns whether it needs to rendezvous once the gate opens.
+        let required = !self.warmup.is_zero() || self.start_hook().is_some();
+        let window =
+            self.warmup_preparation.take().unwrap_or_else(|| start.window_ticket(required));
+        if !required && !preload {
             self.read_nic_tx_start();
             self.read_nic_rx_drops_start();
         }
@@ -910,6 +920,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
             self.pool.poll(START_BARRIER_POLL, &mut self.ready_ids)?;
         };
+        if required || window.gate.lock().window_required {
+            self.warmup_preparation = Some(window);
+        }
         self.run_at_with_clock(start_ns, preload.map(PreloadBarrier::Shared), unix_time_us)
     }
 
@@ -924,8 +937,13 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             .then(|| self.idle_hold_barrier.as_ref().map(IdleHoldBarrier::guard))
             .flatten();
         self.window_closed_ns = None;
+        let window = self.warmup_preparation.take();
+        let defer_schedule =
+            self.warmup.is_zero() && (window.is_some() || self.start_hook().is_some());
         self.pool.set_preloading(preload.is_some());
-        self.anchor_schedules(start_ns);
+        if preload.is_some() || !defer_schedule {
+            self.anchor_schedules(start_ns);
+        }
         self.arm_setup_deadlines();
         wait_until(start_ns);
         // Busy polling starts with the run
@@ -933,14 +951,16 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let start_ns = match preload {
             None => start_ns,
             Some(barrier) => {
-                let preloaded = self.preload(barrier);
+                let preloaded = self.preload(barrier, window.is_none() && self.warmup.is_zero());
                 self.pool.set_preloading(false);
                 let Some(measure_ns) = preloaded? else {
                     // Another thread failed; its error is the run's
                     self.pool.close_all()?;
                     return Ok(());
                 };
-                self.anchor_schedules(measure_ns);
+                if !defer_schedule {
+                    self.anchor_schedules(measure_ns);
+                }
                 wait_until(measure_ns);
                 self.last_io_ns = measure_ns;
                 measure_ns
@@ -950,7 +970,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             self.warmup_start_unix_us = wall_clock_us();
         }
         let warmup_ns = self.warmup.as_nanos().min(u64::MAX as u128) as u64;
-        let measure_start_ns = if warmup_ns > 0 {
+        if warmup_ns > 0 {
             let warmup_end_ns = start_ns.saturating_add(warmup_ns);
             self.warmup_responses = 0;
             self.in_warmup = true;
@@ -991,27 +1011,44 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             if self.aborted() {
                 return self.stop_for_abort();
             }
-            if let Some(ticket) = self.warmup_preparation.take() {
+        }
+        let measure_start_ns = if let Some(ticket) = window {
+            ticket.finish_warmup();
+            if warmup_ns > 0 {
                 let elapsed = Duration::from_nanos(timing::time_ns().saturating_sub(start_ns));
                 self.stats.prepare_after_warmup(
                     self.warmup_responses.max(0) as u64,
                     elapsed,
                     self.config.duration,
                 );
-                let Some(ns) = self.wait_for_window(ticket)? else {
-                    // Another thread failed; its error is the run's
-                    return self.stop_for_abort();
-                };
-                ns
-            } else {
-                warmup_end_ns
             }
+            let Some(ns) = self.wait_for_window(ticket)? else {
+                return self.stop_for_abort();
+            };
+            ns
         } else {
-            start_ns
+            // A standalone run keeps its supplied schedule unless a NIC read
+            // or start callback can delay the window.
+            if warmup_ns > 0 {
+                self.read_nic_tx_start();
+                self.read_nic_rx_drops_start();
+            }
+            if let Some(hook) = self.start_hook() {
+                hook.notify_start()?;
+                timing::time_ns()
+            } else if warmup_ns > 0 && (self.nic_tx_start.is_some() || self.nic_rx_start.is_some())
+            {
+                timing::time_ns()
+            } else {
+                start_ns.saturating_add(warmup_ns)
+            }
         };
 
         if warmup_ns > 0 && !self.closed_loop {
             self.pool.finish_warmup(measure_start_ns);
+        } else if defer_schedule {
+            self.anchor_schedules(measure_start_ns);
+            self.last_io_ns = measure_start_ns;
         }
         for protocol in self.protocols.values_mut() {
             protocol.on_measurement_start();
@@ -1027,12 +1064,6 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             .collect();
         self.reschedule_all_connections();
         self.bind_steady();
-
-        if let Some(hook) =
-            self.measurement_hook.as_ref().filter(|_| self.window_opened_ns.is_none())
-        {
-            hook.notify_start()?;
-        }
 
         self.pool.open_ntcp_window(measure_start_ns);
         let ntcp_start = self.pool.ntcp_counters();
@@ -1302,6 +1333,10 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.pool.next_load(groups, policy, seed)
     }
 
+    fn start_hook(&self) -> Option<&MeasurementHook> {
+        self.measurement_hook.as_deref().filter(|_| self.window_opened_ns.is_none())
+    }
+
     /// Finish the stats' preparation (see
     /// [`StatsRecorder::prepare_after_warmup_step`]) and arrive at the
     /// rendezvous after warmup, and keep the transport going from now until
@@ -1317,7 +1352,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     fn wait_for_window(&mut self, mut ticket: PreloadTicket) -> Result<Option<u64>> {
         // Data that answers no request is not the window's either
         self.in_warmup = true;
-        let mut preparing = true;
+        let mut preparing = !self.warmup.is_zero();
         let mut start_ns = None;
         let start_ns = loop {
             if self.aborted() {
@@ -1325,13 +1360,17 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
             if preparing {
                 preparing = self.stats.prepare_after_warmup_step();
-                if !preparing {
-                    self.read_nic_tx_start();
-                    self.read_nic_rx_drops_start();
-                    ticket.arrive();
-                }
             }
-            if !preparing && start_ns.is_none() {
+            if !preparing && !ticket.arrived && ticket.gate.lock().warming_up == 0 {
+                self.read_nic_tx_start();
+                self.read_nic_rx_drops_start();
+                // The last notifier cannot arrive until the callback returns.
+                if let Some(hook) = self.start_hook() {
+                    hook.notify_start()?;
+                }
+                ticket.arrive();
+            }
+            if start_ns.is_none() {
                 start_ns = match ticket.poll() {
                     PreloadWait::Start(start_ns) => Some(start_ns),
                     PreloadWait::Waiting => None,
@@ -1386,22 +1425,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// warmup) and before it arrives where the window's start is set: the
     /// start gate, the preload barrier or the rendezvous after warmup
     ///
-    /// A warmup without that rendezvous (see [`Self::warmup_rendezvous`])
-    /// ends at a time set at the start gate or the preload barrier, so the
-    /// read comes before the warmup, and the interval includes it.
-    ///
     /// The read can take milliseconds (see
     /// [`ConnectionGroup::nic_tx_packets`]). It delays only this worker's
     /// arrival: the shared start is set once the last thread arrived, so no
     /// request is due yet.
     fn read_nic_tx_start(&mut self) {
         self.nic_tx_start = self.pool.nic_tx_packets();
-    }
-
-    /// Whether the window's start is set at a rendezvous after warmup (see
-    /// [`Self::set_warmup_preparation`]) rather than where the warmup starts
-    fn warmup_rendezvous(&self) -> bool {
-        !self.warmup.is_zero() && self.warmup_preparation.is_some()
     }
 
     /// Read the NIC port's TX counter again once the window's responses are
@@ -1596,7 +1625,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// Returns the start of the measured run, or `None` if another thread
     /// failed first. Receiving nothing for the setup timeout while preload
     /// is left fails the run.
-    fn preload(&mut self, mut barrier: PreloadBarrier) -> Result<Option<u64>> {
+    fn preload(&mut self, mut barrier: PreloadBarrier, read_nic: bool) -> Result<Option<u64>> {
         let stall_ns = self.setup_timeout.as_nanos().min(u64::MAX as u128) as u64;
         let mut last_data_ns = timing::time_ns();
         let mut arrived = false;
@@ -1606,7 +1635,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
             let now_ns = timing::time_ns();
             if !arrived && self.preload_done() {
-                if !self.warmup_rendezvous() {
+                if read_nic {
                     self.read_nic_tx_start();
                     self.read_nic_rx_drops_start();
                 }
@@ -4308,14 +4337,17 @@ mod tests {
                         }),
                     );
                     worker.run_with_start(start)?;
-                    Ok(worker.stats.measurement_end_ns().unwrap()
-                        - worker.stats.experiment_start_ns())
+                    Ok((
+                        worker.stats.experiment_start_ns(),
+                        worker.stats.measurement_end_ns().unwrap(),
+                    ))
                 })
                 .unwrap();
             let buckets = controller.join().unwrap();
             assert!((trigger_bucket as u64..=12).contains(&buckets), "{buckets}");
             let chosen_ns = buckets * width.as_nanos() as u64;
-            assert_eq!(measured, vec![chosen_ns, chosen_ns]);
+            let epoch = measured[0].0;
+            assert_eq!(measured, vec![(epoch, epoch + chosen_ns); 2]);
         }
     }
 
@@ -4514,6 +4546,7 @@ mod tests {
                 let mut ticket = ticket.expect("a rendezvous after warmup");
                 let abort = start.run_abort();
                 start.wait();
+                ticket.finish_warmup();
                 // Its last step before the rendezvous
                 wait_for(&io, "finish its warmup", |io| !io.nic_tx_reads.is_empty())?;
                 other(&io, &abort)?;
@@ -9350,9 +9383,16 @@ mod tests {
             let mut io = io.lock().unwrap();
             (io.accept_limit, io.writable, io.echo) = (None, true, true);
         };
-        let hook = MeasurementHook::new(1, || Ok(()), resume);
-        worker.set_measurement_hook(Some(Arc::new(hook)));
-        worker.run_at(timing::time_ns()).unwrap();
+        let mut samples = 0;
+        worker
+            .run_at_with_clock(timing::time_ns(), None, || {
+                samples += 1;
+                if samples == 2 {
+                    resume();
+                }
+                unix_time_us()
+            })
+            .unwrap();
         assert!(!worker.drain_exhausted);
         assert_eq!(sent_requests(&factory), 1);
         let counts = worker.stats.request_counts_global();
@@ -9685,7 +9725,8 @@ mod tests {
                 let start_at = Arc::clone(&start_at);
                 move || {
                     start_count.fetch_add(1, Ordering::SeqCst);
-                    *start_at.lock().unwrap() = Some(std::time::Instant::now());
+                    *start_at.lock().unwrap() =
+                        Some((std::time::Instant::now(), timing::time_ns()));
                     Ok(())
                 }
             },
@@ -9699,7 +9740,7 @@ mod tests {
             },
         ));
 
-        runtime
+        let epochs = runtime
             .run_workers_with_start(move |_, start| {
                 let mut stats = TupleStatsCollector::default();
                 stats.register_group_policy(0, SamplingPolicy::Unlimited);
@@ -9715,7 +9756,7 @@ mod tests {
                 let mut worker = Worker::with_closed_loop(&factory, protocol, stats, config)?;
                 worker.set_measurement_hook(Some(Arc::clone(&hook)));
                 worker.run_with_start(start)?;
-                Ok(())
+                Ok(worker.stats.experiment_start_ns())
             })
             .unwrap();
 
@@ -9729,7 +9770,10 @@ mod tests {
         assert_eq!(start_count.load(Ordering::SeqCst), 1, "on_start must fire exactly once");
         assert_eq!(end_count.load(Ordering::SeqCst), 1, "on_end must fire exactly once");
 
-        let start_at = start_at.lock().unwrap().expect("on_start recorded a timestamp");
+        let (start_at, notified) = start_at.lock().unwrap().expect("on_start recorded a timestamp");
+        assert_eq!(epochs[0], epochs[1]);
+        assert!(epochs[0] >= notified + crate::threading::START_DELAY_NS);
+        assert!(first_measured_req >= start_at);
         let end_at = end_at.lock().unwrap().expect("on_end recorded a timestamp");
         assert!(
             start_at >= last_preload_reply,
@@ -9741,6 +9785,41 @@ mod tests {
         );
         assert!(end_at > start_at, "on_end must fire after on_start");
         assert!(end_at >= first_measured_req, "on_end must fire after measurement traffic began");
+    }
+
+    #[test]
+    fn run_at_waits_for_a_late_hook_participant_before_reading_the_port() {
+        let hook = Arc::new(MeasurementHook::new(2, || Ok(()), || {}));
+        let port = FakeFactory::default().0;
+        port.lock().unwrap().nic_tx_port = Some(3);
+        let epochs = crate::threading::ThreadingRuntime::new(2)
+            .run_workers_generic(move |id| {
+                let factory = if id == 0 {
+                    FakeFactory(Arc::clone(&port))
+                } else {
+                    // Queue 0 has reached the window with no warmup. This
+                    // queue has not even entered run_at yet.
+                    wait_for(&port, "poll at the window", |io| !io.poll_times.is_empty())?;
+                    FakeFactory::default()
+                };
+                let mut worker =
+                    fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+                worker.config.duration = Duration::ZERO;
+                worker.set_warmup(Duration::from_millis(id as u64 * 5));
+                worker.set_measurement_hook(Some(Arc::clone(&hook)));
+                let start = timing::time_ns();
+                worker.run_at(start)?;
+                Ok((
+                    start,
+                    worker.stats.experiment_start_ns(),
+                    port.lock().unwrap().nic_tx_reads[0],
+                ))
+            })
+            .unwrap();
+        assert_eq!(epochs[0].1, epochs[1].1);
+        let read = epochs[0].2;
+        assert!(read.started_ns >= epochs[1].0 + 5_000_000);
+        assert!(read.ended_ns < epochs[0].1);
     }
 
     #[test]
@@ -9838,9 +9917,8 @@ mod tests {
         let cases = [
             (0, Duration::ZERO, 0, 1),
             (1, Duration::ZERO, 1, 1),
-            // Read before the warmup, whose request stays pending through
-            // the window
-            (0, Duration::from_millis(10), 0, 1),
+            // The warmup request stays pending through the window.
+            (0, Duration::from_millis(10), 1, 0),
         ];
         for (preload, warmup, before, between) in cases {
             let case = format!("preload {preload}, warmup {warmup:?}");
@@ -9851,6 +9929,9 @@ mod tests {
                 let mut io = factory.0.lock().unwrap();
                 io.ntcp = true;
                 io.nic_tx_port = Some(3);
+                if !warmup.is_zero() {
+                    io.nic_rx_drops = Some(("DPDK port 3".into(), first_send_drops));
+                }
                 if preload > 0 {
                     io.responses.push_back(Ok(0u64.to_le_bytes().to_vec()));
                 }
@@ -9868,6 +9949,7 @@ mod tests {
                 {
                     let start_hook_ns = Arc::clone(&start_hook_ns);
                     move || {
+                        timing::test_clock::advance(Duration::from_millis(30));
                         start_hook_ns.store(timing::time_ns(), Ordering::SeqCst);
                         Ok(())
                     }
@@ -9893,6 +9975,12 @@ mod tests {
                 panic!("{case}: reads {:?}", io.nic_tx_reads);
             };
             assert_eq!(first.sent, before, "{case}");
+            if !warmup.is_zero() {
+                assert_eq!(io.nic_rx_reads[0].sent, before, "{case}");
+                assert!(io.nic_rx_reads[0].ended_ns < start_hook_ns.load(Ordering::SeqCst));
+                assert!(worker.nic_rx_drops_window().is_some());
+            }
+            assert!(start_hook_ns.load(Ordering::SeqCst) < worker.stats.experiment_start_ns());
             assert!(first.ended_ns < start_hook_ns.load(Ordering::SeqCst), "{case}");
             assert!(first.ended_ns < worker.stats.experiment_start_ns(), "{case}");
             assert!(last.started_ns > end_hook_ns.load(Ordering::SeqCst), "{case}");
@@ -10014,7 +10102,11 @@ mod tests {
         let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
         worker.protocols.get_mut(&0).unwrap().preload = preload;
         worker.config.duration = Duration::from_millis(10);
-        worker.set_warmup(warmup);
+        worker.stats = TupleStatsCollector::new(SamplingPolicy::default(), worker.config.duration);
+        worker.stats.set_keep_records(true);
+        worker.stats.register_group_policy(0, SamplingPolicy::default());
+        // The port owner finishes first. Its counters also cover the other queue.
+        worker.set_warmup(if id == 0 { warmup / 2 } else { warmup });
         worker.set_warmup_preparation(ticket);
         worker.run_with_start(start)?;
         let reads = factory.0.lock().unwrap().nic_tx_reads.clone();
@@ -10023,26 +10115,24 @@ mod tests {
 
     /// A NIC read slower than the start delay delays no worker's window: its
     /// worker reads before it arrives where the shared start is set, so every
-    /// worker's window starts at one time, the start delay after the read, and
-    /// without a rendezvous after warmup also the warmup after it
+    /// worker's window starts at one time, the start delay after the read,
+    /// with or without an ordered reservation
     #[test]
     fn a_slow_nic_read_delays_no_window_start() {
         let read_ns = 3 * crate::threading::START_DELAY_NS;
         let warmup = Duration::from_millis(10);
-        // (preload requests, warmup, rendezvous after warmup): the start set
-        // at the start gate, the preload barrier, the rendezvous, and the
-        // start gate before a warmup
+        // (preload requests, warmup, explicit preparation ticket)
         let cases = [
             (0, Duration::ZERO, false),
             (1, Duration::ZERO, false),
             (0, warmup, true),
             (0, warmup, false),
         ];
-        for (preload, warmup, rendezvous) in cases {
-            let case = format!("preload {preload}, warmup {warmup:?}, rendezvous {rendezvous}");
+        for (preload, warmup, prepare) in cases {
+            let case = format!("preload {preload}, warmup {warmup:?}, prepare {prepare}");
             let runtime = crate::threading::ThreadingRuntime::new(2);
             let results = runtime
-                .run_workers_with_preparation(rendezvous, move |id, start, ticket| {
+                .run_workers_with_preparation(prepare, move |id, start, ticket| {
                     run_slow_read_worker(id, start, ticket, (preload, warmup, read_ns))
                 })
                 .unwrap();
@@ -10056,7 +10146,7 @@ mod tests {
                 panic!("{case}: reads {reads:?}");
             };
             assert!(first.ended_ns - first.started_ns >= read_ns, "{case}: {first:?}");
-            if rendezvous {
+            if !warmup.is_zero() {
                 // The read follows the warmup, which starts the start delay
                 // after the last arrival at the start gate, or later. How many
                 // requests the warmup sent doesn't tell: a worker that gets no
@@ -10066,16 +10156,10 @@ mod tests {
                     + warmup.as_nanos() as u64;
                 assert!(first.started_ns >= warmup_end, "{case}: {first:?}, {warmup_end}");
             } else {
-                // It follows the preload, and precedes a warmup
+                // It follows the preload.
                 assert_eq!(first.sent as u64, preload, "{case}");
             }
-            // A warmup without a rendezvous follows the start set after the read
-            let after = crate::threading::START_DELAY_NS
-                + if rendezvous {
-                    0
-                } else {
-                    warmup.as_nanos() as u64
-                };
+            let after = crate::threading::START_DELAY_NS;
             assert!(*start >= first.ended_ns + after, "{case}: {first:?}, start {start}");
         }
     }
@@ -10501,7 +10585,10 @@ mod tests {
                 Box::new(UniformPolicyScheduler::closed_loop()),
             )?;
             worker.set_measurement_hook(Some(Arc::clone(&hook)));
-            worker.run_with_start(start)
+            let run = worker.run_with_start(start);
+            assert!(worker.window_opened_ns.is_none());
+            assert!(factory.0.lock().unwrap().sent.is_empty());
+            run
         });
 
         let err = result.unwrap_err();
@@ -10540,7 +10627,7 @@ mod tests {
 
     #[test]
     fn send_lag_summary_tracks_max_timestamp_and_invalid_wall_clock() {
-        // Anchor a fresh schedule, then stall in the measurement start hook so the
+        // Anchor a fresh schedule, then start the worker late so the
         // first arrivals go out >= 5ms late (> 100 us) right after the wall anchor.
         // The window ends once 16 were answered, or after the full second.
         let factory = FakeFactory::default();
@@ -10550,16 +10637,8 @@ mod tests {
             fake_worker(&factory, 32, Box::new(UniformPolicyScheduler::fixed_rate(1_000.0)));
         worker.protocols.get_mut(&0).unwrap().quota = Some(16);
         worker.config.duration = Duration::from_secs(1);
-        let hook = Arc::new(MeasurementHook::new(
-            1,
-            || {
-                thread::sleep(Duration::from_millis(5));
-                Ok(())
-            },
-            || {},
-        ));
-        worker.set_measurement_hook(Some(hook));
-        let start = timing::time_ns() + 1_000_000;
+        let start = timing::time_ns();
+        thread::sleep(Duration::from_millis(5));
         worker.run_at(start).unwrap();
 
         let summary = worker.send_lag_summary().expect("open-loop run produces send_lag summary");
@@ -10593,17 +10672,9 @@ mod tests {
                 fake_worker(&factory, 16, Box::new(UniformPolicyScheduler::fixed_rate(1_000.0)));
             worker.protocols.get_mut(&0).unwrap().quota = Some(8);
             worker.config.duration = Duration::from_secs(1);
-            let hook = Arc::new(MeasurementHook::new(
-                1,
-                || {
-                    thread::sleep(Duration::from_millis(3));
-                    Ok(())
-                },
-                || {},
-            ));
-            worker.set_measurement_hook(Some(hook));
+            let start = timing::time_ns();
+            thread::sleep(Duration::from_millis(3));
             let mut samples = [start_sample, end_sample].into_iter();
-            let start = timing::time_ns() + 1_000_000;
             worker
                 .run_at_with_clock(start, None, || samples.next().expect("sampled twice"))
                 .unwrap();
@@ -10631,16 +10702,9 @@ mod tests {
             fake_worker(&factory, 32, Box::new(UniformPolicyScheduler::fixed_rate(500.0)));
         worker.protocols.get_mut(&0).unwrap().quota = Some(8);
         worker.config.duration = Duration::from_secs(1);
-        let hook = Arc::new(MeasurementHook::new(
-            1,
-            || {
-                thread::sleep(Duration::from_millis(5));
-                Ok(())
-            },
-            || {},
-        ));
-        worker.set_measurement_hook(Some(hook));
-        worker.run_at(timing::time_ns() + 1_000_000).unwrap();
+        let start = timing::time_ns();
+        thread::sleep(Duration::from_millis(5));
+        worker.run_at(start).unwrap();
         let sec0 = worker.send_lag_summary().unwrap();
         assert_eq!(sec0.late_sends_per_sec.len(), 1);
         assert!(sec0.late_sends_per_sec[0] > 0);
@@ -10656,16 +10720,9 @@ mod tests {
             fake_worker(&factory, 32, Box::new(UniformPolicyScheduler::fixed_rate(10.0)));
         worker.protocols.get_mut(&0).unwrap().quota = Some(11);
         worker.config.duration = Duration::from_secs(2);
-        let hook = Arc::new(MeasurementHook::new(
-            1,
-            || {
-                thread::sleep(Duration::from_millis(1_050));
-                Ok(())
-            },
-            || {},
-        ));
-        worker.set_measurement_hook(Some(hook));
-        worker.run_at(timing::time_ns() + 1_000_000).unwrap();
+        let start = timing::time_ns();
+        thread::sleep(Duration::from_millis(1_050));
+        worker.run_at(start).unwrap();
         let sec1 = worker.send_lag_summary().unwrap();
         assert_eq!(sec1.late_sends_per_sec.len(), 2, "{:?}", sec1.late_sends_per_sec);
         assert_eq!(sec1.late_sends_per_sec[0], 0, "{:?}", sec1.late_sends_per_sec);
@@ -11608,20 +11665,12 @@ mod tests {
         use crate::scheduler::FixedRatePolicy;
         let factory = FakeFactory::default();
         factory.0.lock().unwrap().live_timestamps = true;
-        // Group dispatch with generous cap (32): a 5 ms start-hook stall produces
+        // Group dispatch with generous cap (32): a 5 ms late start produces
         // late sends while connections remain well below cap
         let mut worker = group_worker(&factory, 2, 32, Box::new(FixedRatePolicy::new(1000.0)));
         worker.config.duration = Duration::from_millis(20);
-        let hook = Arc::new(MeasurementHook::new(
-            1,
-            || {
-                thread::sleep(Duration::from_millis(5));
-                Ok(())
-            },
-            || {},
-        ));
-        worker.set_measurement_hook(Some(hook));
-        let start = timing::time_ns() + 1_000_000;
+        let start = timing::time_ns();
+        thread::sleep(Duration::from_millis(5));
         worker.run_at(start).unwrap();
 
         assert!(
