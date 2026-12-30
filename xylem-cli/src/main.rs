@@ -2591,7 +2591,7 @@ mod tests {
             let mut jobs = vec![(start, duration / 4)];
             let mut next = serve(1, start, duration / 4, Arc::default());
             while let Some((ticket, policy, _, cap)) = next {
-                assert!(jobs.len() < 24, "unexpected extra load: {jobs:?}");
+                assert!(jobs.len() < 35, "unexpected extra load: {jobs:?}");
                 let PolicyConfig::FixedRate { rate, .. } = policy else {
                     unreachable!()
                 };
@@ -2644,49 +2644,20 @@ mod tests {
     }
 
     #[test]
-    fn scan_search_stops_when_a_retreat_widens_the_same_bracket() {
+    fn scan_search_stops_at_step_limit_when_service_oscillates() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("scan.json");
-        // After the nine probes, service slows to 510.1us per reply. A 400us delay
-        // on alternate batches of 20 leaves midpoint growth straddling the limit.
-        let (status, jobs) = run_service_scan(&file, |load, i| {
-            if load <= 9 {
-                i * 500_000
-            } else {
-                i * 510_100 + (i / 20 % 2) * 400_000
-            }
+        let (status, _) = run_service_scan(&file, |load, i| {
+            // Alternate capacity between 2k and 500 rps so confirmation never settles.
+            i * if load % 2 == 0 { 500_000 } else { 2_000_000 }
         });
-        assert_eq!(status, Verdict::InvalidRun);
-        assert_eq!(status.exit_code(), 3);
-        let full = Duration::from_millis(960);
-        let high = 1992.1875;
-        let low = high * 0.97;
-        let mid = (low + high) / 2.0;
-        let lower = mid * 0.97;
-        assert_eq!(jobs[10..13], [(high, full), (low, full), (mid, full / 4)]);
-        assert_eq!(jobs[13..], [(high, full), (mid, full), (lower, full)]);
+        assert_eq!((status, status.exit_code()), (Verdict::InvalidRun, 3));
         let index: serde_json::Value =
             serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
         let scan = &index["scan"];
-        let loads = scan["loads"].as_array().unwrap();
-        assert_eq!(loads.len(), 16);
-        assert_eq!(loads[10]["share"], 1.0);
-        assert_eq!(loads[10]["outcome"], "over");
-        assert_eq!(loads[10]["next"], format!("Over. Next confirm load at {low}."));
-        assert_eq!(loads[11]["next"], format!("Held. Next search load at {mid}."));
-        assert_eq!(loads[12]["role"], "search");
-        assert_eq!(loads[12]["rate"], mid);
-        assert_eq!(loads[12].get("share"), Some(&serde_json::Value::Null));
-        assert_eq!(loads[12]["next"], format!("Held. Next confirm load at {high}."));
-        assert_eq!(loads[13]["next"], format!("Over. Next confirm load at {mid}."));
-        assert_eq!(loads[14]["share"], 1.0);
-        assert_eq!(loads[14]["next"], format!("Undecided. Next confirm load at {lower}."));
-        assert_eq!(loads[15]["outcome"], "good");
-        assert_eq!(scan["ended"], "The search failed to narrow the bracket.");
-        assert_eq!(loads[15]["next"], scan["ended"]);
-        assert_eq!(scan.get("limit"), Some(&serde_json::Value::Null));
-        assert_eq!(scan.get("limit_bracket"), Some(&serde_json::Value::Null));
+        assert_eq!(scan["ended"], "The search exceeded the step limit.");
         assert_eq!(scan["limit_confirmed"], false);
+        assert!(scan["limit"].is_null() && scan["limit_bracket"].is_null());
     }
 
     #[test]

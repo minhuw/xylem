@@ -102,6 +102,43 @@ pub struct Measurement<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InvalidReason {
+    IdleLow,
+    IdleUnmeasured,
+    IncompleteWindow,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutcomeKind {
+    Good,
+    Undecided,
+    Over,
+    Failed,
+    Fault,
+    Invalid(InvalidReason),
+}
+
+impl OutcomeKind {
+    fn from_outcome(outcome: &Outcome) -> Self {
+        match outcome.name.as_str() {
+            "fault" => Self::Fault,
+            "over" => Self::Over,
+            "failed" => Self::Failed,
+            "good" => Self::Good,
+            "undecided" => Self::Undecided,
+            "invalid" => Self::Invalid(match outcome.reason.as_str() {
+                "client idle time" => InvalidReason::IdleLow,
+                "client idle time not measured" => InvalidReason::IdleUnmeasured,
+                "window too short" | "backlog not measured" => InvalidReason::IncompleteWindow,
+                _ => InvalidReason::Other,
+            }),
+            _ => Self::Invalid(InvalidReason::Other),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Held,
     Undecided,
@@ -174,13 +211,16 @@ impl Look {
     }
 }
 
+const MAX_SEARCH_STEPS: usize = 30;
+
 #[derive(Default)]
 pub struct Search {
     pub role: &'static str,
     pub share: Option<f64>,
     pub low: f64,
     high: f64,
-    last_restart: Option<f64>,
+    upwards: bool,
+    search_steps: usize,
     pub limit_found: bool,
     pub invalid_confirmation: bool,
     revoked: bool,
@@ -190,8 +230,6 @@ pub struct Search {
     points: Vec<(f64, Option<f64>)>,
     halves: Vec<Option<[f64; 3]>>,
     over_rates: Vec<f64>,
-    refinements: Vec<(f64, f64)>,
-    epoch_start: usize,
 }
 
 impl Search {
@@ -215,25 +253,6 @@ impl Search {
 
     fn bisect(&mut self) -> Result<Option<f64>, &'static str> {
         if self.role == "confirm" {
-            // A conflicting probe and full load can lead straight back to
-            // the same widened bracket, e.g. after skipping a past overload.
-            let bounds = (self.low, self.high);
-            if self.refinements.contains(&bounds) {
-                return Err("The search repeated the same unresolved bracket.");
-            }
-            // Each new refinement must remove at least a quarter of the
-            // tightest width since restart. Compare the ratio so scaling a
-            // subnormal width cannot round the cutoff up.
-            let width = self.high - self.low;
-            if self.refinements[self.epoch_start..].iter().any(|&(low, high)| {
-                let previous = high - low;
-                (self.low <= low && self.high >= high)
-                    || width >= previous
-                    || width / previous > 0.75
-            }) {
-                return Err("The search failed to narrow the bracket.");
-            }
-            self.refinements.push(bounds);
             self.clear_curve();
             self.role = "search";
         }
@@ -279,20 +298,22 @@ impl Search {
         self.confirmed_bracket().is_some()
     }
 
-    fn action(&self, m: &Measurement<'_>) -> Action {
+    fn action(&self, kind: OutcomeKind, m: &Measurement<'_>) -> Action {
         let invalid = if self.role == "confirm" {
             Action::Stop("The confirmation was invalid.")
         } else {
             Action::Stop("The load was invalid.")
         };
-        match (m.outcome.name.as_str(), m.outcome.reason.as_str()) {
-            ("fault", _) => Action::Stop("The load reported a fault."),
-            ("invalid", "client idle time") => Action::Stop("Client idle time too low."),
-            ("invalid", "client idle time not measured") => {
+        match kind {
+            OutcomeKind::Fault => Action::Stop("The load reported a fault."),
+            OutcomeKind::Invalid(InvalidReason::IdleLow) => {
+                Action::Stop("Client idle time too low.")
+            }
+            OutcomeKind::Invalid(InvalidReason::IdleUnmeasured) => {
                 Action::Stop("Client idle time not measured.")
             }
             _ if m.timed_out > 0 => Action::Stop("Requests timed out."),
-            ("invalid", "window too short" | "backlog not measured") => {
+            OutcomeKind::Invalid(InvalidReason::IncompleteWindow) => {
                 // An incomplete window can still rule a rate out. Without
                 // negative evidence, only a longer measurement can help.
                 if self.role == "confirm" && self.low == 0.0 {
@@ -307,11 +328,11 @@ impl Search {
                     invalid
                 }
             }
-            ("invalid", _) => invalid,
+            OutcomeKind::Invalid(InvalidReason::Other) => invalid,
             _ if m.cap_blocked => Action::Capped,
-            ("over" | "failed", _) => Action::Over,
+            OutcomeKind::Over | OutcomeKind::Failed => Action::Over,
             _ if m.look.over => Action::Stop("Live overload disagreed with the finished outcome."),
-            _ => m.look.live_action(self.role),
+            OutcomeKind::Good | OutcomeKind::Undecided => m.look.live_action(self.role),
         }
     }
 
@@ -323,8 +344,9 @@ impl Search {
         seed: u64,
         m: Measurement<'_>,
     ) -> Result<Option<(f64, &'static str)>, &'static str> {
-        let action = self.action(&m);
-        let invalid = m.outcome.name == "invalid";
+        let kind = OutcomeKind::from_outcome(m.outcome);
+        let action = self.action(kind, &m);
+        let invalid = matches!(kind, OutcomeKind::Invalid(_));
         self.invalid_confirmation |= self.role == "confirm" && invalid;
         self.retry = action == Action::Retry;
         if let Action::Stop(reason) = action {
@@ -335,7 +357,7 @@ impl Search {
             return Ok(Some((rate, action.reason())));
         }
         self.revoked |=
-            action == Action::Capped && matches!(m.outcome.name.as_str(), "good" | "undecided");
+            action == Action::Capped && matches!(kind, OutcomeKind::Good | OutcomeKind::Undecided);
         let q = if invalid { None } else { m.look.p99 };
         let next = self.next_rate(rate, seed, q, action)?;
         Ok(next.map(|next| (next, action.reason())))
@@ -349,6 +371,12 @@ impl Search {
         action: Action,
     ) -> Result<Option<f64>, &'static str> {
         let over = matches!(action, Action::Over | Action::Capped);
+        if !self.limit_found && (self.high > 0.0 || self.role == "confirm" || over) {
+            self.search_steps += 1;
+            if self.search_steps > MAX_SEARCH_STEPS {
+                return Err("The search exceeded the step limit.");
+            }
+        }
         if over {
             self.revoked |= self.share.is_some_and(|s| s < 1.0);
             self.over_rates.push(rate);
@@ -356,11 +384,7 @@ impl Search {
         if self.role == "search" {
             *(if over { &mut self.high } else { &mut self.low }) = rate;
             if self.high == 0.0 {
-                let factor = if self.last_restart.is_some() {
-                    1.1
-                } else {
-                    2.0
-                };
+                let factor = if self.upwards { 1.1 } else { 2.0 };
                 return Ok(Some(Self::step(rate, factor)?));
             }
             if self.narrow_gap().is_none() {
@@ -376,13 +400,8 @@ impl Search {
                 if action == Action::Undecided {
                     return Ok(Some(Self::step(rate, 1.03)?));
                 }
-                // Reopening again requires a rise of at least half the 3% tolerance.
-                if self.last_restart.is_some_and(|previous| (rate - previous) / previous < 0.015) {
-                    return Err("The search cannot advance the rate further.");
-                }
                 let next = Self::step(rate, 1.1)?;
-                self.last_restart = Some(rate);
-                self.epoch_start = self.refinements.len();
+                self.upwards = true;
                 self.role = "search";
                 self.low = rate;
                 self.high = 0.0;
@@ -988,71 +1007,6 @@ mod tests {
     }
 
     #[test]
-    fn a_lower_restart_after_a_historical_skip_stops_on_load_16() {
-        let mut p = Search::new(true);
-        let mut rate = 100.0;
-        for load in 1..16 {
-            let threshold = if p.role == "search" { 100.0 } else { 103.0 };
-            rate = probe(&mut p, rate, rate > threshold, 1.0).unwrap();
-            if load == 9 {
-                assert_eq!(p.last_restart, Some(101.5625));
-                assert_eq!(rate, 101.5625 * 1.1);
-            }
-        }
-        assert_eq!(p.refinements, [(98.515625, 104.1015625)]);
-        assert_eq!((p.role, p.share, rate), ("confirm", None, 101.30859375));
-        let held = Look { below: true, ..Look::default() };
-        assert_eq!(
-            p.advance(rate, 7, measured(&held, &outcome("good", ""))),
-            Err("The search cannot advance the rate further.")
-        );
-        assert_eq!((p.role, p.last_restart, p.epoch_start), ("confirm", Some(101.5625), 0));
-        assert!(!p.limit_found && !p.limit_confirmed() && p.confirmed_bracket().is_none());
-    }
-
-    #[test]
-    fn a_restart_accepts_exactly_one_and_a_half_percent_but_no_less() {
-        let held = Look { below: true, ..Look::default() };
-        for rate in [101.5_f64.next_down(), 101.5] {
-            let mut p = Search {
-                low: 100.0,
-                last_restart: Some(100.0),
-                refinements: vec![(97.0, 103.0)],
-                ..Search::new(true)
-            };
-            assert_eq!(probe(&mut p, rate, true, 1.0), Some(rate));
-            let next = p.advance(rate, 7, measured(&held, &outcome("good", "")));
-            if rate == 101.5 {
-                assert_eq!(next, Ok(Some((rate * 1.1, "Held"))));
-                assert_eq!((p.role, p.last_restart, p.epoch_start), ("search", Some(rate), 1));
-            } else {
-                assert_eq!(next, Err("The search cannot advance the rate further."));
-                assert_eq!((p.role, p.last_restart, p.epoch_start), ("confirm", Some(100.0), 0));
-            }
-            assert!(!p.limit_found && p.confirmed_bracket().is_none());
-        }
-    }
-
-    #[test]
-    fn two_bisections_of_a_ten_percent_step_allow_repeated_restarts() {
-        let mut p = checking_high(false);
-        let mut upper = 102.0;
-        for _ in 0..2 {
-            let next = probe(&mut p, upper, false, 1.0).unwrap();
-            assert_eq!(next, upper * 1.1);
-            assert_eq!(p.last_restart, Some(upper));
-            let mid = probe(&mut p, next, true, 1.0).unwrap();
-            let high = probe(&mut p, mid, true, 1.0).unwrap();
-            assert!(((high - upper) / upper - 0.025).abs() < f64::EPSILON);
-            assert_eq!(probe(&mut p, high, true, 1.0), Some(high));
-            upper = high;
-        }
-        let next = probe(&mut p, upper, false, 1.0).unwrap();
-        assert_eq!(p.last_restart, Some(upper));
-        assert_eq!(probe(&mut p, next, false, 1.0), Some(next * 1.1));
-    }
-
-    #[test]
     fn previously_over_proposed_rate_is_skipped_after_search_restart() {
         let mut p = Search::new(true);
         probe(&mut p, 1_040_000.0, false, 1.0);
@@ -1064,7 +1018,6 @@ mod tests {
         assert_eq!(probe(&mut p, 1_044_100.0, false, 1.0), Some(1_060_000.0));
         first_high_low_and_half(&mut p, 1_044_100.0, 1_060_000.0);
         assert_eq!(probe(&mut p, 1_060_000.0, false, 1.0), Some(1_166_000.0));
-        assert_eq!(p.epoch_start, 1);
         assert_eq!(probe(&mut p, 1_166_000.0, true, 1.0), Some(1_113_000.0));
         assert_eq!(probe(&mut p, 1_113_000.0, true, 1.0), Some(1_086_500.0));
         assert_eq!(probe(&mut p, 1_086_500.0, true, 1.0), Some(1_086_500.0));
@@ -1077,272 +1030,24 @@ mod tests {
         assert_eq!((p.limit_confirmed(), p.low), (true, 1_057_350.0));
     }
 
-    fn probe_over_then_undecided_high(p: &mut Search, rate: f64) -> f64 {
-        assert_eq!(probe(p, rate, true, 1.0), Some(rate));
-        let higher = rate * 1.03;
-        let undecided = outcome("undecided", "");
-        assert_eq!(
-            p.advance(rate, 7, measured(&Look::default(), &undecided)),
-            Ok(Some((higher, "Undecided")))
-        );
-        higher
-    }
-
     #[test]
-    fn a_rising_high_at_the_same_low_stops_refinement() {
+    fn non_converging_search_stops_at_step_limit() {
         let mut p = Search { low: 100.0, ..Search::new(true) };
-        let first = probe_over_then_undecided_high(&mut p, 101.5625);
-        let mid = probe(&mut p, first, true, 1.0).unwrap();
-        assert_eq!(mid, 102.3046875);
-        let second = probe_over_then_undecided_high(&mut p, mid);
-        assert!(second > first);
-        assert_eq!(
-            p.advance(second, 7, measured(&Look::default(), &outcome("over", ""))),
-            Err("The search failed to narrow the bracket.")
-        );
-        assert!(!p.limit_found && p.confirmed_bracket().is_none());
-    }
-
-    fn stopped_search(
-        mut rate: f64,
-        last: usize,
-        signal: impl Fn(f64, &str) -> (bool, bool),
-    ) -> Search {
-        let mut p = Search::new(true);
-        let load = |p: &mut Search, rate| {
-            let (below, over) = signal(rate, p.role);
-            let look = Look { below, over, ..Look::default() };
-            let name = if look.over {
-                "over"
-            } else if look.below {
-                "good"
-            } else {
-                "undecided"
-            };
-            p.advance(rate, 7, measured(&look, &outcome(name, "")))
-        };
-        for _ in 1..last {
-            rate = load(&mut p, rate).unwrap().unwrap().0;
-        }
-        assert_eq!(load(&mut p, rate), Err("The search failed to narrow the bracket."));
-        assert_eq!(rate, if p.share.is_none() { p.high } else { p.low });
-        assert!(!p.limit_found && !p.limit_confirmed() && p.confirmed_bracket().is_none());
-        assert!(p.points.is_empty() && p.halves.is_empty());
-        p
-    }
-
-    #[test]
-    fn a_falling_low_at_the_same_high_stops_on_load_14() {
-        let p = stopped_search(103.0, 14, |rate, _| (rate < 98.5, rate > 102.5));
-        assert_eq!(p.refinements, [(101.390625 * 0.97, 103.0)]);
-        assert!(p.low < p.refinements[0].0);
-        assert_eq!(p.high, 103.0);
-    }
-
-    #[test]
-    fn a_stationary_undecided_band_stops_on_load_18() {
-        let p = stopped_search(103.0, 18, |rate, _| (rate < 95.1, rate > 102.5));
-        let first = 101.390625 * 0.97 * 0.97 * 0.97;
-        assert_eq!(p.refinements, [(first, 103.0)]);
-        assert_eq!((p.role, p.share, p.high), ("confirm", Some(1.0), 103.0));
-        assert!(p.low > first && 103.0 - p.low > 0.75 * (103.0 - first));
-    }
-
-    #[test]
-    fn disagreeing_probe_and_confirmation_stop_on_load_17() {
-        let p = stopped_search(100.0, 17, |rate, role| {
-            let threshold = if role == "search" { 100.0 } else { 108.0 };
-            (rate <= 100.0, rate > threshold)
-        });
-        let first = 101.5625 * 1.03 * 1.03 * 1.03;
-        assert_eq!(p.refinements, [(100.0, first)]);
-        assert_eq!((p.role, p.share, p.low), ("confirm", None, 100.0));
-        assert!(p.high < first && p.high - 100.0 > 0.75 * (first - 100.0));
-    }
-
-    #[test]
-    fn a_shift_to_a_wider_bracket_stops_on_load_6() {
-        let mut p = checking_high(false);
-        let look = Look::default();
         let undecided = outcome("undecided", "");
-        let m = measured(&look, &undecided);
-        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
-        assert_eq!(p.advance(100.0, 7, m), Ok(Some((97.0, "Undecided"))));
-        assert_eq!(probe(&mut p, 97.0, false, 1.0), Some(99.5));
-        assert_eq!(probe(&mut p, 99.5, false, 1.0), Some(102.0));
-        let higher = 102.0 * 1.03;
-        assert_eq!(p.advance(102.0, 7, m), Ok(Some((higher, "Undecided"))));
-        // This shift used to be accepted until both ends widened on load 10.
-        assert_eq!(
-            p.advance(higher, 7, measured(&look, &outcome("over", ""))),
-            Err("The search failed to narrow the bracket.")
-        );
-        assert_eq!(p.refinements, [(97.0, 102.0)]);
-        assert_eq!((p.low, p.high), (99.5, higher));
-        assert!(!p.limit_found && p.confirmed_bracket().is_none());
-    }
-
-    #[test]
-    fn widening_both_ends_after_a_valid_shift_stops_on_load_14() {
-        let mut p = checking_high(false);
-        let look = Look::default();
-        let undecided = outcome("undecided", "");
-        let m = measured(&look, &undecided);
-        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
-        assert_eq!(p.advance(100.0, 7, m), Ok(Some((97.0, "Undecided"))));
-        let first = 97.0 * 0.97;
-        assert_eq!(p.advance(97.0, 7, m), Ok(Some((first, "Undecided"))));
-        let mid = probe(&mut p, first, false, 1.0).unwrap();
-        let low = probe(&mut p, mid, false, 1.0).unwrap();
-        assert_eq!(probe(&mut p, low, false, 1.0), Some(102.0));
-        let higher = 102.0 * 1.03;
-        assert_eq!(p.advance(102.0, 7, m), Ok(Some((higher, "Undecided"))));
-        let mid = probe(&mut p, higher, true, 1.0).unwrap();
-        assert_eq!(p.refinements, [(first, 102.0), (low, higher)]);
-        assert_eq!(probe(&mut p, mid, true, 1.0), Some(mid));
-        assert_eq!(probe(&mut p, mid, true, 1.0), Some(low));
-        let mut lower = low;
-        for _ in 0..3 {
-            assert_eq!(p.advance(lower, 7, m), Ok(Some((lower * 0.97, "Undecided"))));
-            lower *= 0.97;
+        let mut rate = probe(&mut p, 102.0, true, 1.0).unwrap();
+        let mut stopped = None;
+        for _ in 0..=MAX_SEARCH_STEPS {
+            match p.advance(rate, 7, measured(&Look::default(), &undecided)) {
+                Ok(Some((next, _))) => rate = next,
+                Err(reason) => {
+                    stopped = Some(reason);
+                    break;
+                }
+                Ok(None) => panic!("unexpected curve completion"),
+            }
         }
-        let held = Look { below: true, ..Look::default() };
-        assert_eq!(
-            p.advance(lower, 7, measured(&held, &outcome("good", ""))),
-            Err("The search failed to narrow the bracket.")
-        );
-        assert!(p.low < first && p.high > 102.0);
+        assert_eq!(stopped, Some("The search exceeded the step limit."));
         assert!(!p.limit_found && p.confirmed_bracket().is_none());
-    }
-
-    fn retry_high_after_two_bisections(p: &mut Search, first: f64) -> f64 {
-        let mid = probe(p, first, true, 1.0).unwrap();
-        let mid = probe(p, mid, true, 1.0).unwrap();
-        probe_over_then_undecided_high(p, mid)
-    }
-
-    #[test]
-    fn a_slightly_tighter_high_can_still_fall_short() {
-        let mut p = Search { low: 100.0, ..Search::new(true) };
-        let first = probe_over_then_undecided_high(&mut p, 103.0);
-        let second = retry_high_after_two_bisections(&mut p, first);
-        // The width drops from 6.09 to 4.568175, just above 4.5675.
-        assert!(second < first && second - 100.0 > 0.75 * (first - 100.0));
-        assert_eq!(
-            p.advance(second, 7, measured(&Look::default(), &outcome("over", ""))),
-            Err("The search failed to narrow the bracket.")
-        );
-        assert!(!p.limit_found && p.confirmed_bracket().is_none());
-    }
-
-    #[test]
-    fn a_tighter_high_at_the_same_low_can_still_confirm() {
-        let mut p = Search { low: 100.0, ..Search::new(true) };
-        let retry = probe_over_then_undecided_high(&mut p, 103.0);
-        let first = retry * 1.03;
-        let undecided = outcome("undecided", "");
-        assert_eq!(
-            p.advance(retry, 7, measured(&Look::default(), &undecided)),
-            Ok(Some((first, "Undecided")))
-        );
-        let second = retry_high_after_two_bisections(&mut p, first);
-        assert!(second - 100.0 <= 0.75 * (first - 100.0));
-        let high = probe(&mut p, second, true, 1.0).unwrap();
-        assert!(100.0 < high && high < second);
-        assert_eq!(probe(&mut p, high, true, 1.0), Some(high));
-        first_high_low_and_half(&mut p, 100.0, high);
-        probe(&mut p, high, true, 1.0);
-        assert!(p.limit_confirmed());
-    }
-
-    #[test]
-    fn refinement_requires_a_quarter_of_the_tightest_width_since_restart() {
-        let refine = |high, epoch_start| {
-            let mut p = Search {
-                role: "confirm",
-                low: 100.0,
-                high,
-                refinements: vec![(100.0, 112.0), (100.0, 108.0)],
-                epoch_start,
-                ..Search::default()
-            };
-            p.bisect()
-        };
-        assert_eq!(refine(106.0, 0), Ok(Some(103.0)));
-        assert_eq!(refine(106.0_f64.next_up(), 0), Err("The search failed to narrow the bracket."));
-        assert_eq!(refine(110.0, 2), Ok(Some(105.0)));
-        assert_eq!(refine(108.0, 2), Err("The search repeated the same unresolved bracket."));
-    }
-
-    #[test]
-    fn shifted_subnormal_widths_must_strictly_decrease() {
-        let u = f64::from_bits(1);
-        // Three quarters of 2u rounds back to 2u, and 3.75u rounds to 4u.
-        for (old, new) in [(2.0, 2.0), (5.0, 4.0)] {
-            let mut p = Search {
-                role: "confirm",
-                low: 20.0 * u,
-                high: (20.0 + new) * u,
-                refinements: vec![(10.0 * u, (10.0 + old) * u)],
-                ..Search::default()
-            };
-            assert_eq!(p.bisect(), Err("The search failed to narrow the bracket."));
-        }
-    }
-
-    #[test]
-    fn conflicting_history_cannot_loop_or_complete_the_curve() {
-        let mut p = Search {
-            low: 100.0,
-            over_rates: vec![100.0],
-            ..Search::new(true)
-        };
-        assert_eq!(probe(&mut p, 103.0, true, 1.0), Some(103.0));
-        assert_eq!(probe(&mut p, 103.0, true, 1.0), Some(97.0));
-        assert_eq!(probe(&mut p, 97.0, false, 1.0), Some(100.0));
-        assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(103.0));
-        assert_eq!(probe(&mut p, 103.0, true, 1.0), Some(97.0));
-        let held = Look { below: true, ..Look::default() };
-        assert_eq!(
-            p.advance(97.0, 7, measured(&held, &outcome("good", ""))),
-            Err("The search repeated the same unresolved bracket.")
-        );
-        assert!(!p.limit_found && p.confirmed_bracket().is_none());
-
-        let mut p = Search::new(true);
-        assert_eq!(
-            p.advance(f64::from_bits(1), 7, measured(&held, &outcome("over", ""))),
-            Err("The search cannot bisect the bracket further.")
-        );
-        assert!(!p.limit_found);
-    }
-
-    #[test]
-    fn a_subnormal_retreat_needs_two_fresh_upper_checks() {
-        let mut p = Search::new(true);
-        let (low, high) = (f64::from_bits(48), f64::from_bits(49));
-        let mut rate = high;
-        for _ in 0..8 {
-            rate = probe(&mut p, rate, rate > high, 1.0).unwrap();
-        }
-        assert_eq!((p.role, p.share, rate), ("confirm", None, f64::from_bits(50)));
-        assert_eq!(probe(&mut p, rate, true, 1.0), Some(high));
-        assert_eq!(probe(&mut p, high, true, 1.0), Some(low));
-        assert_eq!(probe(&mut p, low, false, 1.0), Some(high));
-        first_high_low_and_half(&mut p, low, high);
-        assert_eq!((p.role, p.share), ("confirm", None));
-        probe(&mut p, high, true, 1.0);
-        assert_eq!(p.confirmed_bracket(), Some((low, high, 1.0 / 48.0)));
-    }
-
-    #[test]
-    fn rate_steps_must_progress_even_when_skipping_past_overloads() {
-        let tiny = f64::from_bits(1);
-        let mut p = checking_high(false);
-        p.over_rates.extend([100.0, 97.0, tiny]);
-        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(97.0 * 0.97));
-        assert_eq!(p.low, 100.0);
-        assert_eq!(p.propose_limit(tiny), Err("The search cannot advance the rate further."));
         assert_eq!(Search::step(f64::MAX, 2.0), Err("The search cannot advance the rate further."));
     }
 

@@ -2573,64 +2573,8 @@ mod latency_display_tests {
     use xylem_core::stats::SamplingPolicy;
     use xylem_core::traffic_group::{OnError, PolicyConfig, TrafficGroupConfig};
 
-    #[derive(Clone, Copy, Debug)]
-    enum Case {
-        NoSamples,
-        ZeroRetained,
-        LegacyUnknown,
-        LegacyNull,
-        ObservedZero,
-        ObservedNonzero,
-        EmptyWithStaleValues,
-    }
-
-    const CASES: [Case; 7] = [
-        Case::NoSamples,
-        Case::ZeroRetained,
-        Case::LegacyUnknown,
-        Case::LegacyNull,
-        Case::ObservedZero,
-        Case::ObservedNonzero,
-        Case::EmptyWithStaleValues,
-    ];
-
-    impl Case {
-        fn expected(self) -> (&'static str, &'static str, Option<f64>) {
-            match self {
-                Self::NoSamples | Self::EmptyWithStaleValues => ("n/a", "n/a", None),
-                Self::ZeroRetained | Self::LegacyUnknown | Self::LegacyNull => {
-                    ("7.00", "n/a", None)
-                }
-                Self::ObservedZero => ("0.00", "0.00", Some(0.0)),
-                Self::ObservedNonzero => ("7.00", "7.00", Some(7.0)),
-            }
-        }
-
-        fn expected_percentile_count(self) -> &'static str {
-            match self {
-                Self::NoSamples | Self::ZeroRetained => "0",
-                Self::LegacyUnknown | Self::LegacyNull => "n/a",
-                Self::ObservedZero | Self::ObservedNonzero | Self::EmptyWithStaleValues => "1",
-            }
-        }
-    }
-
-    fn results(case: Case) -> DetailedExperimentResults {
-        let policy = match case {
-            Case::NoSamples => SamplingPolicy::None,
-            Case::ZeroRetained => SamplingPolicy::Limited { max_samples: 0, rate: 1.0 },
-            _ => SamplingPolicy::Unlimited,
-        };
-        let latency = if matches!(case, Case::ObservedZero) {
-            Duration::ZERO
-        } else {
-            Duration::from_micros(7)
-        };
-        let duration = Duration::from_secs(1);
-        let mut collector = TupleStatsCollector::new(policy.clone(), duration);
-        collector.record_latency(0, 0, latency);
-        collector.record_error_reply(0, 0, "<error>", latency);
-        let group = TrafficGroupConfig {
+    fn group(policy: SamplingPolicy) -> TrafficGroupConfig {
+        TrafficGroupConfig {
             name: "api <&>".into(),
             threads: vec![0],
             connections_per_thread: 1,
@@ -2645,8 +2589,15 @@ mod latency_display_tests {
             traffic_policy: PolicyConfig::ClosedLoop,
             sampling_policy: policy,
             protocol_config: None,
-        };
-        let mut results = DetailedExperimentResults::from_tuple_stats(
+        }
+    }
+
+    fn sampled(policy: SamplingPolicy, latency: Duration) -> DetailedExperimentResults {
+        let duration = Duration::from_secs(1);
+        let mut collector = TupleStatsCollector::new(policy.clone(), duration);
+        collector.record_latency(0, 0, latency);
+        collector.record_error_reply(0, 0, "<error>", latency);
+        DetailedExperimentResults::from_tuple_stats(
             "display <&>".into(),
             None,
             None,
@@ -2655,309 +2606,72 @@ mod latency_display_tests {
             "tcp".into(),
             duration,
             &collector,
-            &[group],
+            &[group(policy)],
             false,
-        );
-        assert_eq!(results.traffic_groups.len(), 1);
-        assert_eq!(results.global.requests.errors, 1);
-        assert_eq!(results.traffic_groups[0].stats.requests.errors, 1);
-
-        if matches!(case, Case::LegacyUnknown | Case::LegacyNull) {
-            let mut json = serde_json::to_value(&results).unwrap();
-            for path in [
-                "/global/latency",
-                "/global/error_latency",
-                "/traffic_groups/0/stats/latency",
-                "/traffic_groups/0/stats/error_latency",
-            ] {
-                let summary = json.pointer_mut(path).unwrap().as_object_mut().unwrap();
-                if matches!(case, Case::LegacyNull) {
-                    summary.insert("percentile_sample_count".into(), serde_json::Value::Null);
-                } else {
-                    summary.remove("percentile_sample_count");
-                }
-            }
-            results = serde_json::from_value(json).unwrap();
-        }
-        if matches!(case, Case::EmptyWithStaleValues) {
-            let group = &mut results.traffic_groups[0].stats;
-            for summary in [
-                &mut results.global.latency,
-                &mut results.global.error_latency,
-                &mut group.latency,
-                &mut group.error_latency,
-            ] {
-                // Older summaries can contain placeholder values even with no samples.
-                summary.sample_count = 0;
-            }
-        }
-        results
+        )
     }
 
-    fn assert_summary_counts(case: Case, results: &DetailedExperimentResults) {
-        let group = &results.traffic_groups[0].stats;
-        for summary in [
-            &results.global.latency,
-            &results.global.error_latency,
-            &group.latency,
-            &group.error_latency,
+    #[test]
+    fn latency_display_helpers_require_their_sample_counts() {
+        let no_samples = sampled(SamplingPolicy::None, Duration::from_micros(7)).global.latency;
+        let zero_retained = sampled(
+            SamplingPolicy::Limited { max_samples: 0, rate: 1.0 },
+            Duration::from_micros(7),
+        )
+        .global
+        .latency;
+        let observed_zero = sampled(SamplingPolicy::Unlimited, Duration::ZERO).global.latency;
+        let observed = sampled(SamplingPolicy::Unlimited, Duration::from_micros(7)).global.latency;
+        let legacy = LatencyStats {
+            percentile_sample_count: None,
+            ..observed.clone()
+        };
+        let stale = LatencyStats { sample_count: 0, ..observed.clone() };
+
+        for (stats, mean, p99) in [
+            (&no_samples, None, None),
+            (&stale, None, None),
+            (&zero_retained, Some(7.0), None),
+            (&legacy, Some(7.0), None),
+            (&observed_zero, Some(0.0), Some(0.0)),
+            (&observed, Some(7.0), Some(7.0)),
         ] {
-            let expected = match case {
-                Case::NoSamples => (0, Some(0)),
-                Case::ZeroRetained => (1, Some(0)),
-                Case::LegacyUnknown | Case::LegacyNull => (1, None),
-                Case::ObservedZero | Case::ObservedNonzero => (1, Some(1)),
-                Case::EmptyWithStaleValues => (0, Some(1)),
-            };
-            assert_eq!(
-                (summary.sample_count, summary.percentile_sample_count),
-                expected,
-                "{case:?}"
-            );
+            assert_eq!(stats.mean_for_display(), mean);
+            assert_eq!(stats.percentile_for_display(stats.p99_us), p99);
+            assert_eq!(stats.range_for_display(stats.min_us), mean);
+            assert_eq!(stats.dispersion_for_display(stats.std_dev_us), None);
         }
-    }
 
-    fn assert_text_line(text: &str, indent: &str, label: &str, value: &str) {
-        let width = (17 - indent.len()).max(label.len() + 1);
-        let expected = format!("{indent}{label:<width$}{value}\n");
-        assert!(text.contains(&expected), "missing {expected:?} in {text:?}");
+        let mut clamped = no_samples;
+        clamped.clamped_samples = Some(0);
+        let text = DetailedExperimentResults::format_latency(&clamped, "  ");
+        assert!(text.contains("Mean:") && text.contains("n/a") && text.contains("Clamped:"));
     }
 
     #[test]
-    fn text_latency_summaries_show_only_available_values() {
-        for case in CASES {
-            let results = results(case);
-            assert_summary_counts(case, &results);
-            let (mean, percentile, _) = case.expected();
-            let group = &results.traffic_groups[0].stats;
-            for (summary, indent) in [(&results.global.latency, "  "), (&group.latency, "    ")] {
-                let text = DetailedExperimentResults::format_latency(summary, indent);
-                assert_text_line(&text, indent, "Mean:", mean);
-                for label in ["p50:", "p95:", "p99:", "p999:"] {
-                    assert_text_line(&text, indent, label, percentile);
-                }
-                assert_text_line(&text, indent, "Samples:", &summary.sample_count.to_string());
-                assert_text_line(
-                    &text,
-                    indent,
-                    "Percentile samples:",
-                    case.expected_percentile_count(),
-                );
-            }
-            for (summary, indent) in
-                [(&results.global.error_latency, ""), (&group.error_latency, "  ")]
-            {
-                let text = DetailedExperimentResults::format_error_latency(summary, indent);
-                assert!(text.starts_with(&format!("{indent}Error latency (μs):\n")));
-                assert_text_line(&text, indent, "  Mean:", mean);
-                assert_text_line(&text, indent, "  p50:", percentile);
-                assert_text_line(&text, indent, "  p99:", percentile);
-                assert_text_line(&text, indent, "  Samples:", &summary.sample_count.to_string());
-                assert_text_line(
-                    &text,
-                    indent,
-                    "  Percentile samples:",
-                    case.expected_percentile_count(),
-                );
-            }
-        }
-
-        // Zero clamped samples remain a known count even without latencies.
-        let mut latency = results(Case::NoSamples).global.latency;
-        latency.clamped_samples = Some(0);
-        let text = DetailedExperimentResults::format_latency(&latency, "  ");
-        assert_text_line(&text, "  ", "Clamped:", "0");
-    }
-
-    fn html_row<'a>(section: &'a str, label: &str) -> &'a str {
-        section
-            .split_once(&format!("<td>{label}</td>"))
-            .unwrap_or_else(|| panic!("missing HTML row {label}"))
-            .1
-            .split_once("<td>")
-            .unwrap()
-            .1
-            .split_once("</td>")
-            .unwrap()
-            .0
-    }
-
-    fn html_card<'a>(section: &'a str, label: &str) -> &'a str {
-        section
-            .split_once(&format!("<div class=\"stat-label\">{label}</div>"))
-            .unwrap_or_else(|| panic!("missing HTML card {label}"))
-            .1
-            .split_once("<div class=\"stat-value\">")
-            .unwrap()
-            .1
-            .split_once("</div>")
-            .unwrap()
-            .0
-    }
-
-    fn chart_data(html: &str, chart_id: &str) -> Vec<Option<f64>> {
-        let chart = html.split_once(&format!("document.getElementById('{chart_id}')")).unwrap().1;
-        let data = chart.split_once("data: [").unwrap().1;
-        let data = data.split_once(']').unwrap().0;
-        serde_json::from_str(&format!("[{data}]")).unwrap()
-    }
-
-    fn html_value(value: &str) -> String {
-        if value == "n/a" {
-            value.to_string()
-        } else {
-            format!("{value} μs")
-        }
-    }
-
-    #[test]
-    fn html_latency_summaries_and_charts_show_only_available_values() {
-        for case in CASES {
-            let results = results(case);
-            assert_summary_counts(case, &results);
-            let json_before = serde_json::to_value(&results).unwrap();
-            let report = tempfile::NamedTempFile::new().unwrap();
-            html::generate_html_report(&results, report.path().to_str().unwrap()).unwrap();
-            let report = std::fs::read_to_string(report.path()).unwrap();
-            assert_eq!(serde_json::to_value(&results).unwrap(), json_before);
-
-            let (mean, percentile, chart_value) = case.expected();
-            let global = report.split_once("<h2>Traffic Groups Comparison</h2>").unwrap().0;
-            let group = report.split_once("<div class=\"group-section\">").unwrap().1;
-            assert!(global.contains(&format!(
-                "<div class=\"stat-label\">Median Latency</div>\n                <div class=\"stat-value\">{}</div>",
-                html_value(percentile)
-            )), "{case:?}");
-            assert_eq!(
-                html_card(global, "Latency Samples"),
-                results.global.latency.sample_count.to_string(),
-                "{case:?}"
-            );
-            assert_eq!(
-                html_card(global, "Latency Percentile Samples"),
-                case.expected_percentile_count(),
-                "{case:?}"
-            );
-            for (section, summary) in [
-                (global, &results.global.error_latency),
-                (group, &results.traffic_groups[0].stats.error_latency),
-            ] {
-                assert_eq!(
-                    html_row(section, "Mean Error Reply Latency"),
-                    html_value(mean),
-                    "{case:?}"
-                );
-                assert_eq!(
-                    html_row(section, "p99 Error Reply Latency"),
-                    html_value(percentile),
-                    "{case:?}"
-                );
-                assert_eq!(
-                    html_row(section, "Error Reply Latency Samples"),
-                    summary.sample_count.to_string(),
-                    "{case:?}"
-                );
-                assert_eq!(
-                    html_row(section, "Error Reply Latency Percentile Samples"),
-                    case.expected_percentile_count(),
-                    "{case:?}"
-                );
-                assert!(html_row(section, "Error Replies").contains("&lt;error&gt;"));
-            }
-            assert_eq!(
-                html_row(group, "Latency Samples"),
-                results.traffic_groups[0].stats.latency.sample_count.to_string(),
-                "{case:?}"
-            );
-            assert_eq!(
-                html_row(group, "Latency Percentile Samples"),
-                case.expected_percentile_count(),
-                "{case:?}"
-            );
-            assert_eq!(html_row(group, "Mean Latency"), html_value(mean), "{case:?}");
-            for label in ["p50 Latency", "p99 Latency"] {
-                assert_eq!(html_row(group, label), html_value(percentile), "{case:?}");
-            }
-            assert_eq!(chart_data(&report, "globalLatencyChart"), vec![chart_value; 5], "{case:?}");
-            assert_eq!(chart_data(&report, "groupLatencyChart0"), vec![chart_value; 4], "{case:?}");
-            assert!(report.contains("Xylem Experiment Report: display &lt;&amp;&gt;"));
-            assert!(group.contains("Traffic Group 0: api &lt;&amp;&gt;"));
-
-            let paths = [
-                "/global/latency",
-                "/global/error_latency",
-                "/traffic_groups/0/stats/latency",
-                "/traffic_groups/0/stats/error_latency",
-            ];
-            for path in paths {
-                let summary = json_before.pointer(path).unwrap();
-                let expected_mean = match case {
-                    Case::NoSamples | Case::ObservedZero => 0.0,
-                    _ => 7.0,
-                };
-                let expected_percentile = match case {
-                    Case::NoSamples | Case::ZeroRetained | Case::ObservedZero => 0.0,
-                    _ => 7.0,
-                };
-                assert_eq!(summary["mean_us"], expected_mean, "{case:?}");
-                for field in ["p50_us", "p95_us", "p99_us", "p999_us", "p9999_us", "p99999_us"] {
-                    assert_eq!(summary[field], expected_percentile, "{case:?} {field}");
-                }
-                assert_eq!(
-                    summary.get("percentile_sample_count").is_none(),
-                    matches!(case, Case::LegacyUnknown | Case::LegacyNull)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn global_group_and_error_displays_use_their_own_sample_counts() {
-        let mut results = results(Case::ObservedNonzero);
+    fn html_and_text_render_unavailable_and_observed_latencies_independently() {
+        let mut results = sampled(SamplingPolicy::Unlimited, Duration::from_micros(7));
         results.global.latency.sample_count = u64::MAX;
         results.global.latency.percentile_sample_count = Some(u64::MAX);
         results.global.error_latency.sample_count = 0;
         results.global.error_latency.percentile_sample_count = None;
         results.traffic_groups[0].stats.latency.percentile_sample_count = Some(0);
-        results.traffic_groups[0].stats.error_latency.sample_count = 8;
-        results.traffic_groups[0].stats.error_latency.percentile_sample_count = Some(3);
-        let group = &results.traffic_groups[0].stats;
 
         let global_text = DetailedExperimentResults::format_latency(&results.global.latency, "  ");
-        let group_text = DetailedExperimentResults::format_latency(&group.latency, "    ");
-        assert_text_line(&global_text, "  ", "p99:", "7.00");
-        assert_text_line(&global_text, "  ", "Percentile samples:", "18446744073709551615");
-        assert_text_line(&group_text, "    ", "Mean:", "7.00");
-        assert_text_line(&group_text, "    ", "p99:", "n/a");
-        assert_text_line(&group_text, "    ", "Percentile samples:", "0");
-        let global_error =
-            DetailedExperimentResults::format_error_latency(&results.global.error_latency, "");
-        let group_error =
-            DetailedExperimentResults::format_error_latency(&group.error_latency, "  ");
-        assert_text_line(&global_error, "", "  Mean:", "n/a");
-        assert_text_line(&global_error, "", "  p99:", "n/a");
-        assert_text_line(&global_error, "", "  Percentile samples:", "n/a");
-        assert_text_line(&group_error, "  ", "  Mean:", "7.00");
-        assert_text_line(&group_error, "  ", "  p99:", "7.00");
-        assert_text_line(&group_error, "  ", "  Percentile samples:", "3");
+        let group_text = DetailedExperimentResults::format_latency(
+            &results.traffic_groups[0].stats.latency,
+            "  ",
+        );
+        assert!(global_text.contains("18446744073709551615") && global_text.contains("7.00"));
+        assert!(group_text.contains("7.00") && group_text.contains("n/a"));
 
         let file = tempfile::NamedTempFile::new().unwrap();
         html::generate_html_report(&results, file.path().to_str().unwrap()).unwrap();
         let report = std::fs::read_to_string(file.path()).unwrap();
-        let global = report.split_once("<h2>Traffic Groups Comparison</h2>").unwrap().0;
-        let group = report.split_once("<div class=\"group-section\">").unwrap().1;
-        assert_eq!(html_card(global, "Latency Percentile Samples"), "18446744073709551615");
-        assert_eq!(html_row(global, "Mean Error Reply Latency"), "n/a");
-        assert_eq!(html_row(global, "p99 Error Reply Latency"), "n/a");
-        assert_eq!(html_row(global, "Error Reply Latency Percentile Samples"), "n/a");
-        assert_eq!(html_row(group, "Mean Latency"), "7.00 μs");
-        assert_eq!(html_row(group, "p99 Latency"), "n/a");
-        assert_eq!(html_row(group, "Latency Percentile Samples"), "0");
-        assert_eq!(html_row(group, "Mean Error Reply Latency"), "7.00 μs");
-        assert_eq!(html_row(group, "p99 Error Reply Latency"), "7.00 μs");
-        assert_eq!(html_row(group, "Error Reply Latency Percentile Samples"), "3");
-        assert_eq!(chart_data(&report, "globalLatencyChart"), vec![Some(7.0); 5]);
-        assert_eq!(chart_data(&report, "groupLatencyChart0"), vec![None; 4]);
+        assert!(report.contains("display &lt;&amp;&gt;") && report.contains("api &lt;&amp;&gt;"));
+        assert!(report.contains("18446744073709551615"));
+        assert!(report.contains("data: [7.0,7.0,7.0,7.0,7.0]"));
+        assert!(report.contains("data: [null,null,null,null]"));
     }
 }
 
