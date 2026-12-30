@@ -449,11 +449,13 @@ latency is its service time plus its send lag.
   starts at scheduling on the host and can include transmit queueing time.
 - `host_stack_us` is the user-space round trip minus `network_server_us`,
   with a minimum of zero. When TX falls inside the send call, the residual
-  subtracts the tail of that call from the time between RX and the receive
-  call's return. When TX follows the send call's return, the residual
+  subtracts the tail of that call from the time between RX and the user-space
+  receive sample. When TX follows the send call's return, the residual
   includes that send delay.
-- `user_round_trip_us` measures the interval between the user-space cycle
-  readings for the send and receive. It equals `network_server_us` plus
+- `user_round_trip_us` measures the interval from send completion to the
+  [user-space receive sample](../architecture/transports.md#timestamps),
+  normally taken once when the poll returns a ready batch.
+  It equals `network_server_us` plus
   `host_stack_us` unless the host residual was clamped. In that case the
   measured user-space round trip is shorter than `network_server_us`.
 

@@ -115,7 +115,7 @@ impl TcpConn {
         })
     }
 
-    fn recv(&mut self, buf: &mut [u8]) -> Result<RecvOutcome> {
+    fn recv(&mut self, buf: &mut [u8], ready_at: Option<&Timestamp>) -> Result<RecvOutcome> {
         // The peer closed the stream earlier; nothing more will arrive
         if !self.connected {
             return Ok(RecvOutcome::Eof);
@@ -124,21 +124,18 @@ impl TcpConn {
         // Use kernel timestamps when available
         #[cfg(target_os = "linux")]
         if self.tx.is_some() {
-            return self.recv_with_timestamp(buf);
+            return self.recv_with_timestamp(buf, ready_at);
         }
 
-        // Standard recv without kernel timestamps
-        self.recv_standard(buf)
-    }
-
-    /// Standard receive using read() - no kernel timestamps
-    fn recv_standard(&mut self, buf: &mut [u8]) -> Result<RecvOutcome> {
         match self.stream.read(buf) {
             Ok(0) => {
                 self.connected = false;
                 Ok(RecvOutcome::Eof)
             }
-            Ok(len) => Ok(RecvOutcome::Data { len, timestamp: Timestamp::now() }),
+            Ok(len) => Ok(RecvOutcome::Data {
+                len,
+                timestamp: Timestamp::received(ready_at, None),
+            }),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(RecvOutcome::WouldBlock),
             Err(e) => Err(Error::stream("recv", e)),
         }
@@ -146,7 +143,11 @@ impl TcpConn {
 
     /// Receive using recvmsg() with kernel timestamps
     #[cfg(target_os = "linux")]
-    fn recv_with_timestamp(&mut self, buf: &mut [u8]) -> Result<RecvOutcome> {
+    fn recv_with_timestamp(
+        &mut self,
+        buf: &mut [u8],
+        ready_at: Option<&Timestamp>,
+    ) -> Result<RecvOutcome> {
         let fd = self.stream.as_raw_fd();
 
         match hw_timestamp::recvmsg_with_timestamp(fd, buf, 0) {
@@ -154,12 +155,10 @@ impl TcpConn {
                 self.connected = false;
                 Ok(RecvOutcome::Eof)
             }
-            Ok((len, ts_opt)) => {
-                // Cycles of this read, plus the kernel timestamp if attached
-                let timestamp = Timestamp::now();
-                let timestamp = ts_opt.map_or(timestamp, |kernel| timestamp.with_kernel(kernel));
-                Ok(RecvOutcome::Data { len, timestamp })
-            }
+            Ok((len, kernel)) => Ok(RecvOutcome::Data {
+                len,
+                timestamp: Timestamp::received(ready_at, kernel),
+            }),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(RecvOutcome::WouldBlock),
             Err(e) => Err(Error::stream("recv", e)),
         }
@@ -290,7 +289,16 @@ impl ConnectionGroup for TcpConnectionGroup {
     }
 
     fn recv(&mut self, conn_id: usize, buf: &mut [u8]) -> Result<RecvOutcome> {
-        self.core.conn_mut(conn_id)?.recv(buf)
+        self.recv_at(conn_id, buf, None)
+    }
+
+    fn recv_at(
+        &mut self,
+        conn_id: usize,
+        buf: &mut [u8],
+        ready_at: Option<&Timestamp>,
+    ) -> Result<RecvOutcome> {
+        self.core.conn_mut(conn_id)?.recv(buf, ready_at)
     }
 
     fn poll(&mut self, timeout: Duration, ready: &mut Vec<usize>) -> Result<()> {
@@ -906,14 +914,27 @@ mod tests {
         group.poll_tx_timestamps(&mut out).unwrap();
         assert!(out.is_empty());
 
-        // RX carries a kernel timestamp from the same clock
-        peer.write_all(b"pong").unwrap();
+        // A batch supplies only the cycles. The read supplies the kernel RX stamp.
+        peer.write_all(b"ping").unwrap();
         let mut ready = Vec::new();
         group.poll(Duration::from_secs(5), &mut ready).unwrap();
+        let at = Timestamp::now();
         let mut buf = [0u8; 16];
+        let RecvOutcome::Data { timestamp, .. } =
+            group.recv_at(conn_id, &mut buf, Some(&at)).unwrap()
+        else {
+            panic!("expected data");
+        };
+        assert_eq!(timestamp.cycles(), at.cycles());
+        assert_eq!(timestamp.kernel().map(|k| k.clock), Some(KernelClock::Realtime));
+
+        // A subsequent direct read samples its own cycles.
+        peer.write_all(b"pong").unwrap();
+        group.poll(Duration::from_secs(5), &mut ready).unwrap();
         let RecvOutcome::Data { timestamp, .. } = group.recv(conn_id, &mut buf).unwrap() else {
             panic!("expected data");
         };
+        assert!(timestamp.cycles() > at.cycles());
         assert_eq!(timestamp.kernel().map(|k| k.clock), Some(KernelClock::Realtime));
     }
 

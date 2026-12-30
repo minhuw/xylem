@@ -2198,6 +2198,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             timeout
         };
         let snapshot = self.pool.poll_snapshot(timeout, &mut self.ready_ids)?;
+        // Later IDs must not pay for TX lookup or parsing earlier replies.
+        let ready_at = (!self.ready_ids.is_empty()).then(xylem_transport::Timestamp::now);
 
         // Poll for TX timestamps from error queue (non-blocking)
         // Must be called AFTER poll() because TX timestamps arrive asynchronously
@@ -2287,6 +2289,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             let preloading = self.pool.is_preloading();
             let outcome = self.pool.recv_responses_with_buffer(
                 connection_id,
+                ready_at.as_ref(),
                 accepts_unsolicited,
                 &mut self.responses,
                 |data| {
@@ -6496,6 +6499,54 @@ mod tests {
         assert!(matches!(error, crate::Error::Io(ref e) if e.to_string() == "send failed"));
         let (start, end) = worker.into_stats().actual_load_loop_unix_us().unwrap();
         assert!(before <= start && start <= end && end <= after);
+    }
+
+    #[test]
+    fn ready_connections_share_the_sample_before_tx_lookup() {
+        let factory = FakeFactory::default();
+        let mut worker = two_connection_worker(&factory);
+        assert_eq!(worker.send_requests().unwrap(), 2);
+        let sent = {
+            let mut io = factory.0.lock().unwrap();
+            // Identical send stamps make both round trips directly comparable.
+            io.live_timestamps = true;
+            io.response_ids = vec![1, 0];
+            io.responses.extend([1u64, 0].map(|id| Ok(id.to_le_bytes().to_vec())));
+            io.timestamp
+        };
+        report_tx_stamp(&factory, 1, 1_000); // No RX stamp, so cycles still apply.
+        let before = xylem_transport::Timestamp::now();
+        worker.process_responses(Duration::ZERO).unwrap();
+        let tx_lookup = factory.0.lock().unwrap().tx_polled_at.unwrap();
+        let stats = global(&worker);
+        assert_eq!(stats.latency_sample_count, 2);
+        assert_eq!(stats.min_latency, stats.max_latency);
+        let latency = stats.min_latency.unwrap();
+        assert!(latency >= before.cycles_duration_since(&sent));
+        assert!(latency <= tx_lookup.cycles_duration_since(&sent));
+    }
+
+    #[test]
+    fn a_read_can_answer_both_earlier_and_just_unblocked_sends() {
+        let factory = FakeFactory::default();
+        let mut worker = fake_worker(&factory, 3, Box::new(UniformPolicyScheduler::closed_loop()));
+        factory.0.lock().unwrap().accept_limit = Some(8);
+        assert_eq!(worker.send_requests().unwrap(), 3);
+        let first = {
+            let mut io = factory.0.lock().unwrap();
+            io.live_timestamps = true;
+            io.accept_limit = None;
+            io.writable = true;
+            io.responses
+                .push_back(Ok([2u64, 0, 1].into_iter().flat_map(u64::to_le_bytes).collect()));
+            io.timestamp
+        };
+        worker.process_responses(Duration::ZERO).unwrap();
+        let tx_lookup = factory.0.lock().unwrap().tx_polled_at.unwrap();
+        let replies: Vec<_> = worker.responses.iter().map(|r| r.latency).collect();
+        assert!(replies[0] > Duration::ZERO);
+        assert_eq!(replies[0], replies[2]);
+        assert!(replies[1] <= tx_lookup.cycles_duration_since(&first));
     }
 
     #[test]

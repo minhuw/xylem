@@ -80,19 +80,16 @@ impl UdpConn {
     }
 
     /// Read one datagram into `buf`; the kernel truncates it to `buf`'s length
-    fn recv(&mut self, buf: &mut [u8]) -> Result<RecvOutcome> {
+    fn recv(&mut self, buf: &mut [u8], ready_at: Option<&Timestamp>) -> Result<RecvOutcome> {
         // On Linux with timestamps enabled, use recvmsg to get kernel timestamp
         #[cfg(target_os = "linux")]
         if self.tx.is_some() {
             let fd = self.socket.as_raw_fd();
             return match hw_timestamp::recvmsg_with_timestamp(fd, buf, 0) {
-                Ok((len, ts_opt)) => {
-                    // Cycles of this read, plus the kernel timestamp if attached
-                    let timestamp = Timestamp::now();
-                    let timestamp =
-                        ts_opt.map_or(timestamp, |kernel| timestamp.with_kernel(kernel));
-                    Ok(RecvOutcome::Data { len, timestamp })
-                }
+                Ok((len, kernel)) => Ok(RecvOutcome::Data {
+                    len,
+                    timestamp: Timestamp::received(ready_at, kernel),
+                }),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(RecvOutcome::WouldBlock),
                 Err(e) => Err(e.into()),
             };
@@ -100,7 +97,10 @@ impl UdpConn {
 
         // Standard recv path (non-Linux or timestamps disabled)
         match self.socket.recv_from(buf) {
-            Ok((len, _src_addr)) => Ok(RecvOutcome::Data { len, timestamp: Timestamp::now() }),
+            Ok((len, _src_addr)) => Ok(RecvOutcome::Data {
+                len,
+                timestamp: Timestamp::received(ready_at, None),
+            }),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(RecvOutcome::WouldBlock),
             Err(e) => Err(e.into()),
         }
@@ -190,7 +190,16 @@ impl ConnectionGroup for UdpConnectionGroup {
     }
 
     fn recv(&mut self, conn_id: usize, buf: &mut [u8]) -> Result<RecvOutcome> {
-        self.core.conn_mut(conn_id)?.recv(buf)
+        self.recv_at(conn_id, buf, None)
+    }
+
+    fn recv_at(
+        &mut self,
+        conn_id: usize,
+        buf: &mut [u8],
+        ready_at: Option<&Timestamp>,
+    ) -> Result<RecvOutcome> {
+        self.core.conn_mut(conn_id)?.recv(buf, ready_at)
     }
 
     fn poll(&mut self, timeout: Duration, ready: &mut Vec<usize>) -> Result<()> {

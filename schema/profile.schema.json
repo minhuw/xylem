@@ -1310,7 +1310,7 @@
       "additionalProperties": false
     },
     "TimestampSourceConfig": {
-      "description": "Source of a traffic group's send and receive timestamps\n\nEvery timestamp holds the user-space cycles read when its send or\nreceive call completed. Kernel and NIC timestamps come in addition, and\na latency uses them when its send and its receive both have one from the\nsame clock, which splits its round trip in the latency breakdown.",
+      "description": "Source of a traffic group's send and receive timestamps\n\nBuilt-in transports sample user-space cycles at send completion. The\nworker samples once when a nonempty poll returns, before TX lookup or\nparsing. If a read answers sends accepted after that sample, the worker\ntakes one later sample while processing those replies. Direct receives\nsample at read completion.\nKernel or NIC timestamps split the round trip in the latency breakdown\nwhen both are present on the same clock and RX is at or after TX.",
       "oneOf": [
         {
           "description": "User-space cycle counts only (default)",

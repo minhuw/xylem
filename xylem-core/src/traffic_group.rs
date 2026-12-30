@@ -98,10 +98,13 @@ pub enum OnError {
 
 /// Source of a traffic group's send and receive timestamps
 ///
-/// Every timestamp holds the user-space cycles read when its send or
-/// receive call completed. Kernel and NIC timestamps come in addition, and
-/// a latency uses them when its send and its receive both have one from the
-/// same clock, which splits its round trip in the latency breakdown.
+/// Built-in transports sample user-space cycles at send completion. The
+/// worker samples once when a nonempty poll returns, before TX lookup or
+/// parsing. If a read answers sends accepted after that sample, the worker
+/// takes one later sample while processing those replies. Direct receives
+/// sample at read completion.
+/// Kernel or NIC timestamps split the round trip in the latency breakdown
+/// when both are present on the same clock and RX is at or after TX.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]

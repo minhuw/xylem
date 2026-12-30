@@ -213,6 +213,29 @@ pub struct Completion<ReqId> {
     pub operation: Option<u8>,
 }
 
+/// A writable connection can finish a send after the poll and read its
+/// reply alongside older replies. Only those new sends need a later sample.
+struct ReadTime {
+    timestamp: Timestamp,
+    after_write: Option<Timestamp>,
+}
+
+impl ReadTime {
+    fn new(timestamp: Timestamp) -> Self {
+        Self { timestamp, after_write: None }
+    }
+
+    fn for_send(&mut self, sent: Timestamp) -> Timestamp {
+        if self.timestamp.cycles() >= sent.cycles() {
+            return self.timestamp;
+        }
+        *self.after_write.get_or_insert_with(|| {
+            let now = Timestamp::now();
+            self.timestamp.kernel().map_or(now, |kernel| now.with_kernel(kernel))
+        })
+    }
+}
+
 /// A read usually finishes one response. Extra coalesced completions reuse
 /// the worker's overflow storage. Neither feedback nor reporting can see a
 /// partial batch after a trailing parse error.
@@ -1658,7 +1681,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     }
 
     /// Complete the pending request `req_id` with a response received at
-    /// `recv_ts`, an error reply of kind `error` if set, taking the bytes
+    /// `read_time`, an error reply of kind `error` if set, taking the bytes
     /// absorbed so far
     ///
     /// A response to a timed-out request is dropped (`Ok(None)`) and, for a
@@ -1672,7 +1695,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     fn complete(
         &mut self,
         req_id: ReqId,
-        recv_ts: Timestamp,
+        read_time: &mut ReadTime,
         datagram: bool,
         accepts_unsolicited: bool,
         error: Option<ErrorKindId>,
@@ -1684,6 +1707,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                     self.late_responses += 1;
                 }
             } else if accepts_unsolicited {
+                let recv_ts = read_time.timestamp;
                 return Ok(Some(Completion {
                     id: req_id,
                     latency: Duration::ZERO,
@@ -1708,6 +1732,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         };
         self.last_matched = Some(req_id.clone());
         self.measured_replies += u64::from(!pending.is_warmup);
+        let recv_ts = read_time.for_send(pending.send_ts);
         // The kernel TX timestamp joins the send's own cycles, so the
         // latency falls back to cycles unless the receive has a kernel
         // timestamp from the same clock
@@ -1783,7 +1808,8 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         }
         self.recv_buffer[self.recv_len..needed].copy_from_slice(data);
         let mut responses = ReadBatch::new();
-        self.process_received(data.len(), recv_ts, false, &mut responses, process_fn)?;
+        let mut time = ReadTime::new(recv_ts);
+        self.process_received(data.len(), &mut time, false, &mut responses, process_fn)?;
         Ok(responses.into_vec())
     }
 
@@ -1818,7 +1844,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     fn process_received<F>(
         &mut self,
         len: usize,
-        recv_ts: Timestamp,
+        read_time: &mut ReadTime,
         accepts_unsolicited: bool,
         responses: &mut ReadBatch<ReqId>,
         mut process_fn: F,
@@ -1869,7 +1895,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             let error = error
                 .map(|error| self.error_replies.report(self.group_id, self.connection_id, &error))
                 .transpose()?;
-            match self.complete(req_id, recv_ts, false, accepts_unsolicited, error, miss) {
+            match self.complete(req_id, read_time, false, accepts_unsolicited, error, miss) {
                 Ok(Some(completion)) => responses.push(completion),
                 Ok(None) => {}
                 Err(error) => return Err(self.fail_parse(cursor - consumed, self.recv_len, error)),
@@ -1927,7 +1953,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
     fn process_datagram<F>(
         &mut self,
         len: usize,
-        recv_ts: Timestamp,
+        read_time: &mut ReadTime,
         accepts_unsolicited: bool,
         responses: &mut ReadBatch<ReqId>,
         mut process_fn: F,
@@ -1971,7 +1997,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             let error = error
                 .map(|error| self.error_replies.report(self.group_id, self.connection_id, &error))
                 .transpose()?;
-            match self.complete(req_id, recv_ts, true, accepts_unsolicited, error, miss) {
+            match self.complete(req_id, read_time, true, accepts_unsolicited, error, miss) {
                 Ok(Some(completion)) => responses.push(completion),
                 Ok(None) => {}
                 Err(error) => return Err(self.fail_parse(cursor - consumed, len, error)),
@@ -3386,6 +3412,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         let mut responses = ReadBatch::new();
         self.recv_responses_with_buffer(
             connection_id,
+            None,
             accepts_unsolicited,
             &mut responses,
             process_fn,
@@ -3398,6 +3425,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     pub(crate) fn recv_responses_with_buffer<F>(
         &mut self,
         connection_id: usize,
+        ready_at: Option<&Timestamp>,
         accepts_unsolicited: bool,
         responses: &mut ReadBatch<ReqId>,
         process_fn: F,
@@ -3413,7 +3441,8 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
 
         // The transport reads straight into the state's buffer, after any
         // partial frame left by earlier reads.
-        let (len, timestamp) = match self.group.recv(connection_id, state.recv_spare())? {
+        let outcome = self.group.recv_at(connection_id, state.recv_spare(), ready_at)?;
+        let (len, timestamp) = match outcome {
             RecvOutcome::Data { len, timestamp } => (len, timestamp),
             RecvOutcome::WouldBlock => return Ok(()),
             RecvOutcome::Eof => {
@@ -3423,16 +3452,19 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
                 ))
             }
         };
+        let mut read_time = ReadTime::new(timestamp);
         let parsed = if self.datagram {
-            state.process_datagram(len, timestamp, accepts_unsolicited, responses, process_fn)
+            state.process_datagram(len, &mut read_time, accepts_unsolicited, responses, process_fn)
         } else {
-            state.process_received(len, timestamp, accepts_unsolicited, responses, process_fn)
+            state.process_received(len, &mut read_time, accepts_unsolicited, responses, process_fn)
         };
         if let Err(error) = parsed {
             responses.clear();
             return Err(error);
         }
-        state.release_cap_waiting_for_replies(&mut self.dispatchers, || timestamp.clock_ns());
+        state.release_cap_waiting_for_replies(&mut self.dispatchers, || {
+            read_time.after_write.unwrap_or(timestamp).clock_ns()
+        });
         let timeout_ns = self.tx_timestamp_timeout_ns;
         for (seq, received_ns) in state.newly_deferred.drain(..) {
             let deadline_ns = received_ns.saturating_add(timeout_ns);
@@ -5999,8 +6031,10 @@ mod tests {
             assert!(state.requests.remove(&Tag(5, seq)).is_none());
             assert!(state.requests.remove(&Tag(4, seq.wrapping_add(1))).is_none());
             let rx = Timestamp::now();
-            let response =
-                state.complete(Tag(4, seq), rx, false, false, None, false).unwrap().unwrap();
+            let response = state
+                .complete(Tag(4, seq), &mut ReadTime::new(rx), false, false, None, false)
+                .unwrap()
+                .unwrap();
             assert_eq!(response.latency, rx.duration_since(&stamp));
             assert_eq!(recorded[0].bytes, 3);
             assert_eq!(state.pending_count(), 0);
@@ -6188,11 +6222,11 @@ mod tests {
                 .unwrap()
                 .responses
                 .push_back(Ok([frame(1, 8), frame(2, 8)].concat()));
-            pool.recv_responses_with_buffer(0, false, &mut batch, parse_error_frame)
+            pool.recv_responses_with_buffer(0, None, false, &mut batch, parse_error_frame)
                 .unwrap();
             assert_eq!(batch.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2]);
             assert_eq!(batch.extra.as_ptr(), storage);
-            pool.recv_responses_with_buffer(0, false, &mut batch, parse_error_frame)
+            pool.recv_responses_with_buffer(0, None, false, &mut batch, parse_error_frame)
                 .unwrap();
             assert!(batch.is_empty()); // WouldBlock after a coalesced read
             assert_eq!(batch.extra.as_ptr(), storage);
@@ -6200,7 +6234,7 @@ mod tests {
             let data = [frame(3, 8), error_frame(4, "ERR")].concat();
             factory.0.lock().unwrap().responses.push_back(Ok(data));
             assert!(pool
-                .recv_responses_with_buffer(0, false, &mut batch, parse_error_frame)
+                .recv_responses_with_buffer(0, None, false, &mut batch, parse_error_frame)
                 .is_err());
             assert!(batch.is_empty());
             assert_eq!(feedback.lock().unwrap().len(), 2);
@@ -6515,6 +6549,7 @@ pub(crate) mod test_support {
         /// When each poll of `timeouts` was made (`timing::time_ns`)
         pub poll_times: Vec<u64>,
         pub tx_polls: usize,
+        pub tx_polled_at: Option<Timestamp>,
         pub closed: bool,
         pub closed_conns: Vec<usize>,
         pub timestamp: Timestamp,
@@ -6634,6 +6669,7 @@ pub(crate) mod test_support {
                 timeouts: Vec::new(),
                 poll_times: Vec::new(),
                 tx_polls: 0,
+                tx_polled_at: None,
                 closed: false,
                 closed_conns: Vec::new(),
                 timestamp: Timestamp::now(),
@@ -6819,8 +6855,17 @@ pub(crate) mod test_support {
             Ok(())
         }
 
-        // An empty queued response stands for "no data right now"
         fn recv(&mut self, conn_id: usize, buf: &mut [u8]) -> xylem_transport::Result<RecvOutcome> {
+            self.recv_at(conn_id, buf, None)
+        }
+
+        // An empty queued response stands for "no data right now"
+        fn recv_at(
+            &mut self,
+            conn_id: usize,
+            buf: &mut [u8],
+            ready_at: Option<&Timestamp>,
+        ) -> xylem_transport::Result<RecvOutcome> {
             self.check(conn_id)?;
             let mut io = self.io.lock().unwrap();
             if io.eof && io.responses.is_empty() {
@@ -6831,7 +6876,12 @@ pub(crate) mod test_support {
                 return Ok(RecvOutcome::WouldBlock);
             }
             buf[..data.len()].copy_from_slice(&data);
-            Ok(RecvOutcome::Data { len: data.len(), timestamp: io.now() })
+            let timestamp = if io.live_timestamps {
+                ready_at.copied().unwrap_or_else(Timestamp::now)
+            } else {
+                io.timestamp
+            };
+            Ok(RecvOutcome::Data { len: data.len(), timestamp })
         }
 
         fn is_datagram(&self) -> bool {
@@ -6885,6 +6935,7 @@ pub(crate) mod test_support {
             out: &mut Vec<xylem_transport::TxTimestampInfo>,
         ) -> xylem_transport::Result<()> {
             let mut io = self.io.lock().unwrap();
+            io.tx_polled_at = io.live_timestamps.then(Timestamp::now);
             io.tx_polls += 1;
             out.clear();
             if let Some(error) = io.tx_error {

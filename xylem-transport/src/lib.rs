@@ -19,8 +19,9 @@
 //!
 //! ## Kernel Timestamping (Linux only)
 //!
-//! By default every timestamp is a user-space cycle count read when the send
-//! or receive call completed. TCP and UDP groups use kernel timestamps
+//! User-space cycles mark send completion and the poll that reported a
+//! ready batch, or read completion for direct receives. TCP and UDP groups
+//! use kernel timestamps
 //! (SO_TIMESTAMPING) only when asked, through `TimestampConfig`:
 //! - NIC hardware timestamps, when an interface is configured and has
 //!   hardware timestamping switched on (e.g. with `enable_nic_timestamping`,
@@ -478,8 +479,8 @@ pub struct ConnectionTransportInfo {
 #[derive(Debug, Clone, Copy)]
 pub enum RecvOutcome {
     /// `len` bytes were written to the front of the buffer; `timestamp` holds
-    /// the cycles read when the receive completed, plus the kernel/HW receive
-    /// timestamp when one was reported
+    /// the ready batch's cycles or those at read completion, plus the
+    /// kernel/HW receive timestamp when one was reported
     Data { len: usize, timestamp: Timestamp },
     /// No data available right now
     WouldBlock,
@@ -498,7 +499,7 @@ pub enum RecvOutcome {
 /// not be `Send`: typical usage creates one `ConnectionGroup` per thread,
 /// from a shared `TransportFactory`.
 pub trait ConnectionGroup {
-    /// This group's byte stream uses only per-read and per-write user timestamps.
+    /// This group's byte stream uses only user-space timestamps.
     fn user_timestamped_stream(&self) -> bool {
         false
     }
@@ -584,6 +585,19 @@ pub trait ConnectionGroup {
     ///
     /// Unknown connection IDs return `Error::Connection`.
     fn recv(&mut self, conn_id: usize, buf: &mut [u8]) -> Result<RecvOutcome>;
+
+    /// Like [`Self::recv`], with the user-space sample taken as `poll` returned.
+    /// Built-in groups use its cycles for the whole batch, retaining the read's
+    /// own kernel or NIC timestamp. `None` samples at read completion. Groups
+    /// that supply their own timestamps can keep the default.
+    fn recv_at(
+        &mut self,
+        conn_id: usize,
+        buf: &mut [u8],
+        _ready_at: Option<&Timestamp>,
+    ) -> Result<RecvOutcome> {
+        self.recv(conn_id, buf)
+    }
 
     /// Whether the group's connections carry datagrams rather than a byte stream
     ///

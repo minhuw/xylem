@@ -117,9 +117,11 @@ timestamps = "kernel"        # "user" (default), "kernel", or { hardware = "data
 # ...
 ```
 
-- `"user"` (default): only the CPU timestamp counter (RDTSC), read in user
-  space when each send and receive call completes. No `SO_TIMESTAMPING` and no
-  error-queue reads.
+- `"user"` (default): only the CPU timestamp counter, read in user space at
+  send completion and once per [ready batch](../../architecture/transports.md#timestamps)
+  when the poll returns. If a read answers sends accepted after that sample,
+  the worker takes one later sample while processing those replies.
+  No `SO_TIMESTAMPING` and no error-queue reads.
 - `"kernel"`: also kernel software timestamps (`SO_TIMESTAMPING`, on the
   system clock): a TX timestamp when the request leaves the kernel's stack for
   the driver, read back from the socket's error queue, and an RX timestamp

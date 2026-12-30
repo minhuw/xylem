@@ -68,7 +68,7 @@ impl UnixConn {
         Ok(SendProgress { accepted: total_written, receipt })
     }
 
-    fn recv(&mut self, buf: &mut [u8]) -> Result<RecvOutcome> {
+    fn recv(&mut self, buf: &mut [u8], ready_at: Option<&Timestamp>) -> Result<RecvOutcome> {
         // The peer closed the stream earlier; nothing more will arrive
         if !self.connected {
             return Ok(RecvOutcome::Eof);
@@ -79,7 +79,10 @@ impl UnixConn {
                 self.connected = false;
                 Ok(RecvOutcome::Eof)
             }
-            Ok(len) => Ok(RecvOutcome::Data { len, timestamp: Timestamp::now() }),
+            Ok(len) => Ok(RecvOutcome::Data {
+                len,
+                timestamp: Timestamp::received(ready_at, None),
+            }),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(RecvOutcome::WouldBlock),
             Err(e) => Err(Error::stream("recv", e)),
         }
@@ -140,7 +143,16 @@ impl ConnectionGroup for UnixConnectionGroup {
     }
 
     fn recv(&mut self, conn_id: usize, buf: &mut [u8]) -> Result<RecvOutcome> {
-        self.core.conn_mut(conn_id)?.recv(buf)
+        self.recv_at(conn_id, buf, None)
+    }
+
+    fn recv_at(
+        &mut self,
+        conn_id: usize,
+        buf: &mut [u8],
+        ready_at: Option<&Timestamp>,
+    ) -> Result<RecvOutcome> {
+        self.core.conn_mut(conn_id)?.recv(buf, ready_at)
     }
 
     fn poll(&mut self, timeout: Duration, ready: &mut Vec<usize>) -> Result<()> {

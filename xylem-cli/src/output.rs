@@ -148,7 +148,8 @@ pub struct LatencyBreakdownStats {
     /// Null when no request had a kernel split.
     pub network_server_us: Option<BreakdownPartStats>,
     /// User-space round trip of the split requests, measured in cycles from
-    /// the send call's return to the receive call's return. It is less than
+    /// send completion to the receive sample, normally taken when the poll
+    /// returns a ready batch. It is less than
     /// `network_server_us + host_stack_us` where the host residual was clamped
     /// and equal otherwise. Null when no request had a kernel split.
     pub user_round_trip_us: Option<BreakdownPartStats>,

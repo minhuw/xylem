@@ -2276,10 +2276,19 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
     }
 
     fn recv(&mut self, conn_id: usize, buf: &mut [u8]) -> Result<RecvOutcome> {
+        self.recv_at(conn_id, buf, None)
+    }
+
+    fn recv_at(
+        &mut self,
+        conn_id: usize,
+        buf: &mut [u8],
+        ready_at: Option<&Timestamp>,
+    ) -> Result<RecvOutcome> {
         let conn = self.slots.handle(conn_id)?;
         match self.network.try_read(conn, buf) {
             Ok(ReadOutcome::Data { len, last_byte_timestamps, .. }) => {
-                let mut timestamp = Timestamp::now();
+                let mut timestamp = Timestamp::received(ready_at, None);
                 // ntcp's `try_read` copies min(buf.len(), readable bytes) as
                 // of the call (ntcp-native `Network::try_read`, confirmed by
                 // the ntcp maintainer), so a read that did not fill the

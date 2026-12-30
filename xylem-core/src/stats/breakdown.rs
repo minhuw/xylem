@@ -7,8 +7,10 @@
 //!
 //! - `network_server` is RX minus TX, also used for service latency. Its
 //!   boundaries depend on the timestamp source (see [`BreakdownClock`]).
-//! - `user_round_trip` is measured in user-space cycles from the send call's
-//!   return to the receive call's return.
+//! - `user_round_trip` measures cycles from send completion to the user-space
+//!   receive sample. For built-in transports the worker samples once as a
+//!   nonempty poll returns. Replies to sends accepted after that sample share
+//!   a later sample per read. Direct receives sample at read completion.
 //! - `host_stack` is the residual `user_round_trip - network_server`. If
 //!   negative, it is clamped to zero and counted in
 //!   [`BreakdownSummary::host_stack_clamped`]. The two original durations
@@ -74,7 +76,7 @@ pub struct KernelSplit {
     pub network_server: Duration,
     /// User-space round trip minus the kernel round trip, zero if negative
     pub host_stack: Duration,
-    /// Cycles from the send call's return to the receive call's return.
+    /// Cycles from send completion to the user-space receive sample.
     /// Equals `network_server + host_stack` unless `network_server` alone
     /// exceeds this interval.
     pub user_round_trip: Duration,

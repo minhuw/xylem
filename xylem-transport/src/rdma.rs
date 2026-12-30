@@ -246,9 +246,21 @@ impl ConnectionGroup for RdmaConnectionGroup {
     }
 
     fn recv(&mut self, conn_id: usize, buf: &mut [u8]) -> Result<RecvOutcome> {
+        self.recv_at(conn_id, buf, None)
+    }
+
+    fn recv_at(
+        &mut self,
+        conn_id: usize,
+        buf: &mut [u8],
+        ready_at: Option<&Timestamp>,
+    ) -> Result<RecvOutcome> {
         let (context, conn) = self.get(conn_id)?;
         match context.read(conn, buf) {
-            Ok(Received::Bytes(len)) => Ok(RecvOutcome::Data { len, timestamp: Timestamp::now() }),
+            Ok(Received::Bytes(len)) => Ok(RecvOutcome::Data {
+                len,
+                timestamp: Timestamp::received(ready_at, None),
+            }),
             Ok(Received::End) => Ok(RecvOutcome::Eof),
             Err(ReadError::Empty | ReadError::Connecting) => Ok(RecvOutcome::WouldBlock),
             Err(ReadError::Broken(failure)) => Err(broke(&failure)),

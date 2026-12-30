@@ -1,8 +1,7 @@
 //! Timestamp types for latency measurement
 //!
-//! A [`Timestamp`] always holds the user-space counter read when its send
-//! or receive call completed. It may also carry a kernel, stack or
-//! NIC timestamp for the same event, tagged with its clock.
+//! A [`Timestamp`] always holds a user-space cycle count. It may also carry
+//! a kernel, stack or NIC timestamp for the same event, tagged with its clock.
 
 use std::time::{Duration, Instant};
 
@@ -35,7 +34,8 @@ pub struct KernelTimestamp {
 ///
 /// Holds two views of one send or receive event:
 /// - **Cycles**: the CPU timestamp counter (RDTSCP on x86_64, `Instant`
-///   elsewhere), read in user space when the call completed. Always present.
+///   elsewhere), read on send completion, on return from the poll that
+///   reported a ready batch, or on read completion for direct receives.
 /// - **Kernel timestamp**: optional, from SO_TIMESTAMPING (Linux) or another
 ///   source of NIC/stack timestamps, with the clock it was taken from.
 ///
@@ -57,6 +57,16 @@ impl Timestamp {
     #[inline(always)]
     pub fn now() -> Self {
         Self { cycles: rdtsc(), kernel: None }
+    }
+
+    /// Pair the read's own metadata with the batch's cycles, sampling only
+    /// when the caller is reading outside a ready batch.
+    #[inline]
+    pub(crate) fn received(ready_at: Option<&Self>, kernel: Option<KernelTimestamp>) -> Self {
+        Self {
+            cycles: ready_at.map_or_else(rdtsc, Self::cycles),
+            kernel,
+        }
     }
 
     /// This event's timestamp with a kernel timestamp for the same event
@@ -82,7 +92,7 @@ impl Timestamp {
     /// Calculate duration since another timestamp
     ///
     /// Uses [`Self::kernel_duration_since`] when available. Otherwise uses
-    /// the cycles of both events, read when each call completed.
+    /// the captured cycles of both events.
     #[inline]
     pub fn duration_since(&self, earlier: &Timestamp) -> Duration {
         match self.kernel_duration_since(earlier) {
@@ -107,8 +117,8 @@ impl Timestamp {
         }
     }
 
-    /// Time from `earlier` to this event by their cycles, read in user space
-    /// when each call completed, whether or not they have kernel timestamps
+    /// Time from `earlier` to this event by their user-space cycles,
+    /// whether or not they have kernel timestamps
     #[inline]
     pub fn cycles_duration_since(&self, earlier: &Timestamp) -> Duration {
         let delta_cycles = self.cycles.saturating_sub(earlier.cycles);
