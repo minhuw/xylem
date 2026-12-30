@@ -663,6 +663,8 @@ fn measured_io_is_independent_of_warmup_before_and_after_identify() {
         }));
         let run = |warmup: usize| {
             let mut harness = Harness::new(config.clone(), 8, FakeTarget::default(), 1);
+            // Worker 1 of 4 gets LBAs 256..512 of the 1024-LBA namespace.
+            harness.protocol.partition_by_worker(1, 4);
             let write_data = harness.protocol.write_data.clone();
             [11, 12].map(|seed| {
                 // Only the first load still needs to identify the namespace.
@@ -687,10 +689,11 @@ fn measured_io_is_independent_of_warmup_before_and_after_identify() {
         assert_eq!(loads, run(8));
         let [(ops_a, blocks_a), (ops_b, blocks_b)] = loads;
         assert_ne!(ops_a, ops_b);
+        assert!(blocks_a.iter().chain(&blocks_b).all(|lba| (256..512).contains(lba)));
         if access == "random" {
             assert_ne!(blocks_a, blocks_b);
         } else {
-            assert_eq!(blocks_a[0], 0);
+            assert_eq!(blocks_a[0], 256);
             assert_eq!(blocks_a, blocks_b);
         }
     }
@@ -849,6 +852,30 @@ fn sequential_access_walks_the_range_and_wraps() {
     }
     let reads: Vec<_> = harness.target.log.iter().filter(|e| e.starts_with("read")).collect();
     assert_eq!(reads, ["read 11 16", "read 11 24", "read 11 32", "read 11 16"]);
+}
+
+#[test]
+fn prefill_and_sequential_reads_share_one_worker_slice_across_controllers() {
+    // Eight complete blocks and seven trailing LBAs, split 3/3/2.
+    let config = config(serde_json::json!({
+        "access": "sequential", "verify": true, "io_queues_per_controller": 1,
+        "lba_start": 3, "lba_count": 71
+    }));
+    let slices = [&[3, 11, 19][..], &[27, 35, 43], &[51, 59]];
+    for (worker, slice) in slices.iter().enumerate() {
+        let mut harness = Harness::new(config.clone(), 1, FakeTarget::default(), 2);
+        harness.protocol.partition_by_worker(worker, slices.len());
+        harness.set_up().unwrap();
+        for (i, &lba) in slice.iter().cycle().take(2 * slice.len() + 1).enumerate() {
+            let conn = [11, 13][i % 2];
+            let request = harness.send(conn);
+            assert_eq!(request.metadata.is_warmup, i < slice.len());
+            assert_eq!(u64_at(&request.data, pdu::COMMON_HEADER_LEN + 40), lba);
+            assert_eq!(harness.deliver(conn).unwrap(), [(request.request_id, None)]);
+        }
+        harness.protocol.reset();
+        assert_eq!(u64_at(&harness.send(11).data, pdu::COMMON_HEADER_LEN + 40), slice[0]);
+    }
 }
 
 #[test]

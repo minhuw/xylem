@@ -232,6 +232,14 @@ struct Layout {
     blocks: u64,
 }
 
+/// All of this worker's queues share one slice of the namespace layout.
+#[derive(Clone, Copy)]
+struct WorkerLayout {
+    namespace: Layout,
+    lba_start: u64,
+    blocks: u64,
+}
+
 /// The read/write mix and block sequence for warmup or one measurement.
 struct IoDraws {
     mix: WeightedCommandSelector<IoOp>,
@@ -250,11 +258,11 @@ impl IoDraws {
         Ok(Self { mix, blocks: None, seed })
     }
 
-    fn init_blocks(&mut self, access: NvmeAccess, layout: Layout) {
+    fn init_blocks(&mut self, access: NvmeAccess, blocks: u64) {
         self.blocks = Some(match access {
-            NvmeAccess::Sequential => KeyGeneration::round_robin(layout.blocks),
+            NvmeAccess::Sequential => KeyGeneration::round_robin(blocks),
             NvmeAccess::Random => KeyGeneration::random_with_seed(
-                layout.blocks,
+                blocks,
                 self.seed.map(|seed| derive_seed(seed, components::RANDOM_KEYS)),
             ),
         });
@@ -279,7 +287,8 @@ pub struct NvmeTcpProtocol {
     queue_depth: usize,
     queues: FastHashMap<usize, Queue>,
     controllers: Vec<Controller>,
-    layout: Option<Layout>,
+    worker: (u64, u64),
+    layout: Option<WorkerLayout>,
     draws: Draws<IoDraws>,
     /// Data of every write outside verify mode, `block_size` bytes
     write_data: Vec<u8>,
@@ -313,6 +322,7 @@ impl NvmeTcpProtocol {
             queue_depth,
             queues: FastHashMap::default(),
             controllers: Vec::new(),
+            worker: (0, 1),
             layout: None,
             draws,
             write_data,
@@ -321,11 +331,20 @@ impl NvmeTcpProtocol {
         })
     }
 
+    /// Set the worker's position and the group's distinct worker count before Identify.
+    ///
+    /// # Panics
+    /// Panics if `worker` is outside `0..count` or the namespace is already known.
+    pub fn partition_by_worker(&mut self, worker: usize, count: usize) {
+        assert!(worker < count && self.layout.is_none());
+        self.worker = (worker as u64, count as u64);
+    }
+
     /// Prepare this load's I/O draws before warmup, even before Identify Namespace.
     pub fn prepare_measurement(&mut self, seed: u64) -> Result<()> {
         let mut next = IoDraws::new(self.config.read_percent, Some(seed))?;
         if let Some(layout) = self.layout {
-            next.init_blocks(self.config.access, layout);
+            next.init_blocks(self.config.access, layout.blocks);
         }
         self.draws.prepare(next);
         Ok(())
@@ -387,12 +406,12 @@ impl NvmeTcpProtocol {
 
     /// The next read or write on the I/O queue `conn_id`
     fn io_request(&mut self, conn_id: usize) -> Request<NvmeRequestId> {
-        let layout = self.layout.expect("I/O queues send once the namespace is known");
+        let slice = self.layout.expect("I/O queues send once the namespace is known");
         let (op, block, prefill) = match &mut self.prefill {
             Some(prefill) => {
                 prefill.next += 1;
                 prefill.outstanding += 1;
-                (IoOp::Write, (prefill.next - 1) % layout.blocks, true)
+                (IoOp::Write, (prefill.next - 1) % slice.blocks, true)
             }
             None => {
                 let draws = &mut self.draws.active;
@@ -402,7 +421,8 @@ impl NvmeTcpProtocol {
             }
         };
         let write = op == IoOp::Write;
-        let slba = self.config.lba_start + block * u64::from(layout.nlb);
+        let layout = slice.namespace;
+        let slba = slice.lba_start + block * u64::from(layout.nlb);
         let len = self.config.block_size;
         let nsid = self.config.nsid;
         let queue = self.queues.get_mut(&conn_id).expect("bound connection");
@@ -486,7 +506,7 @@ impl NvmeTcpProtocol {
         let Some(queue) = self.queues.get_mut(&conn_id) else {
             return;
         };
-        let lba_size = self.layout.map_or(0, |layout| layout.lba_size);
+        let lba_size = self.layout.map_or(0, |layout| layout.namespace.lba_size);
         let mut given = false;
         outbox.rest = loop {
             let Some(answer) = queue.answers.front_mut() else {
@@ -606,7 +626,7 @@ impl NvmeTcpProtocol {
             return Ok(Parsed::Incomplete);
         }
         let verify = self.config.verify;
-        let lba_size = self.layout.map_or(0, |layout| layout.lba_size);
+        let lba_size = self.layout.map_or(0, |layout| layout.namespace.lba_size);
         let queue = self.queues.get_mut(&conn_id).expect("bound connection");
         let Rx::C2hData { cid, offset, remaining, success } = queue.rx else {
             unreachable!("called inside C2HData only");
@@ -790,16 +810,28 @@ impl NvmeTcpProtocol {
 
     /// Use the namespace layout a controller learned: the first sets up the
     /// workload; the others must agree
-    fn start_workload(&mut self, layout: Layout) -> Result<()> {
+    fn start_workload(&mut self, namespace: Layout) -> Result<()> {
         if let Some(known) = self.layout {
             ensure!(
-                known == layout,
+                known.namespace == namespace,
                 "NVMe controllers of one subsystem report different namespaces"
             );
             return Ok(());
         }
-        self.layout = Some(layout);
-        self.draws.for_each_mut(|draws| draws.init_blocks(self.config.access, layout));
+        let (worker, workers) = self.worker;
+        ensure!(
+            namespace.blocks >= workers,
+            "NVMe/TCP needs at least one complete I/O block per worker, but the LBA range has \
+             {} for {workers} distinct workers",
+            namespace.blocks
+        );
+        let each = namespace.blocks / workers;
+        let extra = namespace.blocks % workers;
+        let first = worker * each + worker.min(extra);
+        let blocks = each + u64::from(worker < extra);
+        let lba_start = self.config.lba_start + first * u64::from(namespace.nlb);
+        self.layout = Some(WorkerLayout { namespace, lba_start, blocks });
+        self.draws.for_each_mut(|draws| draws.init_blocks(self.config.access, blocks));
         if self.config.verify {
             self.prefill = Some(Prefill { next: 0, outstanding: 0 });
         }

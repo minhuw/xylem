@@ -122,6 +122,7 @@ impl MultiProtocol {
             Self::Masstree(p) => Fill::partition(&mut p.insert_phase, worker, count),
             Self::MemcachedAscii(p) => Fill::partition(&mut p.insert_phase, worker, count),
             Self::MemcachedBinary(p) => Fill::partition(&mut p.insert_phase, worker, count),
+            Self::NvmeTcp(p) => p.partition_by_worker(worker, count),
             _ => (),
         }
     }

@@ -39,31 +39,33 @@ pub struct NvmeTcpConfig {
     /// Order of the blocks commands address (default: "random")
     #[serde(default)]
     pub access: NvmeAccess,
-    /// First LBA of the range commands address (default: 0)
+    /// First LBA of the group's range (default: 0)
     #[serde(default)]
     pub lba_start: u64,
-    /// LBAs in the range (default: up to the end of the namespace)
+    /// LBAs in the group's range (default: up to the end of the namespace).
+    /// Each distinct worker gets a contiguous slice of at least one whole
+    /// I/O block, in order of first appearance in `threads`.
     #[serde(default)]
     pub lba_count: Option<u64>,
     /// I/O queues per controller (default: all of a thread's connections of
     /// the group share one controller)
     #[serde(default)]
     pub io_queues_per_controller: Option<usize>,
-    /// Readback-compare mode: every write carries a pattern fixed by its
-    /// LBA, each thread first writes the whole range, and every read must
-    /// return the pattern of its LBAs or the run fails (default: false)
+    /// In readback-compare mode each worker first writes its slice. Every
+    /// write carries a pattern fixed by its LBA, and every read must return
+    /// the pattern of its LBAs or the run fails (default: false)
     #[serde(default)]
     pub verify: bool,
 }
 
-/// Order of the blocks of the range that commands address
+/// Order in which a worker's I/O queues draw blocks from its slice
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum NvmeAccess {
-    /// Blocks in turn from the start of the range, wrapping at its end
+    /// Blocks in turn from the start of the slice, wrapping at its end
     Sequential,
-    /// Uniformly random blocks of the range
+    /// Uniformly random blocks of the slice
     #[default]
     Random,
 }

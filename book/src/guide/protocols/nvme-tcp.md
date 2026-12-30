@@ -67,10 +67,18 @@ alive timer, nor does the Linux target, so no Keep Alive commands are sent.
 
 ## Commands
 
-Each command reads or writes `block_size` bytes, which must be a whole
-number of the namespace's LBAs, at a block of the range picked by `access`:
-blocks in turn from `lba_start`, wrapping at the end of the range, or
-uniformly random ones. The command ID is the request ID.
+Each command reads or writes one block of `block_size` bytes, which must be
+a whole number of the namespace's LBAs. `lba_start` and `lba_count` set the
+range for the traffic group. After identifying the namespace, xylem divides
+the range's whole I/O blocks into contiguous, disjoint slices. Each distinct
+worker gets one slice in order of first appearance in `threads`. There must
+be at least one block per worker. If the blocks do not divide evenly, the
+first workers get one extra block each.
+
+A worker's I/O queues share the block draws. With `access = "sequential"`
+they take blocks in turn from the start of the worker's slice, wrapping at
+its end. With `access = "random"` they draw uniformly from that slice.
+The command ID is the request ID.
 
 - A **write** of up to the target's in-capsule data size (IOCCSZ; SPDK's
   `in_capsule_data_size`, 4096 by default) carries its data in the command
@@ -104,12 +112,12 @@ Each command counts in the operation the `read_percent` mix drew for it.
 
 With `verify = true` every write carries a pattern fixed by its LBA alone,
 and every read must return the pattern of its LBAs, or the run fails naming
-the first LBA and byte that differ. Before any measured command each thread
-writes the whole range once (warmup writes, not measured), as
-[preload](../output-formats.md#run-phases): no thread measures until every
-thread's prefill writes have completed. Writes of the mix
-rewrite the same pattern, so reads and writes can share the range. Prefer a
-small `lba_count`: every thread writes all of it, and checking the data
+the first LBA and byte that differ. During
+[preload](../output-formats.md#run-phases) each worker writes its slice,
+so together the workers make one pass over all whole blocks in the group's
+range. No thread measures until all prefill writes have completed. Writes
+of the mix rewrite the same pattern, so reads and writes can share the
+slice. Prefer a small `lba_count` to keep prefill short. Checking the data
 costs CPU.
 
 ## Testing against SPDK

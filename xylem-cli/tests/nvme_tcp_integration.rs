@@ -53,6 +53,10 @@ struct SpdkTarget {
 
 impl SpdkTarget {
     fn start() -> Self {
+        Self::with_trace_entries(TRACE_ENTRIES)
+    }
+
+    fn with_trace_entries(entries: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let call = |method: &str, params: serde_json::Value| serde_json::json!({ "method": method, "params": params });
@@ -88,10 +92,14 @@ impl SpdkTarget {
         let log_path = dir.path().join("nvmf_tgt.log");
         let log = std::fs::File::create(&log_path).unwrap();
         let nvmf_tgt = nvmf_tgt();
-        let mut child = Command::new(&nvmf_tgt)
+        let mut command = Command::new(&nvmf_tgt);
+        if entries > 0 {
+            command.args(["-e", "nvmf_tcp"]);
+        }
+        let mut child = command
             .args(["--no-huge", "-s", "512", "-m", &format!("[{core}]")])
-            .args(["--no-pci", "--disable-cpumask-locks", "-e", "nvmf_tcp"])
-            .args(["--num-trace-entries", &TRACE_ENTRIES.to_string()])
+            .args(["--no-pci", "--disable-cpumask-locks"])
+            .args(["--num-trace-entries", &entries.to_string()])
             .arg("-r")
             .arg(dir.path().join("rpc.sock"))
             .arg("-c")
@@ -281,18 +289,16 @@ fn nvme_tcp_integration_readback_compare() {
     }
 }
 
-#[test]
-fn nvme_tcp_integration_rejects_a_range_beyond_the_namespace() {
-    let target = SpdkTarget::start();
+fn reject_range(target: &SpdkTarget, threads: &[usize], lba_start: u64, expected: &str) {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("profile.toml");
     let config = serde_json::json!({
         "experiment": { "name": "nvme-tcp", "duration": "1s" },
         "traffic_groups": [{
-            "name": "spdk", "threads": [common::cpu()], "connections_per_thread": 1,
+            "name": "spdk", "threads": threads, "connections_per_thread": 1,
             "target": format!("127.0.0.1:{}", target.port), "protocol": "nvme-tcp",
             "traffic_policy": { "type": "closed-loop" },
-            "protocol_config": { "subnqn": SUBNQN, "lba_start": NUM_BLOCKS }
+            "protocol_config": { "subnqn": SUBNQN, "lba_start": lba_start }
         }],
         "output": { "format": "json", "file": dir.path().join("results.json") }
     });
@@ -304,5 +310,16 @@ fn nvme_tcp_integration_rejects_a_range_beyond_the_namespace() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("exceeds namespace 1's 32768 LBAs"), "{stderr}");
+    assert!(stderr.contains(expected), "{stderr}");
+}
+
+#[test]
+fn nvme_tcp_integration_rejects_invalid_lba_ranges() {
+    // Setup failures need no I/O trace or locked memory for the trace ring.
+    let target = SpdkTarget::with_trace_entries(0);
+    let cpus = common::cpus(2);
+    reject_range(&target, &cpus[..1], NUM_BLOCKS, "exceeds namespace 1's 32768 LBAs");
+    // The last 15 LBAs fit just one 4 KiB block. The repeated CPU adds a queue.
+    let threads = [cpus[1], cpus[1], cpus[0]];
+    reject_range(&target, &threads, NUM_BLOCKS - 15, "1 for 2 distinct workers");
 }
