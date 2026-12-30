@@ -2179,19 +2179,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     ///
     /// Then sends the next piece of the driven bytes that protocols hold back
     /// (see [`Self::send_pieces`]); while there are any, it does not wait.
-    /// Between two pieces of one message, it does not poll at all: a request
-    /// may wait for the message's end, and reading would put that off.
     fn process_responses(&mut self, timeout: Duration) -> Result<()> {
         self.process_ready(timeout).inspect_err(|_| self.cancel_deferred_picks())
     }
 
     fn process_ready(&mut self, timeout: Duration) -> Result<()> {
-        if self.pool.owes_open_message() {
-            self.ready_ids.clear();
-            self.last_io_ns = timing::time_ns();
-            let driven_sends = self.send_pieces()?;
-            return self.finish_driven_writes(driven_sends);
-        }
         let timeout = if self.pool.has_owing() {
             Duration::ZERO
         } else {

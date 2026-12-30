@@ -382,10 +382,9 @@ pub trait Protocol: Send {
     /// Handing over a large message takes time in which requests on other
     /// connections fall due. A protocol may therefore give its driven bytes
     /// in pieces of at most [`Outbox::room`], and say in [`Outbox::rest`]
-    /// what it holds back. The worker sends the requests that are due, then
-    /// calls again for the next piece, without another read. While the
-    /// connection takes no more bytes, it leaves no room; it goes on once
-    /// the connection is writable.
+    /// what it holds back. Between pieces, the worker sends due requests,
+    /// polls without waiting and handles ready reads. It gives a blocked
+    /// connection no room until it becomes writable.
     ///
     /// - With room, a protocol that holds something back gives at least one
     ///   byte.
