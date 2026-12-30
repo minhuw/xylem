@@ -3692,6 +3692,7 @@ mod backpressure_matrix {
             let report = worker.connection_reports()[0];
             assert_eq!(worker.stats().aggregate_global(case.duration()).tx_bytes, sent * 16);
             assert_eq!(report.window_bytes.unwrap().sent, (sent + 1) * 16);
+            assert_eq!(report.window_requests_completed, Some(0), "{case:?}");
             assert_eq!(report.bytes.sent, (sent + 2) * 16);
         }
     }
@@ -4858,9 +4859,14 @@ mod tests {
         protocol.errors = HashMap::from([(0, "WARMUP"), (2, "WRONGTYPE"), (3, "OOM")]);
         // Requests 0 (warmup) to 3 fill the pipeline; one read answers them all
         worker.send_requests().unwrap();
+        // Both warmup and measured requests are pending when the window opens.
+        worker.pool.snapshot_window_start();
         let replies: Vec<u8> = (0..4u64).flat_map(u64::to_le_bytes).collect();
         factory.0.lock().unwrap().responses.push_back(Ok(replies));
         worker.process_responses(Duration::ZERO).unwrap();
+        assert_eq!(worker.connection_reports()[0].window_requests_completed, None);
+        worker.pool.snapshot_window_end();
+        assert_eq!(worker.connection_reports()[0].window_requests_completed, Some(3));
 
         // The warmup error reply is not counted
         let counts = worker.stats.request_counts_global();
@@ -6420,11 +6426,14 @@ mod tests {
         // Request 0 sets the connection up, 1 is warmup, 2 and 3 are measured
         protocol.setup = 1;
         protocol.warmup = 2;
+        worker.pool.snapshot_window_start();
         for id in 0u64..4 {
             worker.send_requests().unwrap();
             factory.0.lock().unwrap().responses.push_back(Ok(id.to_le_bytes().to_vec()));
             worker.process_responses(Duration::ZERO).unwrap();
         }
+        worker.pool.snapshot_window_end();
+        assert_eq!(worker.connection_reports()[0].window_requests_completed, Some(2));
         assert_eq!(factory.0.lock().unwrap().sent.len(), 4);
         let breakdown = worker.stats.latency_breakdown_global();
         assert_eq!(breakdown.service.sample_count, 2);
@@ -6564,6 +6573,7 @@ mod tests {
     fn a_tx_stamp_arriving_after_the_response_still_splits_its_sample() {
         let factory = FakeFactory::default();
         let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+        worker.pool.snapshot_window_start();
         worker.send_requests().unwrap();
         respond_with_rx_stamp(&factory, 0, 6_000);
         process_rx_stamped(&mut worker, &factory);
@@ -6572,6 +6582,8 @@ mod tests {
         assert!(worker.pool.has_deferred());
         assert_eq!(worker.stats.request_counts_global().completed, 0);
         assert_eq!(worker.stats.latency_breakdown_global().service.sample_count, 0);
+        worker.pool.snapshot_window_end();
+        assert_eq!(worker.connection_reports()[0].window_requests_completed, Some(1));
 
         report_tx_stamp(&factory, 1, 1_000);
         worker.process_responses(Duration::ZERO).unwrap();
@@ -9952,6 +9964,8 @@ mod tests {
             .connection_reports()
             .iter()
             .map(|report| {
+                // Only a warmup reply arrived in the window. The measured reply came later.
+                assert_eq!(report.window_requests_completed, Some(0));
                 (report.connection_id, report.bytes, report.window_bytes, report.requests_sent)
             })
             .collect();

@@ -3770,6 +3770,7 @@ skip = ["kernel_split"]
                 local_addr: None,
                 window_bytes_sent: 0,
                 window_bytes_received: 0,
+                window_requests_completed: Some(0),
                 bytes_sent: 8,
                 bytes_received: 0,
                 requests_sent: 1,

@@ -416,6 +416,10 @@ pub struct ConnectionReport {
     /// before the drain (see [`crate::threading::Worker::run_at`]); `None`
     /// unless the run reached both
     pub window_bytes: Option<ConnectionBytes>,
+    /// Replies matched to measurement requests during the window, including
+    /// errors. A reply waiting for its TX timestamp counts at receipt.
+    /// `Some(0)` for an idle window, `None` when `window_bytes` is `None`.
+    pub window_requests_completed: Option<u64>,
     /// Requests whose last byte the transport took, from the connection's
     /// connect to its close: setup, fill, warmup, window and drain included
     pub requests_sent: u64,
@@ -737,9 +741,14 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     /// Requests whose last byte the transport took on every socket of the
     /// connection: not reset on reconnect
     requests_sent: u64,
+    /// Replies matched to measurement requests since the window opened,
+    /// across reconnects. Continues counting through drain.
+    measured_replies: u64,
     /// `bytes` as the measurement window started and ended
     window_start: Option<ConnectionBytes>,
     window_end: Option<ConnectionBytes>,
+    /// `measured_replies` at `window_end`, before drain
+    window_requests_completed: u64,
     /// See [`ConnectionReport::stalled`]
     stalled: bool,
     /// Number of queued requests with `expects_response == false`
@@ -826,8 +835,10 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             sent_bytes: 0,
             bytes: ConnectionBytes::default(),
             requests_sent: 0,
+            measured_replies: 0,
             window_start: None,
             window_end: None,
+            window_requests_completed: 0,
             stalled: false,
             unsent_one_way: 0,
             staged: false,
@@ -1696,6 +1707,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             return Ok(None);
         };
         self.last_matched = Some(req_id.clone());
+        self.measured_replies += u64::from(!pending.is_warmup);
         // The kernel TX timestamp joins the send's own cycles, so the
         // latency falls back to cycles unless the receive has a kernel
         // timestamp from the same clock
@@ -3923,6 +3935,10 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         for state in self.connection_states.values_mut() {
             state.bytes = ConnectionBytes::default();
             state.requests_sent = 0;
+            state.measured_replies = 0;
+            state.window_start = None;
+            state.window_end = None;
+            state.window_requests_completed = 0;
             state.error_replies.kinds.clear();
             state.stalled = false;
             state.cap_blocked = false;
@@ -4201,29 +4217,32 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         let mut reports: Vec<_> = self
             .connection_states
             .values()
-            .map(|state| ConnectionReport {
-                group_id: state.group_id,
-                connection_id: state.connection_id,
-                local_addr: state.local_addr,
-                bytes: state.bytes,
-                window_bytes: state
-                    .window_start
-                    .zip(state.window_end)
-                    .map(|(start, end)| end.since(start)),
-                requests_sent: state.requests_sent,
-                stalled: state.stalled,
+            .map(|state| {
+                let window = state.window_start.zip(state.window_end);
+                ConnectionReport {
+                    group_id: state.group_id,
+                    connection_id: state.connection_id,
+                    local_addr: state.local_addr,
+                    bytes: state.bytes,
+                    window_bytes: window.map(|(start, end)| end.since(start)),
+                    window_requests_completed: window.map(|_| state.window_requests_completed),
+                    requests_sent: state.requests_sent,
+                    stalled: state.stalled,
+                }
             })
             .collect();
         reports.sort_unstable_by_key(|report| report.connection_id);
         reports
     }
 
-    /// Take every connection's byte counts as the measurement window starts,
+    /// Snapshot bytes and start counting measured replies on every connection,
     /// closed ones included (see [`ConnectionReport::window_bytes`])
     #[cold]
     pub(crate) fn snapshot_window_start(&mut self) {
         for state in self.connection_states.values_mut() {
             state.window_start = Some(state.bytes);
+            state.window_end = None;
+            state.measured_replies = 0;
             state.dropped_successes = 0;
         }
     }
@@ -4236,11 +4255,12 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             .map(|s| (s.group_id, std::mem::take(&mut s.dropped_successes)))
     }
 
-    /// Take every connection's byte counts as the measurement window ends
+    /// Snapshot every connection's bytes and measured replies before drain
     #[cold]
     pub(crate) fn snapshot_window_end(&mut self) {
         for state in self.connection_states.values_mut() {
             state.window_end = Some(state.bytes);
+            state.window_requests_completed = state.measured_replies;
         }
     }
 
@@ -4847,6 +4867,40 @@ mod tests {
     }
 
     #[test]
+    fn window_counts_only_measured_replies_matched_before_drain() {
+        let (factory, mut pool) = fake_pool(true, 8);
+        let io = factory.0.clone();
+        pool.queue_setup(0, &[0], 1).unwrap();
+        pool.send(0, &[0], 2, true).unwrap();
+        pool.snapshot_window_start();
+        pool.send(0, &[0], 3, false).unwrap();
+        pool.send(0, &[0], 4, false).unwrap();
+        pool.queue_one_way(0, &[0], 5, false, None, None).unwrap();
+
+        // Setup and warmup replies cross the start. The error matches a
+        // measured request, and the one-way write left no request to match.
+        let data = [frame(1, 8), frame(2, 8), error_frame(3, "ERR"), error_frame(5, "UNSOLICITED")]
+            .concat();
+        io.lock().unwrap().responses.push_back(Ok(data));
+        let replies = pool.recv_responses_with_options(0, true, parse_error_frame).unwrap();
+        assert!(replies[2].error.is_some());
+        assert!(replies[3].unsolicited && replies[3].error.is_some());
+        pool.snapshot_window_end();
+
+        io.lock().unwrap().responses.push_back(Ok(frame(4, 8)));
+        assert_eq!(pool.recv_responses(0, parse_frame).unwrap().len(), 1);
+        let report = pool.connection_reports()[0];
+        assert_eq!(report.window_requests_completed, Some(1));
+        assert_eq!(report.requests_sent, 5);
+
+        // A new start invalidates the previous end. An idle window counts zero.
+        pool.snapshot_window_start();
+        assert_eq!(pool.connection_reports()[0].window_requests_completed, None);
+        pool.snapshot_window_end();
+        assert_eq!(pool.connection_reports()[0].window_requests_completed, Some(0));
+    }
+
+    #[test]
     fn connections_count_requests_sent_across_writes_reconnects_and_loads() {
         let (factory, mut pool) = fake_pool(false, 8);
         let io = factory.0.clone();
@@ -4855,6 +4909,7 @@ mod tests {
         };
 
         // Setup request and pipelined requests taken in one write
+        pool.snapshot_window_start();
         pool.queue_setup(0, &[0; 8], 1).unwrap();
         pool.queue_request(0, &[0; 16], 2, true, None).unwrap();
         pool.queue_request(0, &[0; 16], 3, false, None).unwrap();
@@ -4900,6 +4955,10 @@ mod tests {
         io.lock().unwrap().accept_limit = None;
         pool.send(0, &[0; 16], 3, false).unwrap();
         assert_eq!(count(&pool), 7);
+        io.lock().unwrap().responses.push_back(Ok(frame(3, 8)));
+        pool.recv_responses(0, parse_frame).unwrap();
+        pool.snapshot_window_end();
+        assert_eq!(pool.connection_reports()[0].window_requests_completed, Some(1));
 
         // Closing while requests await replies keeps them counted
         let group = crate::traffic_group::TrafficGroup {
@@ -4919,7 +4978,10 @@ mod tests {
         pool.next_load(&[(0, group)], &crate::traffic_group::PolicyConfig::ClosedLoop, Some(1))
             .unwrap();
         assert_eq!(count(&pool), 0);
-        assert_eq!(pool.connection_reports()[0].bytes, ConnectionBytes::default());
+        let report = pool.connection_reports()[0];
+        assert_eq!(report.bytes, ConnectionBytes::default());
+        assert_eq!(report.window_bytes, None);
+        assert_eq!(report.window_requests_completed, None);
         pool.send(0, &[0; 8], 9, false).unwrap();
         pool.close_all().unwrap();
         assert_eq!(count(&pool), 1);
@@ -5848,6 +5910,7 @@ mod tests {
             factory.0.lock().unwrap().responses.push_back(Ok(frame(7, 8)));
             assert!(pool.recv_responses(0, parse_frame).unwrap()[0].deferred);
         };
+        pool.snapshot_window_start();
         pool.set_tx_timestamp_timeout(Duration::from_nanos(1));
         defer(&mut pool);
         let old_deadline = pool.next_deferred_deadline().unwrap();
@@ -5858,6 +5921,9 @@ mod tests {
         pool.expire_deferred_at(old_deadline);
         assert!(pool.get_state(0).unwrap().has_deferred());
         assert!(pool.next_deferred_deadline().unwrap() > old_deadline);
+        // Both replies count at RX, even though the second still awaits TX.
+        pool.snapshot_window_end();
+        assert_eq!(pool.connection_reports()[0].window_requests_completed, Some(2));
     }
 
     #[test]
@@ -6217,6 +6283,7 @@ mod tests {
         for datagram in [true, false] {
             let (factory, mut pool) = fake_pool(datagram, 2);
             let timeout = Duration::from_millis(10);
+            pool.snapshot_window_start();
             pool.set_request_timeout(0, Some(timeout));
             let sent_ns = factory.0.lock().unwrap().timestamp.clock_ns();
             assert_eq!(pool.next_request_deadline(), None);
@@ -6249,6 +6316,8 @@ mod tests {
             io.lock().unwrap().responses.push_back(Ok(frame(1, 8)));
             assert_eq!(pool.recv_responses(0, parse_frame).is_ok(), datagram);
             assert_eq!(pool.get_state(0).unwrap().dropped_successes, 2 + u64::from(datagram));
+            pool.snapshot_window_end();
+            assert_eq!(pool.connection_reports()[0].window_requests_completed, Some(0));
         }
     }
 

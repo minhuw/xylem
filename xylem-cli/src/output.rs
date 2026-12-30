@@ -1033,7 +1033,7 @@ pub struct TrafficGroupResults {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_metadata: Option<JsonValue>,
     /// Every connection the group opened, by thread and connection ID (the
-    /// key of `records`), with its local socket address and byte counts
+    /// key of `records`), with its local socket address and counts of bytes and requests
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub connection_addrs: Vec<ConnectionAddr>,
     /// Payload verification summary when opt-in verification is enabled on this group
@@ -1068,6 +1068,12 @@ pub struct ConnectionAddr {
     /// the window's end, before the drain
     pub window_bytes_sent: u64,
     pub window_bytes_received: u64,
+    /// Measurement requests whose matching reply arrived in the window,
+    /// including error replies. Setup, warmup and preload requests do not
+    /// count. Receipt determines the window even when the transmit timestamp
+    /// arrives later. Older reports omit this count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_requests_completed: Option<u64>,
     /// Bytes from connect to close: setup, warmup, the drain and close
     /// included
     pub bytes_sent: u64,
@@ -1133,8 +1139,8 @@ impl DetailedExperimentResults {
     /// [`Self::include_groups`] put it there.
     ///
     /// # Panics
-    /// Panics if a connection has no window bytes: its thread's run ended
-    /// before its measurement window did, which fails the run.
+    /// Panics if a connection lacks its window bytes or completion count.
+    /// Its thread must finish the measurement window for the run to succeed.
     pub fn set_connection_addrs(
         &mut self,
         threads: impl IntoIterator<Item = (usize, Vec<ConnectionReport>)>,
@@ -1146,18 +1152,21 @@ impl DetailedExperimentResults {
                 else {
                     continue;
                 };
-                let window = report.window_bytes.unwrap_or_else(|| {
+                let (Some(window), Some(completed)) =
+                    (report.window_bytes, report.window_requests_completed)
+                else {
                     panic!(
                         "thread {thread_id}, connection {}: no measurement window",
                         report.connection_id
                     )
-                });
+                };
                 group.connection_addrs.push(ConnectionAddr {
                     thread_id,
                     connection_id: report.connection_id,
                     local_addr: report.local_addr,
                     window_bytes_sent: window.sent,
                     window_bytes_received: window.received,
+                    window_requests_completed: Some(completed),
                     bytes_sent: report.bytes.sent,
                     bytes_received: report.bytes.received,
                     requests_sent: report.requests_sent,
@@ -3460,6 +3469,7 @@ mod raw_record_tests {
                 "local_addr": null,
                 "window_bytes_sent": 16,
                 "window_bytes_received": 8,
+                "window_requests_completed": 0,
                 "bytes_sent": 16,
                 "bytes_received": 8,
                 "requests_sent": 0
@@ -3482,6 +3492,7 @@ mod raw_record_tests {
             local_addr: None,
             bytes: ConnectionBytes { sent: bytes.0, received: bytes.1 },
             window_bytes: Some(ConnectionBytes { sent: window.0, received: window.1 }),
+            window_requests_completed: Some(0),
             requests_sent: 0,
             stalled: false,
         }
@@ -3497,14 +3508,16 @@ mod raw_record_tests {
         // Counts past 2^31 and 2^32 keep every bit
         let mut first = connection(0, 0, (5 << 30, 3 << 30), (1 << 32, 1 << 31));
         first.local_addr = Some("10.0.0.2:40112".parse().unwrap());
+        first.window_requests_completed = Some((1 << 32) + 5);
         first.requests_sent = (1 << 33) + 7;
         // Only a stalled connection says so
         let mut stalled = connection(0, 0, (300, 200), (100, 50));
+        stalled.window_requests_completed = Some(1);
         stalled.requests_sent = 3;
         stalled.stalled = true;
         results.set_connection_addrs([
             (1, vec![stalled]),
-            (0, vec![first, connection(0, 1, (24, 16), (0, 0))]),
+            (0, vec![connection(0, 1, (24, 16), (0, 0)), first]),
         ]);
         let entries: Vec<_> = results.traffic_groups[0]
             .connection_addrs
@@ -3516,13 +3529,16 @@ mod raw_record_tests {
             [
                 r#"{"thread_id":0,"connection_id":0,"local_addr":"10.0.0.2:40112","#.to_owned()
                     + r#""window_bytes_sent":4294967296,"window_bytes_received":2147483648,"#
+                    + r#""window_requests_completed":4294967301,"#
                     + r#""bytes_sent":5368709120,"bytes_received":3221225472,"#
                     + r#""requests_sent":8589934599}"#,
                 r#"{"thread_id":0,"connection_id":1,"local_addr":null,"#.to_owned()
                     + r#""window_bytes_sent":0,"window_bytes_received":0,"#
+                    + r#""window_requests_completed":0,"#
                     + r#""bytes_sent":24,"bytes_received":16,"requests_sent":0}"#,
                 r#"{"thread_id":1,"connection_id":0,"local_addr":null,"#.to_owned()
                     + r#""window_bytes_sent":100,"window_bytes_received":50,"#
+                    + r#""window_requests_completed":1,"#
                     + r#""bytes_sent":300,"bytes_received":200,"requests_sent":3,"stalled":true}"#,
             ]
         );
@@ -3535,15 +3551,49 @@ mod raw_record_tests {
     }
 
     #[test]
-    #[should_panic(expected = "thread 2, connection 1: no measurement window")]
-    fn a_connection_without_a_window_is_a_bug() {
+    fn legacy_connection_window_completions_are_unknown_and_omitted() {
+        let mut json = serde_json::json!({
+            "thread_id": 0,
+            "connection_id": 1,
+            "local_addr": null,
+            "window_bytes_sent": 16,
+            "window_bytes_received": 8,
+            "bytes_sent": 32,
+            "bytes_received": 16,
+            "requests_sent": 2
+        });
+        let legacy: ConnectionAddr = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(legacy.window_requests_completed, None);
+        assert_eq!(serde_json::to_value(legacy).unwrap(), json);
+
+        json["window_requests_completed"] = serde_json::json!(0);
+        let measured: ConnectionAddr = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(measured.window_requests_completed, Some(0));
+        assert_eq!(serde_json::to_value(measured).unwrap(), json);
+    }
+
+    fn report_connection(report: ConnectionReport) {
         let groups = [group(0, SamplingPolicy::Unlimited)];
         let mut collector =
             TupleStatsCollector::new(SamplingPolicy::Unlimited, Duration::from_secs(3600));
         collector.record_latency(0, 0, Duration::from_micros(7));
         let mut results = build_results(&collector, &groups, false);
+        results.set_connection_addrs([(2, vec![report])]);
+    }
+
+    #[test]
+    #[should_panic(expected = "thread 2, connection 1: no measurement window")]
+    fn a_connection_without_a_window_is_a_bug() {
         let mut report = connection(0, 1, (0, 0), (0, 0));
         report.window_bytes = None;
-        results.set_connection_addrs([(2, vec![report])]);
+        report_connection(report);
+    }
+
+    #[test]
+    #[should_panic(expected = "thread 2, connection 1: no measurement window")]
+    fn a_connection_without_a_window_completion_count_is_a_bug() {
+        let mut report = connection(0, 1, (0, 0), (0, 0));
+        report.window_requests_completed = None;
+        report_connection(report);
     }
 }

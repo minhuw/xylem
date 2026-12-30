@@ -705,6 +705,14 @@ zero. Every `kernel_split_missing` object includes `reversed`. Only scopes
 with splits include `host_stack_clamped`. Both counts are numeric, even
 when zero. Older JSON may omit either field.
 
+In `traffic_groups[].connection_addrs[]`, `window_requests_completed` counts
+replies received in the measurement window that match measured requests.
+Each reply, including an error reply, counts on receipt even if the latency
+sample must wait for the request's TX timestamp. Replies to setup, preload
+and warm-up requests, unsolicited frames and replies received during the
+drain do not count. `0` means no measured request completed in the window.
+If older JSON omits the field, the count is unknown.
+
 ## Thresholds and Validity
 
 `[thresholds]` maps a metric, optionally filtered to a traffic group, to a

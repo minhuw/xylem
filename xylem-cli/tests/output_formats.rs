@@ -417,7 +417,7 @@ fn summary_values(json_text: &str) -> Vec<String> {
 }
 
 /// JSON fields whose values are measured.
-const MEASURED_KEYS: [&str; 37] = [
+const MEASURED_KEYS: [&str; 38] = [
     "measured_duration_secs",
     "actual_load_loop_start_unix_us",
     "actual_load_loop_end_unix_us",
@@ -452,6 +452,7 @@ const MEASURED_KEYS: [&str; 37] = [
     "window_wait_ns",
     "window_bytes_sent",
     "window_bytes_received",
+    "window_requests_completed",
     "bytes_sent",
     "bytes_received",
     "requests_sent",
@@ -682,6 +683,7 @@ const MASKED_JSON: &str = r#"{
           "local_addr": "LOCAL_ADDR",
           "window_bytes_sent": #,
           "window_bytes_received": #,
+          "window_requests_completed": #,
           "bytes_sent": #,
           "bytes_received": #,
           "requests_sent": #
@@ -821,6 +823,8 @@ fn assert_json_results(
     let connection = &groups[0]["connection_addrs"][0];
     let count = |value: &serde_json::Value, key: &str| value[key].as_u64().unwrap();
     let stats = &groups[0]["stats"];
+    // The sole echo connection accounts for every reply in the measured window.
+    assert_eq!(count(connection, "window_requests_completed"), count(stats, "total_requests"));
     let bins = stats["latency_histogram"].as_array().unwrap();
     let total: u64 = bins.iter().map(|bin| bin[1].as_u64().unwrap()).sum();
     assert_eq!(total, count(&stats["latency"], "sample_count"));

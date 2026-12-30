@@ -795,8 +795,8 @@ apart.
 
 Whatever `include_records` is, each entry of `traffic_groups` lists its
 connections in `connection_addrs`, by the same `thread_id` and
-`connection_id`, with the local socket address each had once open and the
-application bytes it moved:
+`connection_id`, with the local socket address each had once open, the
+application bytes it moved and its request counts.
 
 ```json
 "connection_addrs": [
@@ -806,8 +806,10 @@ application bytes it moved:
     "local_addr": "10.0.0.2:40112",
     "window_bytes_sent": 1048576,
     "window_bytes_received": 268435456,
+    "window_requests_completed": 16384,
     "bytes_sent": 1101824,
-    "bytes_received": 270532608
+    "bytes_received": 270532608,
+    "requests_sent": 17216
   }
 ]
 ```
@@ -821,8 +823,7 @@ request was under way on it, but for a second or longer no byte had moved in
 either direction:
 
 - since the start of the measurement window, for a request sent during the
-  warmup. The connection carried none of the measured load, and no request
-  count shows it, as warmup requests are in none.
+  warmup. The connection carried none of the measured load.
 - since the end of the window, for a closed loop's request that was not yet
   written in full, which counts in `unsent`.
 
@@ -842,6 +843,17 @@ They count every byte that moved then, including replies to warmup requests
 that arrived in the window. A connection that reconnected counts all its
 sockets. These are byte counts at the application, not TCP sequence numbers
 or wire bytes: they leave out headers, retransmissions and the SYN and FIN.
+
+`requests_sent` counts each request when the transport accepts its last
+byte, including during setup, preload, warmup and the drain.
+
+`window_requests_completed` counts replies, including error replies, that
+match measured requests and arrive in the measurement window. Xylem counts
+each reply on receipt, even if the latency sample must wait for the
+request's TX timestamp. Replies to setup, preload and warmup requests,
+unsolicited frames and replies received during the drain do not count.
+`0` means no measured request completed in the window. If older JSON omits
+the field, the count is unknown.
 
 An entry of `traffic_groups` whose peer ended any of its connections after
 setup has `lost_connections`: how many, and their distinct errors, the first 8,
