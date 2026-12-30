@@ -36,31 +36,46 @@ jobs:
       - name: Setup Magic Nix Cache
         uses: DeterminateSystems/magic-nix-cache-action@main
 
+      - name: Evaluate Nix shell derivation
+        id: nix_shell
+        run: |
+          drv=$(nix eval --raw .#devShells.x86_64-linux.ci-test.drvPath)
+          test -n "$drv"
+          echo "drv=${drv##*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cmd-format: "nix develop .#ci-test --command {0}"
+          key: ${{ steps.nix_shell.outputs.drv }}
+          cache-bin: 'false'
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
       - name: Build
-        run: nix develop .#ci --command cargo build --verbose
+        run: nix develop .#ci-test --command cargo build --verbose
 
       - name: Verify generated profile schema
         run: |
-          nix develop .#ci --command bash -c '
+          nix develop .#ci-test --command bash -c '
             cargo run --quiet --bin xylem -- schema > /tmp/profile.schema.json &&
             python3 -m json.tool schema/profile.schema.json > /dev/null &&
             python3 -m json.tool /tmp/profile.schema.json > /dev/null &&
             diff -u schema/profile.schema.json /tmp/profile.schema.json'
 
       - name: Verify the Docker daemon is reachable
-        run: nix develop .#ci --command bash -c 'docker version && docker compose version'
+        run: nix develop .#ci-test --command bash -c 'docker version && docker compose version'
 
       - name: Run unit tests
-        run: nix develop .#ci --command cargo nextest run --profile unit --workspace
+        run: nix develop .#ci-test --command cargo nextest run --profile unit --workspace
 
       - name: Run doc tests
-        run: nix develop .#ci --command cargo test --workspace --doc
+        run: nix develop .#ci-test --command cargo test --workspace --doc
 
       - name: Run integration tests
-        run: nix develop .#ci --command cargo nextest run --profile integration --workspace
+        run: nix develop .#ci-test --command cargo nextest run --profile integration --workspace
 
       - name: Check documentation
-        run: nix develop .#ci --command cargo doc --no-deps --workspace
+        run: nix develop .#ci-test --command cargo doc --no-deps --workspace
 
   format:
     name: Format
@@ -75,10 +90,10 @@ jobs:
         uses: DeterminateSystems/magic-nix-cache-action@main
 
       - name: Check formatting
-        run: nix develop .#ci --command cargo fmt --all -- --check
+        run: nix develop .#ci-lint --command cargo fmt --all -- --check
 
       - name: Build the book
-        run: nix develop .#ci --command mdbook build book
+        run: nix develop .#ci-lint --command mdbook build book
 
   clippy:
     name: Clippy
@@ -92,8 +107,23 @@ jobs:
       - name: Setup Magic Nix Cache
         uses: DeterminateSystems/magic-nix-cache-action@main
 
+      - name: Evaluate Nix shell derivation
+        id: nix_shell
+        run: |
+          drv=$(nix eval --raw .#devShells.x86_64-linux.ci-all-features.drvPath)
+          test -n "$drv"
+          echo "drv=${drv##*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cmd-format: "nix develop .#ci-all-features --command {0}"
+          key: ${{ steps.nix_shell.outputs.drv }}
+          cache-bin: 'false'
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
       - name: Run clippy
-        run: nix develop .#ci --command cargo clippy --all-targets --all-features -- -D warnings
+        run: nix develop .#ci-all-features --command cargo clippy --all-targets --all-features -- -D warnings
 
   msrv:
     name: MSRV
@@ -129,7 +159,7 @@ jobs:
 
       # Fails on a known vulnerability; warnings, such as an unmaintained crate, pass
       - name: Run cargo audit
-        run: nix develop .#ci --command cargo audit
+        run: nix develop .#ci-lint --command cargo audit
 
   deny:
     name: Cargo Deny
@@ -144,7 +174,7 @@ jobs:
         uses: DeterminateSystems/magic-nix-cache-action@main
 
       - name: Run cargo deny
-        run: nix develop .#ci --command cargo deny check
+        run: nix develop .#ci-lint --command cargo deny check
         continue-on-error: true
 
   coverage:
@@ -159,14 +189,31 @@ jobs:
       - name: Setup Magic Nix Cache
         uses: DeterminateSystems/magic-nix-cache-action@main
 
+      - name: Evaluate Nix shell derivation
+        id: nix_shell
+        run: |
+          drv=$(nix eval --raw .#devShells.x86_64-linux.ci-all-features.drvPath)
+          test -n "$drv"
+          echo "drv=${drv##*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cmd-format: "nix develop .#ci-all-features --command {0}"
+          key: ${{ steps.nix_shell.outputs.drv }}
+          cache-bin: 'false'
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          # Keep llvm-cov's default cleanup and cache its instrumented dependencies.
+          workspaces: ". -> target/llvm-cov-target"
+
       - name: Verify the Docker daemon is reachable
-        run: nix develop .#ci --command bash -c 'docker version && docker compose version'
+        run: nix develop .#ci-all-features --command bash -c 'docker version && docker compose version'
 
       - name: Show CPU model
         run: grep -m1 '^model name' /proc/cpuinfo
 
       - name: Generate coverage (unit tests only for speed)
-        run: nix develop .#ci --command cargo llvm-cov nextest --all-features --workspace --lcov --output-path lcov.info --no-cfg-coverage --profile unit
+        run: nix develop .#ci-all-features --command cargo llvm-cov nextest --all-features --workspace --lcov --output-path lcov.info --no-cfg-coverage --profile unit
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4

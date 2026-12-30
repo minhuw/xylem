@@ -234,7 +234,12 @@
           };
         };
 
-        mkDevShell = dpdkLibs: pkgs.mkShell ({
+        shellEnv = {
+          RUST_BACKTRACE = "1";
+          RUST_LOG = "info";
+        };
+
+        mkDevShell = dpdkLibs: pkgs.mkShell (shellEnv // {
           buildInputs = buildInputs ++ [
             rustToolchain
 
@@ -292,10 +297,6 @@
 
           inherit nativeBuildInputs;
 
-          # Environment variables
-          RUST_BACKTRACE = "1";
-          RUST_LOG = "info";
-
           # Shell hook for setup
           shellHook = ''
             echo "🌳 Xylem development environment"
@@ -338,11 +339,44 @@
           XYLEM_RDMA_MODULES = "${rdmaTestKernel.modules}";
           XYLEM_RDMA_BUSYBOX = "${pkgs.pkgsStatic.busybox}/bin/busybox";
         });
+
+        # GitHub runners with different CPUs share the Nix cache, so avoid -march=native in CI.
+        ciDpdkInputs = dpdkInputsFor ntcp.packages.${system}.dpdk-mlx5-nehalem pkgs.zlib;
+        ciRust = pkgs.rust-bin.stable.latest.minimal;
+        ciTestTools = with pkgs; [ gitMinimal cargo-nextest docker-client nodejs ];
       in
       {
-        devShells.default = mkDevShell (ntcpDpdkFor "native").inputs;
-        # GitHub runners with different CPUs share the Nix cache, so avoid -march=native in CI.
-        devShells.ci = mkDevShell (dpdkInputsFor ntcp.packages.${system}.dpdk-mlx5-nehalem pkgs.zlib);
+        devShells = {
+          default = mkDevShell (ntcpDpdkFor "native").inputs;
+          ci = mkDevShell ciDpdkInputs;
+        } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          ci-lint = pkgs.mkShellNoCC (shellEnv // {
+            packages = with pkgs; [
+              (ciRust.override { extensions = [ "rustfmt" ]; })
+              gitMinimal
+              mdbook
+              cargo-audit
+              cargo-deny
+            ];
+          });
+
+          ci-test = pkgs.mkShell (shellEnv // {
+            packages = ciTestTools ++ [ ciRust pkgs.redis pkgs.python3 pkgs.diffutils ];
+            # The integration tests find spdk_trace next to nvmf_tgt.
+            XYLEM_NVMF_TGT = "${pkgs.spdk}/bin/nvmf_tgt";
+          });
+
+          ci-all-features = pkgs.mkShell (shellEnv // {
+            packages = ciTestTools ++ [
+              (ciRust.override { extensions = [ "clippy" "llvm-tools-preview" ]; })
+              (pkgs.cargo-llvm-cov.overrideAttrs { doCheck = false; })
+            ];
+            inherit nativeBuildInputs;
+            buildInputs = ciDpdkInputs ++ [ pkgs.libbpf ];
+            NTCP_BPF_CLANG = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
+            NTCP_BPF_CFLAGS = "-isystem ${pkgs.linuxHeaders}/include";
+          });
+        };
 
         lib = { inherit packagesFor; };
 
