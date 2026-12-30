@@ -451,17 +451,30 @@ fn empty_buckets_from_an_idle_worker_reach_every_look() {
     assert_eq!(results[0]["experiment"]["duration_secs"], 0.48);
 }
 
-// A delayed client can invalidate a probe even when the live growth check held.
+fn assert_paced_limit(index: &Value) {
+    let limit = index["limit"].as_f64().unwrap();
+    assert!((1800.0..=2160.0).contains(&limit), "{index}");
+}
+
+// A delayed client can invalidate a load before or after the search finds the limit.
 fn assert_paced_late_stop(index: &Value, entry: &Value, result: &Value) {
-    let reason = match entry["role"].as_str().unwrap() {
-        "confirm" => "The confirmation was invalid.",
-        "search" => "The load was invalid.",
-        "curve" if entry["share"] == 0.5 => "The load was invalid.",
-        _ => panic!("Unexpected stop after finding the limit: {index}"),
+    let (reason, found) = match (entry["role"].as_str().unwrap(), entry["share"].as_f64()) {
+        ("confirm", None | Some(1.0)) => ("The confirmation was invalid.", false),
+        ("search", None) => ("The load was invalid.", false),
+        ("curve", Some(share)) if 0.0 < share && share < 1.0 => {
+            ("The load was invalid.", share != 0.5)
+        }
+        ("repeat", Some(0.5)) => ("The load was invalid.", true),
+        _ => panic!("{entry}"),
     };
     assert_eq!(entry["next"], reason);
     assert_eq!(index["ended"], reason);
-    assert_eq!(index.get("limit"), Some(&Value::Null));
+    if found {
+        assert_paced_limit(index);
+    } else {
+        assert_eq!(index.get("limit"), Some(&Value::Null));
+    }
+    assert_eq!(index.get("limit_bracket"), Some(&Value::Null));
     assert_eq!(index["limit_confirmed"], false);
 
     let q = &result["global"]["requests"];
@@ -576,8 +589,7 @@ fn search_measures_a_paced_echo_server() {
         }
         retry = retry_next;
     }
-    let limit = index["limit"].as_f64().unwrap();
-    assert!((1800.0..=2160.0).contains(&limit), "{index}");
+    assert_paced_limit(&index);
     assert_eq!(index["limit_confirmed"], confirmed, "{index}");
 }
 
