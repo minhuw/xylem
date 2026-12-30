@@ -130,8 +130,8 @@ pub const NIC_TX_TIMESTAMP_SPARE: usize = 4;
 /// Paired clock readings in a NIC clock calibration's sliding window
 const CALIBRATION_WINDOW: usize = 32;
 
-/// Time between paired clock readings while the group runs (ticks)
-const CALIBRATION_PERIOD: u64 = UNITS_PER_SECOND / 10;
+/// Minimum time between paired clock readings after startup (ticks)
+const CALIBRATION_PERIOD: u64 = UNITS_PER_SECOND;
 
 /// Device clock reads per paired reading, of which the one bracketed most
 /// tightly by the group's clock is kept
@@ -5368,6 +5368,34 @@ mod tests {
         config.rx_timestamp_ranges = NIC_RX_TIMESTAMP_RANGES;
         config.tx_timestamp_phases = 1 + NIC_TX_TIMESTAMP_SPARE;
         config
+    }
+
+    #[test]
+    fn nic_clock_samples_once_a_second_after_startup() {
+        let (a, _b) = link();
+        let mut group = NtcpConnectionGroup::new(nic_config(), NicWire(a, Arc::default())).unwrap();
+        group.enable_nic_timestamps().unwrap();
+        let start = group.last_tick;
+        thread_local! {
+            static NOW: Cell<u64> = const { Cell::new(0) };
+        }
+        group.clock = || NOW.get();
+        let late = 4 * UNITS_PER_SECOND + UNITS_PER_SECOND / 2;
+        for (elapsed, samples) in [
+            (UNITS_PER_SECOND - 1, 8),
+            (UNITS_PER_SECOND, 9),
+            // A late service takes one reading and starts a fresh interval.
+            (late, 10),
+            (late + UNITS_PER_SECOND - 1, 10),
+            (late + UNITS_PER_SECOND, 11),
+        ] {
+            NOW.set(start + elapsed);
+            let _ = group.service().unwrap();
+            // NicWire's clock runs in real time, so count even a repeated device tick.
+            let nic = group.nic.as_ref().unwrap();
+            let readings = nic.calibration.len() as u64 + nic.rejected_samples;
+            assert_eq!(readings, samples, "{elapsed} ns");
+        }
     }
 
     #[test]

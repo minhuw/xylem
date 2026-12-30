@@ -539,8 +539,9 @@ NIC clock was converted to xylem's clock:
 ```
 
 - `ns_per_tick`, `residual_rms_ns`, `inliers`, `outliers`: the last fit, over
-  the last 32 paired clock readings (about 3 s). `residual_rms_ns` is the
-  typical error of a converted RX timestamp; null fields mean no fit existed.
+  a sliding window of 32 paired clock readings. At one reading per second,
+  a full window spans about 31 s. `residual_rms_ns` is the typical error of
+  a converted RX timestamp; null fields mean no fit existed.
 - `max_residual_ns`: the largest residual of any fit during the run.
 - `rejected_samples`: readings refused because a clock did not move forward.
 - `converted_rx_stamps`, `unconverted_rx_stamps`: receives whose RX hardware

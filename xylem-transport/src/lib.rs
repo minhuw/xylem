@@ -249,9 +249,10 @@ pub struct SendProgress {
 
 /// How a group converted NIC timestamps to the [`time_ns`] clock
 ///
-/// The group fits the NIC clock to `time_ns` from paired readings of both,
-/// taken about every 100 ms over a sliding window, and converts each RX
-/// hardware timestamp with the fit in effect when it was read.
+/// The group fits the NIC clock to `time_ns` over a sliding window of 32
+/// paired readings. It takes 8 readings 15 ms apart at startup, then about
+/// one per second. It converts each RX hardware timestamp with the fit in
+/// effect when it was read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClockCalibrationReport {
     /// Nanoseconds of `time_ns` per NIC clock tick, by the last fit

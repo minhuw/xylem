@@ -795,9 +795,10 @@ impl From<&xylem_core::threading::worker::NicRxDropsWindow> for NicRxDropsWindow
 /// How one worker thread converted its NIC's timestamps to the user-space
 /// clock (`nic_calibrated` latency breakdowns)
 ///
-/// The thread fits the NIC clock to the user-space clock from paired
-/// readings taken about every 100 ms over a sliding window of 32. The fit
-/// fields are null if no fit existed at the end of the run.
+/// The thread fits the NIC clock to the user-space clock over a sliding
+/// window of 32 paired readings. It takes 8 readings 15 ms apart at startup,
+/// then about one per second. The fit fields are null if no fit existed at
+/// the end of the run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NicClockCalibration {
     pub thread_id: usize,
