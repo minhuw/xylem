@@ -11,7 +11,7 @@ use ordered::{OrderedTotal, RANKS};
 use super::breakdown::{BreakdownStats, BreakdownSummary, LatencyBreakdown};
 use super::policy::SamplingPolicy;
 use super::requests::{RequestCounts, SendLagStats, SendLagSummary, LATE_SEND_THRESHOLD};
-use super::{AggregatedStats, ReceivedAt};
+use super::{AggregatedStats, ReceivedAt, MAX_SAFE_INTEGER};
 use hdrhistogram::Histogram;
 use sketches_ddsketch::{Config as DDSketchConfig, DDSketch};
 use std::cell::RefCell;
@@ -1133,6 +1133,8 @@ pub struct TupleStatsCollector {
     /// that exited with an error. Unusable clock samples invalidate the aggregate;
     /// collectors whose workers never ran remain neutral when merged.
     actual_load_loop: ActualLoadLoop,
+    /// Tightest clock bracket in ns and the bucket origin in Unix µs.
+    pub(super) measurement_epoch: Option<(u64, u64)>,
     /// Request counts per group
     request_counts: FastHashMap<usize, RequestCounts>,
     /// Send lags of open-loop requests per group
@@ -1192,6 +1194,7 @@ impl TupleStatsCollector {
             first_record_ns: None,
             measurement_end_ns: None,
             actual_load_loop: ActualLoadLoop::Empty,
+            measurement_epoch: None,
             request_counts: FastHashMap::default(),
             send_lags: FastHashMap::default(),
             error_latencies: FastHashMap::default(),
@@ -2507,6 +2510,10 @@ impl TupleStatsCollector {
             actual_load_loop: collectors
                 .iter()
                 .fold(ActualLoadLoop::Empty, |combined, c| combined.merge(c.actual_load_loop)),
+            measurement_epoch: collectors
+                .iter()
+                .filter_map(|c| c.measurement_epoch)
+                .min_by_key(|&(bracket_ns, _)| bracket_ns),
             request_counts: FastHashMap::default(),
             send_lags: FastHashMap::default(),
             error_latencies: FastHashMap::default(),
@@ -2664,7 +2671,6 @@ impl TupleStatsCollector {
     /// invalidates this interval and every merged interval containing it.
     /// Collectors with no recorded interval remain neutral when merged.
     pub fn record_actual_load_loop_samples(&mut self, start_us: Option<u64>, end_us: Option<u64>) {
-        const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
         let sample = match (start_us, end_us) {
             (Some(start), Some(end)) if start <= end && end <= MAX_SAFE_INTEGER => {
                 ActualLoadLoop::Valid(start, end)
@@ -2684,6 +2690,12 @@ impl TupleStatsCollector {
             ActualLoadLoop::Valid(start, end) => Some((start, end)),
             ActualLoadLoop::Empty | ActualLoadLoop::Invalid => None,
         }
+    }
+
+    /// Shared time-bucket origin in Unix microseconds, given valid worker clocks.
+    pub fn measurement_epoch_unix_us(&self) -> Option<u64> {
+        self.actual_load_loop_unix_us()?;
+        self.measurement_epoch.map(|(_, us)| us)
     }
 
     /// The measurement window in nanoseconds: from the first recorded event
@@ -4161,10 +4173,13 @@ mod tests {
 
         let mut a = TupleStatsCollector::default();
         a.record_actual_load_loop(200, 400);
+        a.record_measurement_anchor((200, a.experiment_start_ns() + 105_000), 100);
         let mut b = TupleStatsCollector::default();
         b.record_actual_load_loop(100, 300);
+        b.record_measurement_anchor((100, b.experiment_start_ns() + 2_000), 20);
         let merged = TupleStatsCollector::merge(vec![a, TupleStatsCollector::default(), b]);
         assert_eq!(merged.actual_load_loop_unix_us(), Some((100, 400)));
+        assert_eq!(merged.measurement_epoch_unix_us(), Some(98));
         assert_eq!(TupleStatsCollector::merge(vec![]).actual_load_loop_unix_us(), None);
 
         let mut first = TupleStatsCollector::default();
@@ -4173,6 +4188,7 @@ mod tests {
         record_samples(&mut second, Some(300), Some(400));
         let merged = TupleStatsCollector::merge(vec![first, second]);
         assert_eq!(merged.actual_load_loop_unix_us(), Some((100, 400)), "gaps are included");
+        assert_eq!(merged.measurement_epoch_unix_us(), None);
 
         let max_safe_integer = (1 << 53) - 1;
         let mut boundary = TupleStatsCollector::default();
@@ -4182,6 +4198,8 @@ mod tests {
 
     #[test]
     fn actual_load_loop_invalid_worker_poisons_merge_in_both_orders() {
+        use crate::stats::StatsRecorder;
+
         for (start, end) in [
             (Some(100), Some(90)),
             (None, Some(120)),
@@ -4195,6 +4213,7 @@ mod tests {
             {
                 let mut valid = TupleStatsCollector::default();
                 valid.record_actual_load_loop(110, 120);
+                valid.record_measurement_anchor((110, valid.experiment_start_ns()), 20);
                 let mut invalid = TupleStatsCollector::default();
                 invalid.record_actual_load_loop_samples(start, end);
                 assert_eq!(invalid.actual_load_loop_unix_us(), None, "{start:?} {end:?}");
@@ -4209,6 +4228,7 @@ mod tests {
                     vec![valid, invalid]
                 };
                 let merged = TupleStatsCollector::merge(workers);
+                assert_eq!(merged.measurement_epoch_unix_us(), None);
                 assert_eq!(
                     merged.actual_load_loop_unix_us(),
                     None,

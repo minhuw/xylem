@@ -27,6 +27,18 @@ pub use tuple_collector::{
     TimeSeriesPoint, TupleStatsCollector, MAX_PREALLOC_SAMPLES,
 };
 
+pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// Project a monotonic timestamp from a paired wall and monotonic clock sample.
+pub(crate) fn project_unix_us((wall_us, mono_ns): (u64, u64), at_ns: u64) -> Option<u64> {
+    let unix_us = if at_ns >= mono_ns {
+        wall_us.checked_add((at_ns - mono_ns) / 1_000)
+    } else {
+        wall_us.checked_sub((mono_ns - at_ns) / 1_000)
+    };
+    unix_us.filter(|&us| us <= MAX_SAFE_INTEGER)
+}
+
 /// When a response recorded some time after its receive was received; see
 /// [`StatsRecorder::record_response_at`]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +176,9 @@ pub trait StatsRecorder: Send {
 
     /// Record a worker load-loop interval in Unix microseconds, including missing samples.
     fn record_actual_load_loop_samples(&mut self, _start_us: Option<u64>, _end_us: Option<u64>) {}
+
+    /// Pair the loop start in Unix µs with its monotonic midpoint and bracket width in ns.
+    fn record_measurement_anchor(&mut self, _anchor: (u64, u64), _bracket_ns: u64) {}
 
     /// Do some of the work that recording will need soon, at `now_ns` (a
     /// `timing::time_ns` value); returns whether there was any. The worker
@@ -331,6 +346,12 @@ impl StatsRecorder for TupleStatsCollector {
 
     fn record_actual_load_loop_samples(&mut self, start_us: Option<u64>, end_us: Option<u64>) {
         TupleStatsCollector::record_actual_load_loop_samples(self, start_us, end_us);
+    }
+
+    fn record_measurement_anchor(&mut self, anchor: (u64, u64), bracket_ns: u64) {
+        self.measurement_epoch = project_unix_us(anchor, self.experiment_start_ns())
+            .filter(|&us| us != 0)
+            .map(|us| (bracket_ns, us));
     }
 
     fn prepare(&mut self, now_ns: u64) -> bool {

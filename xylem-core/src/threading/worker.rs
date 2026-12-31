@@ -12,7 +12,10 @@ use crate::connection::{
     QueueError, QueueResult, ReadBatch, SentRequest, TrafficGroupConfig, Unfinished,
 };
 use crate::request_dump::RequestDumper;
-use crate::stats::{ReceivedAt, StatsRecorder, TupleStatsCollector, UNSENT_WALK_CAP};
+use crate::stats::{
+    project_unix_us, ReceivedAt, StatsRecorder, TupleStatsCollector, MAX_SAFE_INTEGER,
+    UNSENT_WALK_CAP,
+};
 use crate::threading::failure::{
     FailedConnection, FailureSource, LostConnections, ParseFailureReport, WorkerFailure,
 };
@@ -302,8 +305,6 @@ struct ThreadSendLagTracker {
 }
 
 impl ThreadSendLagTracker {
-    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
-
     fn start(&mut self, measure_start_ns: u64, duration: Option<Duration>) {
         self.measure_start_ns = measure_start_ns;
         self.wall_anchor = None;
@@ -322,7 +323,7 @@ impl ThreadSendLagTracker {
     fn set_wall_anchor(&mut self, wall_anchor_raw: Option<(u64, u64)>, actual_end_us: Option<u64>) {
         self.wall_anchor = match (wall_anchor_raw, actual_end_us) {
             (Some((start_us, anchor_ns)), Some(end_us))
-                if start_us <= end_us && end_us <= Self::MAX_SAFE_INTEGER =>
+                if start_us <= end_us && end_us <= MAX_SAFE_INTEGER =>
             {
                 Some((start_us, anchor_ns))
             }
@@ -364,17 +365,7 @@ impl ThreadSendLagTracker {
         if self.count == 0 {
             return None;
         }
-        let max_at_unix_us = match (self.wall_anchor, self.max_at_ns) {
-            (Some((start_us, anchor_ns)), Some(at_ns)) => {
-                let unix_us = if at_ns >= anchor_ns {
-                    start_us.checked_add((at_ns - anchor_ns) / 1_000)
-                } else {
-                    start_us.checked_sub((anchor_ns - at_ns) / 1_000)
-                };
-                unix_us.filter(|&u| u <= Self::MAX_SAFE_INTEGER)
-            }
-            _ => None,
-        };
+        let max_at_unix_us = self.max_at_ns.and_then(|ns| project_unix_us(self.wall_anchor?, ns));
         let mut late_sends_per_sec = self.late_sends_per_sec.clone();
         if late_sends_per_sec.len() < self.measure_window_secs {
             late_sends_per_sec.resize(self.measure_window_secs, 0);
@@ -1180,6 +1171,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let actual_end_us = wall_clock_us();
         self.stats.record_actual_load_loop_samples(actual_start_us, actual_end_us);
         self.send_lag.set_wall_anchor(wall_anchor_raw, actual_end_us);
+        if let (Some(anchor), Some(width_ns)) = (self.send_lag.wall_anchor, t1.checked_sub(t0)) {
+            self.stats.record_measurement_anchor(anchor, width_ns);
+        }
         loop_result?;
         #[cfg(target_os = "linux")]
         {
@@ -6334,20 +6328,28 @@ mod tests {
 
     #[test]
     fn actual_load_loop_starts_after_the_shared_wait() {
+        let _clock = timing::test_clock::TestClock::start();
         let factory = FakeFactory::default();
         let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
         worker.config.duration = Duration::ZERO;
         let start = timing::time_ns() + 1_000_000;
         let mut samples = [Some(100), Some(200)].into_iter();
+        let mut first_sample_ns = None;
         worker
             .run_at_with_clock(start, None, || {
-                assert!(timing::time_ns() >= start, "the shared wait completed");
+                // TestClock advances one tick per read, placing this read at the midpoint.
+                let now = timing::time_ns();
+                assert!(now >= start, "the shared wait completed");
+                first_sample_ns.get_or_insert(now);
                 assert!(factory.0.lock().unwrap().sent.is_empty());
                 samples.next().expect("the wall clock is sampled exactly twice")
             })
             .unwrap();
         assert!(samples.next().is_none());
         assert_eq!(worker.stats.actual_load_loop_unix_us(), Some((100, 200)));
+        let offset_us = (first_sample_ns.unwrap() - start) / 1_000;
+        assert!(offset_us > 0);
+        assert_eq!(worker.stats.measurement_epoch_unix_us(), Some(100 - offset_us));
     }
 
     #[test]

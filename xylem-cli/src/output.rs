@@ -859,6 +859,10 @@ pub struct ExperimentMetadata {
     /// Latest actual worker load-loop end, before drain, as Unix microseconds on this host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_load_loop_end_unix_us: Option<u64>,
+    /// Shared bucket origin (`records[].time_secs == 0`) in client Unix microseconds,
+    /// projected from the tightest paired wall and monotonic clock sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_epoch_unix_us: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
     /// The worker threads' busy-poll budget (`experiment.busy_poll_us`);
@@ -1356,6 +1360,7 @@ impl DetailedExperimentResults {
                 measured_duration_secs: measured.as_secs_f64(),
                 actual_load_loop_start_unix_us: tuple_stats.actual_load_loop_unix_us().map(|v| v.0),
                 actual_load_loop_end_unix_us: tuple_stats.actual_load_loop_unix_us().map(|v| v.1),
+                measurement_epoch_unix_us: tuple_stats.measurement_epoch_unix_us(),
                 seed,
                 // `run_experiment` records the profile's
                 busy_poll_us: None,

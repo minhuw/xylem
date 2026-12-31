@@ -417,10 +417,11 @@ fn summary_values(json_text: &str) -> Vec<String> {
 }
 
 /// JSON fields whose values are measured.
-const MEASURED_KEYS: [&str; 38] = [
+const MEASURED_KEYS: [&str; 39] = [
     "measured_duration_secs",
     "actual_load_loop_start_unix_us",
     "actual_load_loop_end_unix_us",
+    "measurement_epoch_unix_us",
     "percentile_sample_count",
     "total_requests",
     "min_us",
@@ -717,6 +718,16 @@ fn unix_time_us() -> Option<u64> {
     SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_micros().try_into().ok()
 }
 
+fn assert_measurement_epoch(experiment: &serde_json::Value, start: u64) {
+    let epoch = experiment["measurement_epoch_unix_us"]
+        .as_u64()
+        .expect("measurement epoch must be Unix microseconds");
+    assert!(
+        epoch > 0 && epoch <= start,
+        "measurement epoch: {epoch}, load-loop start: {start}"
+    );
+}
+
 fn assert_json_results(
     path: &Path,
     target: &str,
@@ -768,6 +779,7 @@ fn assert_json_results(
         (Some(start), Some(end)) => {
             let start = start.as_u64().expect("load-loop start must be Unix microseconds");
             let end = end.as_u64().expect("load-loop end must be Unix microseconds");
+            assert_measurement_epoch(experiment, start);
             assert!(
                 start > 0 && start <= end && end < (1_u64 << 53),
                 "load-loop interval: {start}..{end}"
@@ -780,7 +792,7 @@ fn assert_json_results(
             }
             expected = expected.replace(
                 "    \"measured_duration_secs\": #,\n",
-                "    \"measured_duration_secs\": #,\n    \"actual_load_loop_start_unix_us\": #,\n    \"actual_load_loop_end_unix_us\": #,\n",
+                "    \"measured_duration_secs\": #,\n    \"actual_load_loop_start_unix_us\": #,\n    \"actual_load_loop_end_unix_us\": #,\n    \"measurement_epoch_unix_us\": #,\n",
             );
         }
         (None, None) => {} // Wall-clock samples may be unavailable.
@@ -1235,6 +1247,9 @@ fn open_loop_json_exports_per_worker_send_lag() {
         .and_then(|v| v.as_u64());
     let load_loop_end =
         json["experiment"].get("actual_load_loop_end_unix_us").and_then(|v| v.as_u64());
+    if let Some(start) = load_loop_start {
+        assert_measurement_epoch(&json["experiment"], start);
+    }
 
     let threads = json["worker_threads"].as_array().expect("worker_threads array");
     assert_eq!(threads.len(), 2, "{threads:?}");
