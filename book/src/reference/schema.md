@@ -568,20 +568,25 @@ to the actual offered rate.
   the lower growth bound exceeds the limit. From 5 seconds it also checks
   for a tentative hold when the upper bound falls below the limit.
 - Xylem halves the rate if it starts too high or doubles it as needed to
-  bracket the limit, then bisects at the arithmetic midpoint until
-  `(high - low) / low <= 0.03`.
-- Xylem rechecks `high` twice (`role = "confirm"`, `share = null`), once
-  before `low` and once after the first half-load. Both must show overload.
-  Each recheck looks at 15, 30 and 60 seconds as needed.
-- At `low` (`role = "confirm"`, `share = 1.0`), Xylem measures for the full
-  60 seconds unless it detects overload. Holding requires a live upper bound
-  below the growth limit and a finished `good` outcome.
-- If `low` overloads, stays undecided or must be skipped, Xylem proposes a
-  lower rate. If `high` exceeds that rate by more than 3%, Xylem runs a
-  short `search` probe at the proposed rate and bisects as needed before
-  repeating the full confirmation, including both upper checks.
+  bracket the limit, then bisects at the arithmetic midpoint. Tentative
+  probe results guide these steps.
+- Before testing the proposed limit, Xylem rechecks the upper rate
+  (`role = "confirm"`, `share = null`) at 15, 30 and 60 seconds as needed.
+  A hold on recheck leaves any earlier valid overload on record.
+- At the proposed limit (`role = "confirm"`, `share = 1.0`), Xylem measures
+  for the full 60 seconds unless it detects overload. Holding requires a live
+  upper bound below the growth limit and a finished `good` outcome.
+- If the proposed limit overloads or stays undecided, Xylem multiplies
+  the rate by 0.97 and runs a short `search` probe. It repeats this step
+  until a probe holds, then bisects as needed.
 
-The curve includes 10%, 30%, 50%, 70%, 80%, 90%, 95% and 100% of `low`.
+Across all recorded loads, `low` is the highest rate to hold for the full
+60 seconds at `share = 1.0`. `high` is the nearest rate strictly above `low`
+with a valid overload. Search ends as soon as `(high - low) / low <= 0.03`.
+Xylem never rechecks `high` or reopens the search during the curve.
+
+The full hold supplies the 100% point. Xylem starts the curve at 50% of
+`low`, then measures 10%, 30%, 70%, 80%, 90% and 95% in seed-dependent order.
 When neighbouring p99s differ by a factor greater than 1.5, Xylem adds
 midpoints between their rates, largest ratio first, up to 14 distinct
 rates. With `check_carryover = true`, it repeats 50% just after 10% and
@@ -612,13 +617,13 @@ full retries and loads with fewer than four blocks.
 Each load keeps its usual outcome. `next` explains how Xylem used it and
 the live checks. A timed-out request stops the search with status 3 even
 if another check determined the outcome. A finished `over` or `failed`
-rules out the rate, including a failure for `write-blocked sends`. If live
+counts as overload, including a failure for `write-blocked sends`. If live
 growth showed overload but the finished outcome is `good` or `undecided`
 without a cap-blocked send, the search stops with status 3.
 
-An `invalid` load never raises the lower bound. For `window too short` or
-`backlog not measured`, a live overload or a cap-blocked send still rules
-out the rate. Without that evidence, Xylem can retry a shortened load once
+An `invalid` load cannot establish either bound. For `window too short` or
+`backlog not measured`, a live overload or a cap-blocked send can still
+steer the search. Without that evidence, Xylem can retry a shortened load once
 at the same rate, role and share. The retry takes its only live look at
 30 seconds for `curve` and `repeat` or 60 seconds for `search` and `confirm`.
 If the retry would exceed `max_duration` or a full window still
@@ -628,13 +633,12 @@ Other invalid outcomes also stop the search with status 3. These include
 `client idle time` and `client idle time not measured`. A fixed `rates`
 list continues after an invalid load.
 
-If either upper check or any load at `share = 1.0` is `invalid`,
-`limit_confirmed` stays false even if Xylem later finds a `limit`. A
-cap-blocked send with a `good` or `undecided` outcome also rules out
-confirmation. Below `share = 1.0`, any live overload, cap-blocked send or
-`over` or `failed` outcome does so, including at the first half-load and
-its repeats. Xylem excludes invalid loads from curve interpolation and
-from the comparison of half-load intervals.
+If any `confirm` load is `invalid`, `limit_confirmed` stays false even if
+Xylem later finds a `limit`. A cap-blocked send with a `good` or
+`undecided` outcome also rules out confirmation. Below `share = 1.0`,
+any live overload, cap-blocked send or `over` or `failed` outcome does so,
+including at the first half-load and its repeats. Xylem excludes invalid
+loads from curve interpolation and from the comparison of half-load intervals.
 
 `scan.loads_affect_each_other` is `null` when `check_carryover` is off.
 When enabled, Xylem compares p99 intervals at `share = 0.5` using a fixed
@@ -648,7 +652,9 @@ With `search_from`, the index always includes `scan.limit_bracket`. When
 `scan.limit_confirmed` is true, this object gives the final rates `low` and
 `high` in requests per second and their `relative_gap`, `(high - low) / low`.
 `low` equals `scan.limit`. Confirmation requires `0 < low < high` and
-`(high - low) / low <= 0.03`.
+`(high - low) / low <= 0.03`. `scan.limit_bracket.mixed_rates` lists rates
+in `[low, high]` with both a valid `good` hold (even a shorter one) and a
+valid overload, in ascending order. The array is `[]` if none qualify.
 
 For all other `search_from` results, `scan.limit_confirmed` is false and
 `scan.limit_bracket` is JSON `null`. This includes a pending retry and any

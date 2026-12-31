@@ -285,40 +285,38 @@ closed-loop run with the same workload, target and connections. Here Xylem
 tries 90% of that rate (9000), then 102% (10200) if the first rate holds.
 Without a hint it starts at `search_from`, which is required either way.
 Xylem halves the rate if it starts too high or doubles it as needed to find
-an upper bound. It then tries the arithmetic midpoint of the bounds until
-the upper rate is within 3% of the lower one.
+an upper bound. It then tries the arithmetic midpoint of the bounds.
+Tentative probe results guide the search. A cap-blocked send on an invalid
+short probe cannot by itself establish the upper bound.
 
 The first load gets the full five-second warm-up. Later search probes get
 two seconds and other loads get three. Each search probe measures for up
-to 15 seconds or 60 seconds on a full retry. To confirm the bracket,
-Xylem checks the upper rate, the proposed limit, half that limit and the
-same upper rate again. Both upper checks must show overload. Each starts
-checking at 15 seconds and can continue to 30 and 60 seconds.
+to 15 seconds or 60 seconds on a full retry. Before testing the proposed
+limit, Xylem rechecks the upper rate at 15, 30 and 60 seconds as needed.
+Even if it holds, the earlier valid overload still counts.
 
 Xylem measures the proposed limit for all 60 seconds unless it detects
 overload. The rate holds only if the live upper bound for
 [backlog growth](../thresholds.md#run-outcome) is below `max_backlog_growth`
 and the finished outcome is `good`.
 
-If either upper check holds, that rate becomes the lower bound. Xylem drops
-the old upper bound and resumes the search in 10% steps upwards. If an upper
-check stays undecided at the cap, Xylem tries 3% higher. Overload there makes
-the higher rate the new upper bound.
+If the proposed limit overloads or remains undecided after 60 seconds,
+Xylem steps down by 3% and runs a short `search` probe. It keeps stepping
+down until a probe holds, then bisects as needed.
 
-Overload at the proposed limit makes it the new upper bound. After overload
-or an undecided result at the cap, Xylem proposes a rate 3% lower. It skips
-previously overloaded rates in further 3% steps, including rates marked
-`over` or `failed` before a restart.
+The limit is the highest rate that held for a full 60-second confirmation
+(`share = 1.0`). Search ends as soon as the nearest valid overload above
+that limit is within 3%, even if recorded earlier.
 
-If the upper bound exceeds the proposal by more than 3%, Xylem runs a short
-`search` probe at the proposed rate and bisects as needed. Only a hold sets
-a new lower bound. When the bracket changes, Xylem discards old curve points
-and half-load comparisons and repeats confirmation, including both upper checks.
+For a confirmed bracket, `scan.limit_bracket.mixed_rates` lists rates
+between the bounds, inclusive, with both a valid `good` hold of any length
+and a valid overload. The array is sorted in ascending order and is `[]`
+if none qualify.
 
 ### Read the curve
 
-The proposed limit and the first half-load supply the 100% and 50% points.
-Xylem measures 10%, 30%, 70%, 80%, 90% and 95% in seed-dependent order.
+The full confirmation supplies the 100% point. Xylem starts the curve at
+50%, then measures 10%, 30%, 70%, 80%, 90% and 95% in seed-dependent order.
 Where neighbouring p99s differ by more than a factor of 1.5 it adds
 midpoints, steepest first, up to 14 distinct rates.
 
