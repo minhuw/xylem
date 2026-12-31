@@ -147,6 +147,12 @@ const LOGGED_OLDEST: usize = 8;
 /// that falls due while a thread sends many of them waits for this much
 const DRIVEN_PIECE_BYTES: usize = 32 * 1024;
 
+// A 64 KiB read can carry hundreds of replies. In archive 902a0784 #12,
+// 7 of the 8 worst lag peaks aligned with 339–505 µs drive gaps. All work
+// except empty polls (including TX) averaged 2.49 µs per completion. At
+// that conservative proxy, 16 take ~40 µs of the 100 µs late threshold.
+const REPLIES_BETWEEN_SENDS: usize = 16;
+
 /// Where a worker that preloads (see [`Protocol::preload_pending`]) waits
 /// until it may measure
 enum PreloadBarrier {
@@ -1139,7 +1145,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             let now_ns = timing::time_ns();
 
             let poll_timeout = self.poll_timeout(now_ns, end_ns);
-            if let Err(error) = self.process_responses(poll_timeout) {
+            if let Err(error) = self.poll_responses(poll_timeout, !self.closed_loop) {
                 break Err(error);
             }
             if !self.ready_ids.is_empty() {
@@ -2209,10 +2215,15 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// Then sends the next piece of the driven bytes that protocols hold back
     /// (see [`Self::send_pieces`]); while there are any, it does not wait.
     fn process_responses(&mut self, timeout: Duration) -> Result<()> {
-        self.process_ready(timeout).inspect_err(|_| self.cancel_deferred_picks())
+        self.poll_responses(timeout, false)
     }
 
-    fn process_ready(&mut self, timeout: Duration) -> Result<()> {
+    fn poll_responses(&mut self, timeout: Duration, interleave: bool) -> Result<()> {
+        self.process_ready(timeout, interleave)
+            .inspect_err(|_| self.cancel_deferred_picks())
+    }
+
+    fn process_ready(&mut self, timeout: Duration, interleave: bool) -> Result<()> {
         let timeout = if self.pool.has_owing() {
             Duration::ZERO
         } else {
@@ -2243,7 +2254,15 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let mut driven_sends = false;
         let pass_ns = self.closed_loop.then_some(now_ns);
         let mut saw_live = false;
-        for index in 0..self.ready_ids.len() {
+        let limit = if interleave {
+            REPLIES_BETWEEN_SENDS
+        } else {
+            usize::MAX
+        };
+        'ready: for index in 0..self.ready_ids.len() {
+            if interleave && index > 0 {
+                self.send_due(&mut driven_sends)?;
+            }
             let connection_id = self.ready_ids[index];
             let state = match self.pool.polled_state(connection_id, snapshot) {
                 Some(s) => s,
@@ -2306,69 +2325,44 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 continue;
             }
 
-            let protocol = self.protocols.at_mut(protocol_slot);
-            let preloading = self.pool.is_preloading();
-            let outcome = self.pool.recv_responses_with_buffer(
-                connection_id,
-                ready_at.as_ref(),
-                accepts_unsolicited,
-                &mut self.responses,
-                |data| {
-                    let parsed = protocol.parse_response(connection_id, data);
-                    if preloading {
-                        reject_preload_error(parsed, group_id, connection_id, protocol.name())
-                    } else {
-                        Ok(parsed?)
+            self.responses.start_read(limit);
+            loop {
+                if !self.receive_batch(
+                    connection_id,
+                    group_id,
+                    protocol_slot,
+                    ready_at.as_ref(),
+                    accepts_unsolicited,
+                    steady,
+                )? {
+                    continue 'ready;
+                }
+                let late = self.pool.take_late_responses(connection_id);
+                if late > 0 {
+                    self.stats.record_late_responses(group_id, connection_id, late);
+                }
+
+                // What the parsed data made the protocol send or unblock
+                match self.drain_outbox(connection_id, group_id, 0) {
+                    Ok(sent) => driven_sends |= sent,
+                    Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
+                        self.close_failed(connection_id, group_id, e)?;
+                        continue 'ready;
                     }
-                },
-            );
-            let done = accepts_unsolicited && protocol.is_done();
-            match outcome {
-                Ok(()) => (),
-                // A receiver that took its quota expects its peer to stop;
-                // an abort of the client's own stack still fails the run
-                Err(crate::Error::Closed(Closer::Peer, _)) if done => {
-                    let _ = self.pool.close(connection_id);
-                    continue;
+                    Err(e) => return Err(e),
                 }
-                Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
-                    self.close_failed(connection_id, group_id, e)?;
-                    continue;
-                }
-                Err(e) => {
-                    let parse_failure = self.pool.take_parse_failure(connection_id);
-                    let source = match &parse_failure {
-                        Some(failure) => {
-                            self.log_parse_failure(connection_id, group_id, failure, &e);
-                            FailureSource::Parse
-                        }
-                        None => FailureSource::of(&e),
-                    };
-                    self.fail_at(connection_id, group_id, source, parse_failure.as_deref());
-                    return Err(self.setup_failure(connection_id, group_id, &e).unwrap_or(e));
-                }
-            }
 
-            self.record_responses(connection_id, group_id);
-            if steady {
-                if !self.responses.is_empty() {
-                    self.pool.rearm_completed(connection_id);
+                if !self.responses.has_more() {
+                    break;
                 }
-                continue;
-            }
-            let late = self.pool.take_late_responses(connection_id);
-            if late > 0 {
-                self.stats.record_late_responses(group_id, connection_id, late);
-            }
-
-            // What the parsed data made the protocol send or unblock
-            match self.drain_outbox(connection_id, group_id, 0) {
-                Ok(sent) => driven_sends |= sent,
-                Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
-                    self.close_failed(connection_id, group_id, e)?;
-                    continue;
+                // The batch may have freed a full pipeline. Keep this socket's
+                // read and RX timestamp ranges until its last batch is done.
+                self.pool
+                    .try_schedule_connection(connection_id, self.protocols.at(protocol_slot));
+                self.send_due(&mut driven_sends)?;
+                if self.pool.polled_state(connection_id, snapshot).is_none() {
+                    continue 'ready;
                 }
-                Err(e) => return Err(e),
             }
 
             // If the connection reached `max_requests_per_connection` and has
@@ -2409,6 +2403,94 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.finish_driven_writes(driven_sends)?;
         self.expire_connects(timing::time_ns())?;
 
+        Ok(())
+    }
+
+    /// Receive and record one batch. A closed socket or a steady connection
+    /// handled here needs no further work in this poll.
+    fn receive_batch(
+        &mut self,
+        connection_id: usize,
+        group_id: usize,
+        protocol_slot: usize,
+        ready_at: Option<&xylem_transport::Timestamp>,
+        accepts_unsolicited: bool,
+        steady: bool,
+    ) -> Result<bool> {
+        let protocol = self.protocols.at_mut(protocol_slot);
+        let preloading = self.pool.is_preloading();
+        let outcome = self.pool.recv_responses_with_buffer(
+            connection_id,
+            ready_at,
+            accepts_unsolicited,
+            &mut self.responses,
+            |data| {
+                let parsed = protocol.parse_response(connection_id, data);
+                if preloading {
+                    reject_preload_error(parsed, group_id, connection_id, protocol.name())
+                } else {
+                    Ok(parsed?)
+                }
+            },
+        );
+        let done = accepts_unsolicited && protocol.is_done();
+        match outcome {
+            Ok(()) => (),
+            // A receiver that took its quota expects its peer to stop;
+            // an abort of the client's own stack still fails the run
+            Err(crate::Error::Closed(Closer::Peer, _)) if done => {
+                let _ = self.pool.close(connection_id);
+                return Ok(false);
+            }
+            Err(e @ (crate::Error::Connection(_) | crate::Error::Closed(..))) => {
+                self.close_failed(connection_id, group_id, e)?;
+                return Ok(false);
+            }
+            Err(e) => {
+                let parse_failure = self.pool.take_parse_failure(connection_id);
+                let source = match &parse_failure {
+                    Some(failure) => {
+                        self.log_parse_failure(connection_id, group_id, failure, &e);
+                        FailureSource::Parse
+                    }
+                    None => FailureSource::of(&e),
+                };
+                self.fail_at(connection_id, group_id, source, parse_failure.as_deref());
+                return Err(self.setup_failure(connection_id, group_id, &e).unwrap_or(e));
+            }
+        }
+
+        self.record_responses(connection_id, group_id);
+        if steady {
+            if !self.responses.is_empty() {
+                self.pool.rearm_completed(connection_id);
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Only the measured open-loop pass interleaves sends. Finish the poll's
+    /// writes first: their picks and one-way completions share the send round's
+    /// bookkeeping, and can put a connection back on the schedule.
+    fn send_due(&mut self, driven_sends: &mut bool) -> Result<()> {
+        if *driven_sends
+            || !self.deferred_picks.is_empty()
+            || !self.completed_one_way.is_empty()
+            || self.pool.has_sent_events()
+        {
+            self.finish_driven_writes(std::mem::take(driven_sends))?;
+        }
+        // An immediate heap entry is setup or closed-loop work. Leave it
+        // in its normal send phase, ahead of any scheduled arrivals.
+        let Some(next_ns) = self.pool.peek_next_ready_time() else {
+            return Ok(());
+        };
+        let now_ns = timing::time_ns();
+        let end_ns = self.scan_end_ns.min(self.next_bucket);
+        if next_ns <= now_ns && now_ns < end_ns && !self.aborted() {
+            self.send_requests_before(now_ns, end_ns)?;
+        }
         Ok(())
     }
 
@@ -3788,6 +3870,8 @@ mod tests {
         steady: bool,
         unexpected_warmup: Option<u64>,
         verified: Option<u64>,
+        /// Observe the wire and advance simulated time as each reply is parsed.
+        on_reply: Option<Box<dyn FnMut(u64) + Send>>,
         /// Requests with a lower ID are warmup requests.
         warmup: u64,
         /// Requests with a lower ID are setup requests, sent one at a time:
@@ -3873,6 +3957,9 @@ mod tests {
                 return Ok(Parsed::Incomplete);
             }
             let id = u64::from_le_bytes(data[..8].try_into().unwrap());
+            if let Some(on_reply) = &mut self.on_reply {
+                on_reply(id);
+            }
             if id < self.setup {
                 self.setup_pending = false;
             }
@@ -6569,6 +6656,79 @@ mod tests {
         assert!(matches!(error, crate::Error::Io(ref e) if e.to_string() == "send failed"));
         let (start, end) = worker.into_stats().actual_load_loop_unix_us().unwrap();
         assert!(before <= start && start <= end && end <= after);
+    }
+
+    #[test]
+    fn a_full_pipeline_sends_between_batches_of_the_same_read() {
+        let factory = FakeFactory::default();
+        let _clock = timing::test_clock::TestClock::start();
+        let mut worker =
+            fake_worker(&factory, 33, Box::new(UniformPolicyScheduler::fixed_rate(1000.0)));
+        let start = timing::time_ns();
+        worker.anchor_schedules(start);
+        for n in 0..33 {
+            timing::busy_wait_until(start + n * 1_000_000);
+            assert_eq!(worker.send_requests().unwrap(), 1);
+        }
+        // One read, in reverse request order. The next arrival becomes due
+        // during each set of 16 replies, including the one that frees the cap.
+        let io = Arc::clone(&factory.0);
+        {
+            let mut io = io.lock().unwrap();
+            io.live_timestamps = true;
+            io.responses
+                .push_back(Ok((0..33u64).rev().flat_map(u64::to_le_bytes).collect()));
+        }
+        let mut parsed = 0u64;
+        worker.protocol_mut(0).unwrap().on_reply = Some(Box::new(move |id| {
+            assert_eq!(id, 32 - parsed);
+            assert_eq!(io.lock().unwrap().sent.len() as u64, 33 + parsed / 16);
+            parsed += 1;
+            timing::test_clock::advance(Duration::from_micros(65));
+        }));
+        worker.poll_responses(Duration::ZERO, true).unwrap();
+
+        let io = factory.0.lock().unwrap();
+        assert_eq!(io.poll_times.len(), 1);
+        assert_eq!(io.sent.concat(), (0..35u64).flat_map(u64::to_le_bytes).collect::<Vec<_>>());
+        assert_eq!(worker.pool.get_state(0).unwrap().pending_count(), 2);
+        let stats = global(&worker);
+        assert_eq!(stats.latency_sample_count, 33);
+        assert_eq!(stats.min_latency, stats.max_latency, "one poll sample for every reply");
+    }
+
+    #[test]
+    fn group_dispatch_sends_before_the_next_ready_connection() {
+        use crate::scheduler::FixedRatePolicy;
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        let mut worker = group_worker(&factory, 2, 1, Box::new(FixedRatePolicy::new(1000.0)));
+        worker.config.duration = Duration::from_micros(2750);
+        let io = Arc::clone(&factory.0);
+        {
+            let mut io = io.lock().unwrap();
+            io.response_ids = vec![1, 0];
+            io.responses.extend([1u64, 0, 2].map(|id| Ok(id.to_le_bytes().to_vec())));
+            io.response_connection_id = 1;
+        }
+        // Start with two arrivals due. While parsing the first ready ID
+        // the third falls due. The second ID takes us past the window end.
+        worker.protocol_mut(0).unwrap().on_reply = Some(Box::new(move |id| {
+            if id == 0 {
+                assert_eq!(io.lock().unwrap().sent_on, [0, 1, 1]);
+            }
+            timing::test_clock::advance(Duration::from_millis(1));
+        }));
+        let start = timing::time_ns();
+        timing::test_clock::advance(Duration::from_micros(1500));
+        worker.run_at(start).unwrap();
+
+        let io = factory.0.lock().unwrap();
+        assert_eq!(io.sent_on, [0, 1, 1]);
+        assert_eq!(io.sent.concat(), (0..3u64).flat_map(u64::to_le_bytes).collect::<Vec<_>>());
+        assert!(io.responses.is_empty());
+        let counts = worker.stats.request_counts_global();
+        assert_eq!((counts.sent, counts.completed, counts.unsent), (3, 3, 0));
     }
 
     #[test]

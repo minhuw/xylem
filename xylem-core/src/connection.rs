@@ -237,21 +237,40 @@ impl ReadTime {
 }
 
 /// A read usually finishes one response. Extra coalesced completions reuse
-/// the worker's overflow storage. Neither feedback nor reporting can see a
-/// partial batch after a trailing parse error.
+/// the worker's overflow storage. A parse error discards the current batch
+/// before feedback or reporting.
 pub(crate) struct ReadBatch<Id> {
     first: Option<Completion<Id>>,
     extra: Vec<Completion<Id>>,
+    limit: usize,
+    offset: usize,
+    /// Resume at `offset` with the original length, stamp for per-byte
+    /// lookups and post-write sample. No other read can intervene.
+    resume: Option<(usize, Timestamp, ReadTime)>,
 }
 
 impl<Id> ReadBatch<Id> {
     pub fn new() -> Self {
-        Self { first: None, extra: Vec::new() }
+        Self {
+            first: None,
+            extra: Vec::new(),
+            limit: usize::MAX,
+            offset: 0,
+            resume: None,
+        }
+    }
+    pub fn start_read(&mut self, limit: usize) {
+        self.limit = limit;
+        self.offset = 0;
+        self.resume = None;
+    }
+    pub fn has_more(&self) -> bool {
+        self.resume.is_some()
     }
     pub fn is_empty(&self) -> bool {
         self.first.is_none()
     }
-    fn clear(&mut self) {
+    fn clear_completions(&mut self) {
         self.first = None;
         self.extra.clear();
     }
@@ -1842,7 +1861,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         &mut self.recv_buffer[self.recv_len..needed]
     }
 
-    /// Process `len` bytes the transport read into `recv_spare()`
+    /// Process the next batch of responses in the receive buffer.
     ///
     /// Appends a [`Completion`] for each completed response; its error kind
     /// is set for an error reply. Bytes the parser absorbs count toward the
@@ -1865,13 +1884,19 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         if len == 0 {
             return Ok(());
         }
-
+        let mut remaining = responses.limit;
+        let mut cursor = std::mem::take(&mut responses.offset);
+        if cursor == 0 {
+            self.recv_len += len;
+            self.bytes.received += len as u64;
+        }
         // A read can finish a near-limit frame and contain subsequent frames.
         // Limit individual frames, not the sum of buffered and newly read bytes.
-        self.recv_len += len;
-        self.bytes.received += len as u64;
-        let mut cursor = 0;
         while cursor < self.recv_len {
+            if remaining == 0 {
+                responses.offset = cursor;
+                return Ok(());
+            }
             let available = self.recv_len - cursor;
             let parsed = match process_fn(&self.recv_buffer[cursor..self.recv_len]) {
                 Ok(parsed) => parsed,
@@ -1902,6 +1927,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             let Parsed::Complete { id: req_id, error, miss, .. } = parsed else {
                 continue;
             };
+            remaining -= 1;
             let error = error
                 .map(|error| self.error_replies.report(self.group_id, self.connection_id, &error))
                 .transpose()?;
@@ -3420,8 +3446,9 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         Ok(responses.into_vec())
     }
 
-    /// Receives one read's completions, reusing the previous read's storage.
-    /// A failed read drops the entire batch before any policy feedback.
+    /// Receive the next batch, reusing the previous batch's storage.
+    /// Finish this read before receiving on another socket. The transport's
+    /// per-byte timestamps describe only the most recent read.
     pub(crate) fn recv_responses_with_buffer<F>(
         &mut self,
         connection_id: usize,
@@ -3433,26 +3460,29 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     where
         F: for<'a> FnMut(&'a [u8]) -> Result<Parsed<'a, ReqId>>,
     {
-        responses.clear();
+        responses.clear_completions();
         let state = self
             .connection_states
             .get_mut(&connection_id)
             .ok_or_else(|| crate::Error::Connection("Connection state not found".to_string()))?;
 
-        // The transport reads straight into the state's buffer, after any
-        // partial frame left by earlier reads.
-        let outcome = self.group.recv_at(connection_id, state.recv_spare(), ready_at)?;
-        let (len, timestamp) = match outcome {
-            RecvOutcome::Data { len, timestamp } => (len, timestamp),
-            RecvOutcome::WouldBlock => return Ok(()),
-            RecvOutcome::Eof => {
-                return Err(crate::Error::Closed(
-                    Closer::Peer,
-                    "Connection closed by peer".to_string(),
-                ))
-            }
+        let (len, timestamp, mut read_time) = if let Some(resume) = responses.resume.take() {
+            resume
+        } else {
+            // Read straight into the spare tail after any partial frame.
+            let outcome = self.group.recv_at(connection_id, state.recv_spare(), ready_at)?;
+            let (len, timestamp) = match outcome {
+                RecvOutcome::Data { len, timestamp } => (len, timestamp),
+                RecvOutcome::WouldBlock => return Ok(()),
+                RecvOutcome::Eof => {
+                    return Err(crate::Error::Closed(
+                        Closer::Peer,
+                        "Connection closed by peer".to_string(),
+                    ))
+                }
+            };
+            (len, timestamp, ReadTime::new(timestamp))
         };
-        let mut read_time = ReadTime::new(timestamp);
         let parsed = if self.datagram {
             state.process_datagram(len, &mut read_time, accepts_unsolicited, responses, process_fn)
         } else {
@@ -3466,12 +3496,15 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             )
         };
         if let Err(error) = parsed {
-            responses.clear();
+            responses.clear_completions();
             return Err(error);
         }
         state.release_cap_waiting_for_replies(&mut self.dispatchers, || {
             read_time.after_write.unwrap_or(timestamp).clock_ns()
         });
+        if responses.offset != 0 {
+            responses.resume = Some((len, timestamp, read_time));
+        }
         let timeout_ns = self.tx_timestamp_timeout_ns;
         for (seq, received_ns) in state.newly_deferred.drain(..) {
             let deadline_ns = received_ns.saturating_add(timeout_ns);
