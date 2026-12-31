@@ -70,11 +70,6 @@ pub struct ProfileConfig {
 pub struct ScanConfig {
     pub rates: Option<Vec<f64>>,
     pub search_from: Option<f64>,
-    /// Estimated peak aggregate rate in requests per second for the search
-    pub peak_hint: Option<f64>,
-    /// Check for carryover between loads during the search
-    #[serde(default)]
-    pub check_carryover: bool,
     #[serde(default, with = "xylem_core::duration::option")]
     #[schemars(with = "Option<String>")]
     pub max_duration: Option<Duration>,
@@ -448,36 +443,24 @@ impl ProfileConfig {
             {
                 bail!("[scan] requires fixed-rate or poisson, persistent tcp, unix or ntcp connections, [outcome], JSON output and no [thresholds]");
             }
+            if let Some(a) = scan.accuracy {
+                let block = self.stats.bucket_duration.as_nanos() * 48;
+                if !(0.0 < a && a < 1.0)
+                    || group.timestamps.is_kernel()
+                    || block == 0
+                    || self.experiment.duration.is_none_or(|d| !d.as_nanos().is_multiple_of(block))
+                {
+                    bail!("[scan] accuracy must be between 0 and 1, with user or nic timestamps and a duration of 48 whole blocks of buckets");
+                }
+            }
             let ramp = group.traffic_policy.warmup_ramp();
+            let valid =
+                |&r: &f64| r.is_finite() && r > 0.0 && ramp.is_none_or(|v| v.start_rate <= r);
             if scan.rates.is_some() == scan.search_from.is_some()
                 || scan.search_from.is_some() && (scan.accuracy.is_none() || ramp.is_some())
             {
                 bail!("[scan] requires either rates or search_from with accuracy and without warmup_ramp");
             }
-            if let Some(a) = scan.accuracy {
-                if !(0.0 < a && a < 1.0) || group.timestamps.is_kernel() {
-                    bail!("[scan] accuracy must be between 0 and 1, with user or nic timestamps");
-                }
-            }
-            let duration = self.experiment.duration;
-            let bucket = self.stats.bucket_duration;
-            if scan.search_from.is_some() {
-                if duration != Some(Duration::from_secs(60)) || bucket != Duration::from_secs(1) {
-                    bail!("[scan] search_from requires experiment.duration = 60s and stats.bucket_duration = 1s");
-                }
-                if scan.peak_hint.is_some_and(|r| !r.is_finite() || r <= 0.0) {
-                    bail!("[scan] peak_hint must be a positive finite rate");
-                }
-            } else if scan.peak_hint.is_some() || scan.check_carryover {
-                bail!("[scan] peak_hint and check_carryover require search_from");
-            } else if scan.accuracy.is_some() {
-                let block = bucket.as_nanos() * 48;
-                if block == 0 || duration.is_none_or(|d| !d.as_nanos().is_multiple_of(block)) {
-                    bail!("[scan] accuracy with rates requires a multiple of 48 buckets");
-                }
-            }
-            let valid =
-                |&r: &f64| r.is_finite() && r > 0.0 && ramp.is_none_or(|v| v.start_rate <= r);
             let rates = scan.rates.as_deref().unwrap_or(scan.search_from.as_slice());
             if rates.is_empty() || !rates.iter().all(valid) {
                 bail!("[scan] rates must list positive finite rates at least as high as warmup_ramp.start_rate");
@@ -2668,54 +2651,19 @@ file = "results/test.json"
     }
 
     #[test]
-    fn scan_search_options_and_timing() {
-        let mut config = redis_bench_profile();
-        config.traffic_groups.truncate(1);
-        config.outcome = Some(toml::from_str("max_backlog_growth = 0.001").unwrap());
-        let check = |scan: &str, seconds, bucket_ms| -> Result<ScanConfig> {
-            let mut profile = config.clone();
-            profile.experiment.duration = Some(Duration::from_secs(seconds));
-            profile.stats.bucket_duration = Duration::from_millis(bucket_ms);
-            profile.scan = Some(toml::from_str(scan).unwrap());
-            profile.validate()?;
-            Ok(profile.scan.unwrap())
-        };
-
-        let search = "search_from = 1000.0\naccuracy = 0.05";
-        let scan = check(search, 60, 1000).unwrap();
-        assert_eq!(scan.peak_hint, None);
-        assert!(!scan.check_carryover);
-        assert!(check(search, 48, 1000).is_err());
-        assert!(check(search, 60, 500).is_err());
-        assert!(check("peak_hint = 2000.0\naccuracy = 0.05", 60, 1000).is_err());
-        for value in ["0.0", "-1.0", "inf", "nan"] {
-            let error = check(&format!("{search}\npeak_hint = {value}"), 60, 1000).unwrap_err();
-            assert!(error.to_string().contains("peak_hint"), "{value}: {error}");
-        }
-
-        let rates = "rates = [1000.0]\naccuracy = 0.05";
-        check(rates, 96, 1000).unwrap();
-        assert!(check(rates, 60, 1000).is_err());
-        for option in ["peak_hint = 2000.0", "check_carryover = true"] {
-            check(&format!("{search}\n{option}"), 60, 1000).unwrap();
-            assert!(check(&format!("{rates}\n{option}"), 96, 1000).is_err(), "{option}");
-        }
-    }
-
-    #[test]
     fn scan_allows_depth_two_stream_sends_but_rejects_tcp_reconnects() {
         let file = tempfile::NamedTempFile::new().unwrap();
         for dispatch in ["connection", "group"] {
-            for (scan, duration) in [
-                ("", "48s"),
-                ("scan = { rates = [1000.0] }", "48s"),
-                ("scan = { search_from = 1000.0, accuracy = 0.05 }", "60s"),
+            for scan in [
+                "",
+                "scan = { rates = [1000.0] }",
+                "scan = { search_from = 1000.0, accuracy = 0.05 }",
             ] {
                 let load = |protocol: &str, option: &str| {
                     let text = format!(
                         r#"
 {scan}
-experiment = {{ name = "outcome", duration = "{duration}" }}
+experiment = {{ name = "outcome", duration = "48s" }}
 stats = {{ bucket_duration = "1s", include_records = true }}
 outcome = {{ max_backlog_growth = 0.001 }}
 output = {{ format = "json", file = "out.json" }}

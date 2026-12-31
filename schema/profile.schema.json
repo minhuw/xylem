@@ -1248,11 +1248,6 @@
           ],
           "format": "double"
         },
-        "check_carryover": {
-          "description": "Check for carryover between loads during the search",
-          "type": "boolean",
-          "default": false
-        },
         "max_duration": {
           "type": [
             "string",
@@ -1264,14 +1259,6 @@
           "description": "Time without load after a load's results are written",
           "type": "string",
           "default": "2s"
-        },
-        "peak_hint": {
-          "description": "Estimated peak aggregate rate in requests per second for the search",
-          "type": [
-            "number",
-            "null"
-          ],
-          "format": "double"
         },
         "rates": {
           "type": [
