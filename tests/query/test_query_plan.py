@@ -146,9 +146,9 @@ def valid_plan_cases(base_dir: Path) -> list[tuple[str, dict[str, Any], list[str
             "version": 1, "role": "client", "cpus": [2, 3], "workdir": wd("scan_search"), "duration": 900.0,
             "endpoint": None, "peers": peer,
             "options": {
-                "experiment": {"duration": "48s"}, "stats": {"bucket_duration": "1s", "include_records": True},
+                "experiment": {"duration": "60s"}, "stats": {"bucket_duration": "1s", "include_records": True},
                 "outcome": {"max_backlog_growth": 0.01, "min_idle_ratio": 0.05},
-                "scan": {"search_from": 50000.0, "accuracy": 0.05, "max_duration": "600s", "pause": "2s"},
+                "scan": {"search_from": 50000.0, "peak_hint": 75000.0, "check_carryover": True, "accuracy": 0.05, "max_duration": "600s", "pause": "2s"},
                 "traffic_groups": [{"name": "search", "protocol": "redis", "connections_per_thread": 16, "traffic_policy": {"type": "poisson", "rate": 50000.0}, "protocol_config": REDIS_CFG}],
             },
         }, []),
@@ -220,7 +220,10 @@ class TestQueryPlanContract(unittest.TestCase):
         self.assertTrue(results["dpdk_ixgbe_lcore_passthrough"][0]["host"]["vfio_bind"])
         self.assertEqual(results["dpdk_mlx5_bifurcated"][0]["host"]["hugepages"], {"1G": 0, "2M": 188})
         self.assertEqual(results["dpdk_no_huge_vdev"][0]["host"], {"vfio_bind": False, "hugepages": {}, "sysctls": {}})
-        self.assertEqual((results["scan_rates"][1]["experiment"]["duration"], results["scan_search"][1]["experiment"]["duration"]), ("10s", "48s"))
+        self.assertEqual((results["scan_rates"][1]["experiment"]["duration"], results["scan_search"][1]["experiment"]["duration"]), ("10s", "60s"))
+        search = results["scan_search"][1]["scan"]
+        self.assertEqual(search["peak_hint"], 75000.0)
+        self.assertIs(search["check_carryover"], True)
         self.assertNotIn("duration", results["stream_no_duration_and_unknown_v1"][1]["experiment"])
 
     def test_error_cases(self) -> None:

@@ -884,6 +884,14 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             && self.pending_count() >= self.max_pending_requests
     }
 
+    fn cap_blocked_until(&self, end_ns: u64) -> u64 {
+        if self.cap_blocked && !self.is_on_heap() {
+            end_ns
+        } else {
+            self.blocked_until_ns
+        }
+    }
+
     fn release_cap(&mut self, dispatchers: &mut [GroupDispatcher], now_ns: u64) {
         if std::mem::take(&mut self.cap_blocked) {
             if let Some(index) = self.dispatcher {
@@ -4053,6 +4061,32 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         }
     }
 
+    /// Whether a scheduled arrival in this scan prefix is waiting on the cap
+    /// or waited before a slot opened. A scan has one traffic group, so only
+    /// per-connection dispatch needs to check individual schedules.
+    pub(crate) fn has_scan_cap_wait(
+        &self,
+        window: std::ops::Range<u64>,
+        active: impl Fn(usize) -> bool,
+    ) -> bool {
+        if self.dispatchers.is_empty() {
+            return self.connection_states.values().any(|state| {
+                let until = state.cap_blocked_until(window.end);
+                until > window.start
+                    && state.intended_send_time().is_some_and(|t| {
+                        t < until && window.contains(&t) && active(state.group_id())
+                    })
+            });
+        }
+        self.dispatchers.iter().any(|dispatcher| {
+            dispatcher.intended_send_time().is_some_and(|t| {
+                window.contains(&t)
+                    && (dispatcher.is_cap_blocked() || dispatcher.is_arrival_cap_blocked(t))
+                    && active(dispatcher.group_id())
+            })
+        })
+    }
+
     /// Highest `pending_count()` currently observed across connections in the pool
     pub(crate) fn max_current_pending_count(&self) -> usize {
         self.connection_states
@@ -4157,11 +4191,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         let mut members = vec![(usize::MAX, WriteWaits::default()); self.dispatchers.len()];
         let mut unsent = Vec::new();
         for state in self.connection_states.values_mut() {
-            let until = if state.cap_blocked && !state.is_on_heap() {
-                end_ns
-            } else {
-                state.blocked_until_ns
-            };
+            let until = state.cap_blocked_until(end_ns);
             let mut since = state.schedule_blocked_since();
             let mut warmup = state.warmup_write_wait.clone();
             if (since.is_some() || !warmup.is_empty()) && !protocol_ready(state) {
