@@ -44,13 +44,13 @@ pub const SCAN_STOP: u64 = 1 << 63;
 /// integer indexing and at most 7424 counters for the full nanosecond range.
 pub struct ScanBucket {
     pub histogram: hdrhistogram::Histogram<u64>,
-    pub sum_ns: u64,
+    pub backlog: u64,
 }
 
 impl Default for ScanBucket {
     fn default() -> Self {
         let histogram = hdrhistogram::Histogram::new_with_max(u64::MAX, 2).unwrap();
-        Self { histogram, sum_ns: 0 }
+        Self { histogram, backlog: 0 }
     }
 }
 
@@ -509,10 +509,12 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     pub drain_exhausted: bool,
     pub warmup_start_unix_us: Option<u64>,
     pub drain_end_unix_us: Option<u64>,
-    publish: Option<(u64, Publish)>,
+    publish: Option<Publish>,
     live: Option<ScanBucket>,
     next_bucket: u64,
+    /// End of the current live scan bucket or, without a publisher, the measurement window.
     scan_end_ns: u64,
+    backlog_width: Option<u64>,
 }
 
 impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
@@ -660,6 +662,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             live: None,
             next_bucket: u64::MAX,
             scan_end_ns: u64::MAX,
+            backlog_width: None,
         }
     }
 
@@ -1059,8 +1062,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         let ntcp_start = self.pool.ntcp_counters();
         let rdma_start = self.pool.rdma_counters();
         self.stats.start_measurement(measure_start_ns);
-        if let Some((width, _)) = &self.publish {
-            self.next_bucket = measure_start_ns + width;
+        if let Some(width) = self.backlog_width {
+            self.next_bucket = measure_start_ns.saturating_add(width);
         }
         let t0 = timing::time_ns();
         let actual_start_us = wall_clock_us();
@@ -1081,16 +1084,13 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         #[cfg(target_os = "linux")]
         let schedstat_start = read_thread_schedstat()?;
 
-        let mut end_ns = if self.publish.is_some() {
+        if self.publish.is_some() {
             self.scan_end_ns = measure_start_ns;
             self.advance_scan(measure_start_ns)?;
-            self.scan_end_ns
-        } else if self.unbounded_duration {
-            u64::MAX
-        } else {
+        } else if !self.unbounded_duration {
             let duration_ns = self.config.duration.as_nanos().min(u64::MAX as u128) as u64;
-            measure_start_ns.saturating_add(duration_ns)
-        };
+            self.scan_end_ns = measure_start_ns.saturating_add(duration_ns);
+        }
 
         let mut stopped_early = false;
         let loop_result = loop {
@@ -1100,16 +1100,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             if self.aborted() {
                 break Ok(());
             }
-            if now_ns >= end_ns {
-                if let Err(error) = self.advance_scan(now_ns) {
-                    break Err(error);
-                }
-                if self.publish.is_some() {
-                    end_ns = self.scan_end_ns;
-                }
-                if now_ns >= end_ns {
-                    break Ok(());
-                }
+            if let Err(error) = self.advance_buckets(now_ns) {
+                break Err(error);
+            }
+            if now_ns >= self.scan_end_ns {
+                break Ok(());
             }
             if self.all_protocols_done() {
                 stopped_early = true;
@@ -1121,6 +1116,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 ));
             }
 
+            let end_ns = self.scan_end_ns.min(self.next_bucket);
             match self.send_requests_before(now_ns, end_ns) {
                 Ok(0) => {}
                 Ok(_) => self.last_io_ns = now_ns,
@@ -1136,7 +1132,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             // Derive sleep duration from the ready heap (when next connection will be ready)
             let now_ns = timing::time_ns();
 
-            let poll_timeout = self.poll_timeout(now_ns, end_ns.min(self.next_bucket));
+            let poll_timeout = self.poll_timeout(now_ns, end_ns);
             if let Err(error) = self.process_responses(poll_timeout) {
                 break Err(error);
             }
@@ -1187,7 +1183,11 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             return self.stop_for_abort();
         }
         let now_closed_ns = timing::time_ns();
-        let actual_end_ns = if stopped_early { now_closed_ns } else { end_ns };
+        let actual_end_ns = if stopped_early {
+            now_closed_ns
+        } else {
+            self.scan_end_ns
+        };
         self.send_lag.set_measure_window_end(actual_end_ns);
         self.window_closed_ns = Some(now_closed_ns);
         self.stats.end_measurement(actual_end_ns);
@@ -1237,20 +1237,39 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.nic_rx_failure.take().map_or(Ok(()), Err)
     }
 
+    /// Opt in to capturing per-group bucket-boundary backlog samples
+    /// (`sent - received`) every `width` during the measurement window.
+    pub fn enable_backlog_sampling(&mut self, width: Duration) {
+        assert!(!width.is_zero());
+        self.backlog_width = Some(width.as_nanos() as u64);
+    }
+
     pub fn stream_buckets(&mut self, width: Duration, cap: Duration, publish: Publish) {
+        self.enable_backlog_sampling(width);
         self.config.duration = cap;
-        self.publish = Some((width.as_nanos() as u64, publish));
+        self.publish = Some(publish);
         self.live = Some(ScanBucket::default());
+    }
+
+    /// Advance scan or backlog bucket boundaries completed by `now_ns`.
+    fn advance_buckets(&mut self, now_ns: u64) -> Result<()> {
+        if now_ns < self.next_bucket {
+            return Ok(());
+        }
+        if self.publish.is_some() {
+            self.advance_scan(now_ns)
+        } else {
+            self.publish_until(now_ns.min(self.scan_end_ns))
+        }
     }
 
     /// Publish every scan bucket finished by `now_ns` and enter the next one:
     /// a reply counts in the bucket in which the pass that reads it began.
-    /// `scan_end_ns` stays in the past once the load's last bucket is over, and
-    /// is never reached outside a scan.
+    /// Once the last bucket ends, `scan_end_ns` stays at that boundary.
     fn advance_scan(&mut self, now_ns: u64) -> Result<()> {
         while now_ns >= self.scan_end_ns {
             self.publish_until(self.scan_end_ns)?;
-            let width = self.publish.as_ref().unwrap().0;
+            let width = self.backlog_width.unwrap();
             let done = (self.scan_end_ns - self.send_lag.measure_start_ns) / width;
             if !self.enter_scan_bucket(done + 1, self.config.duration.as_nanos() as u64 / width) {
                 break;
@@ -1275,11 +1294,18 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
 
     fn publish_until(&mut self, now: u64) -> Result<()> {
         while now >= self.next_bucket {
-            let (width, send) = self.publish.as_ref().unwrap();
-            let epoch = self.send_lag.measure_start_ns;
-            let bucket = std::mem::take(self.live.as_mut().unwrap());
-            if !send(((self.next_bucket - epoch) / width) as usize, bucket) {
-                return Err(crate::Error::Other("Scan controller stopped".into()));
+            let width = self.backlog_width.unwrap();
+            let mut scan_backlog = 0;
+            for (&group_id, _) in self.protocols.iter() {
+                scan_backlog += self.stats.sample_backlog(group_id);
+            }
+            if let Some(send) = &self.publish {
+                let epoch = self.send_lag.measure_start_ns;
+                let mut bucket = std::mem::take(self.live.as_mut().unwrap());
+                bucket.backlog = scan_backlog;
+                if !send(((self.next_bucket - epoch) / width) as usize, bucket) {
+                    return Err(crate::Error::Other("Scan controller stopped".into()));
+                }
             }
             self.next_bucket += width;
         }
@@ -2196,7 +2222,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         // Samples of responses that came before their TX timestamps: those
         // whose stamps just arrived, and those that waited long enough
         let now_ns = timing::time_ns();
-        self.advance_scan(now_ns)?;
+        self.advance_buckets(now_ns)?;
         self.pool.expire_deferred_at(now_ns);
         self.record_deferred();
         self.finish_draining_for_reconnect()?;
@@ -2449,6 +2475,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     }
 
     fn record_responses(&mut self, connection_id: usize, group_id: usize) {
+        let mut matched = 0;
         for response in self.responses.iter() {
             if response.unsolicited {
                 if self.in_warmup || self.window_closed_ns.is_some() {
@@ -2462,12 +2489,8 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 }
                 continue;
             }
-            if response.miss && !response.is_warmup {
-                self.stats.record_miss(group_id);
-            }
-            // A deferred response is recorded once its TX timestamp arrives
-            if response.is_warmup || response.deferred {
-                if !response.is_warmup || response.error.is_some() {
+            if response.is_warmup {
+                if response.error.is_some() {
                     continue;
                 }
                 if self.in_warmup {
@@ -2479,10 +2502,18 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 }
                 continue;
             }
+            // Error replies and replies still waiting for a TX timestamp both
+            // retired a measured request in this read pass.
+            matched += 1;
+            if response.miss {
+                self.stats.record_miss(group_id);
+            }
+            if response.deferred {
+                continue;
+            }
             if let Some(bucket) = self.live.as_mut().filter(|_| response.error.is_none()) {
                 let ns = response.latency.as_nanos() as u64;
                 bucket.histogram.record(ns).unwrap();
-                bucket.sum_ns += ns;
             }
             match response.error {
                 // An error reply's latency stays out of the latency
@@ -2507,6 +2538,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     );
                 }
             }
+        }
+        if matched > 0 && self.backlog_width.is_some() && self.window_closed_ns.is_none() {
+            self.stats.record_receipts(group_id, matched);
         }
     }
 
@@ -4068,6 +4102,7 @@ mod tests {
                 },
             )
             .unwrap();
+            worker.enable_backlog_sampling(worker.stats.bucket_duration());
             worker.anchor_schedules(0);
             worker.bind_steady();
             assert_eq!(worker.pool.steady(), steady);
@@ -4086,6 +4121,7 @@ mod tests {
                 assert_eq!(worker.send_requests().unwrap(), 0);
                 assert_eq!(worker.protocols.at(0).next_id, 1);
                 assert_eq!(worker.stats.request_counts_global().sent, u64::from(limit.is_none()));
+                assert_eq!(worker.stats.sample_backlog(0), u64::from(limit.is_none()));
                 assert_eq!(
                     worker.connection_reports()[0].requests_sent,
                     u64::from(limit.is_none())
@@ -4099,6 +4135,7 @@ mod tests {
             worker.process_responses(Duration::ZERO).unwrap();
             assert_eq!(worker.write_blocked_sends(), 1);
             assert_eq!(worker.stats.request_counts_global().completed, 1);
+            assert_eq!(worker.stats.sample_backlog(0), 0);
             assert_eq!(
                 worker.stats.aggregate_global(Duration::from_secs(1)).min_latency,
                 Some(stamps[3].duration_since(&stamps[2]))
@@ -4378,6 +4415,7 @@ mod tests {
         assert_eq!(worker.deadline.load(Ordering::Acquire), 4);
         worker.advance_scan(start + 5 * width.as_nanos() as u64).unwrap();
         assert_eq!(*buckets.lock().unwrap(), [(1, 0), (2, 0), (3, 0), (4, 1), (5, 0)]);
+        assert_eq!(worker.stats.backlog_series(0), &[1, 1, 1, 0, 0]);
     }
 
     #[test]
@@ -6700,6 +6738,7 @@ mod tests {
     fn a_tx_stamp_arriving_after_the_response_still_splits_its_sample() {
         let factory = FakeFactory::default();
         let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+        worker.enable_backlog_sampling(worker.stats.bucket_duration());
         worker.pool.snapshot_window_start();
         worker.send_requests().unwrap();
         respond_with_rx_stamp(&factory, 0, 6_000);
@@ -6708,6 +6747,7 @@ mod tests {
         assert_eq!(worker.pool.get_state(0).unwrap().pending_count(), 0);
         assert!(worker.pool.has_deferred());
         assert_eq!(worker.stats.request_counts_global().completed, 0);
+        assert_eq!(worker.stats.sample_backlog(0), 0);
         assert_eq!(worker.stats.latency_breakdown_global().service.sample_count, 0);
         worker.pool.snapshot_window_end();
         assert_eq!(worker.connection_reports()[0].window_requests_completed, Some(1));
@@ -6717,6 +6757,7 @@ mod tests {
         assert!(!worker.pool.has_deferred());
         let breakdown = worker.stats.latency_breakdown_global();
         assert_eq!((breakdown.kernel_split_count, breakdown.service.sample_count), (1, 1));
+        assert_eq!(worker.stats.sample_backlog(0), 0);
         assert_eq!(breakdown.kernel_split_missing, crate::stats::SplitMissCounts::default());
         assert_eq!(breakdown.network_server.unwrap().max, Some(Duration::from_micros(5)));
         let stats = global(&worker);
@@ -7644,6 +7685,7 @@ mod tests {
         factory.0.lock().unwrap().live_timestamps = true;
         let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
         worker.set_request_timeout(0, Some(Duration::from_millis(20)));
+        worker.enable_backlog_sampling(worker.stats.bucket_duration());
         worker.send_requests().unwrap();
         assert_eq!(factory.0.lock().unwrap().sent.len(), 1);
         // The full pipeline waits for the request's deadline, not the end
@@ -7665,6 +7707,7 @@ mod tests {
         worker.process_responses(Duration::ZERO).unwrap();
         let counts = worker.stats.request_counts_global();
         assert_eq!((counts.completed, counts.timed_out, counts.late_responses), (1, 1, 1));
+        assert_eq!(worker.stats.sample_backlog(0), 1);
         assert_eq!(global(&worker).latency_sample_count, 1, "the late response has no latency");
         // Every received datagram counts toward the received bytes
         assert_eq!(

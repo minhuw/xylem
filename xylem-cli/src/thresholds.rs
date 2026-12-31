@@ -1336,51 +1336,50 @@ pub(crate) const T95: [(f64, f64); 14] = [
     (30.0, 2.042),
 ];
 
-/// Minimum median as a share of the interval (ns), and Theil–Sen growth per arrival
-/// with its 95% interval.
+/// Theil–Sen backlog growth per arrival with its 95% interval, plus the
+/// minimum median as a share of the window when three buckets have samples.
 fn growth(
     stats: &TupleStatsCollector,
     id: usize,
     start: u64,
     end: u64,
     offered: f64,
-) -> Option<(f64, BacklogGrowth)> {
+) -> Option<(Option<f64>, BacklogGrowth)> {
     let (first_send, drain) = stats.measurement_window_ns()?;
     let epoch = stats.experiment_start_ns();
     let width = stats.bucket_duration().as_nanos() as u64;
-    // The first rate accounts for a partial bucket. The last mean includes the drain.
+    // Every boundary in (start, end] was captured before drain, even if
+    // the bucket had no replies. Only the latency guard excludes the last bucket.
     let offset = start - epoch;
-    let partial = start != first_send && !offset.is_multiple_of(width);
-    let first = offset / width + u64::from(partial);
-    let stop = (end.min(drain - 1) - epoch) / width;
     let seconds = stats.bucket_duration().as_secs_f64();
-    let mut entries = stats.entries().filter(|(k, _)| k.group_id == id).peekable();
-    let mut bins = Vec::new();
-    let mut shortest = u64::MAX;
-    for p in stats.time_series_by_group(id) {
-        let (mut n, mut replies, mut sum) = (0, 0, 0.0);
-        while let Some((_, e)) = entries.next_if(|(k, _)| k.time_bucket == p.time_bucket) {
-            let latency = e.all_latency();
-            if latency.count() > 0 {
-                n += latency.count();
-                replies += e.request_count;
-                sum += e.request_count as f64 * latency.mean() as f64;
-            }
-        }
-        if n > 0 && (first..stop).contains(&p.time_bucket) {
-            // With limited sampling, weight each connection by its reply count.
-            let mut mean = p.latency_mean_ns as f64;
-            if n != p.request_count {
-                mean = sum / replies as f64;
-            }
-            bins.push((p.time_bucket as f64 * seconds, p.throughput_rps * mean / 1e9));
-            shortest = shortest.min(p.latency_p50_ns);
-        }
-    }
+    let bins: Vec<_> = stats
+        .backlog_series(id)
+        .iter()
+        .enumerate()
+        .take(((end - epoch) / width) as usize)
+        .skip((offset / width) as usize)
+        .map(|(i, &backlog)| ((i + 1) as f64 * seconds, backlog as f64))
+        .collect();
     if bins.len() < 3 || offered <= 0.0 {
         return None;
     }
-    let span = shortest as f64 / (end - start) as f64;
+    let partial = start != first_send && !offset.is_multiple_of(width);
+    let first = offset / width + u64::from(partial);
+    let stop = (end.min(drain - 1) - epoch) / width;
+    let mut entries = stats.entries().filter(|(k, _)| k.group_id == id).peekable();
+    let mut shortest = u64::MAX;
+    let mut sampled = 0;
+    for p in stats.time_series_by_group(id) {
+        let mut observed = false;
+        while let Some((_, e)) = entries.next_if(|(k, _)| k.time_bucket == p.time_bucket) {
+            observed |= e.all_latency().percentile_sample_count() > 0;
+        }
+        if observed && (first..stop).contains(&p.time_bucket) {
+            sampled += 1;
+            shortest = shortest.min(p.latency_p50_ns);
+        }
+    }
+    let span = (sampled >= 3).then(|| shortest as f64 / (end - start) as f64);
     let (slope, half) = crate::scan::growth(&bins, false);
     let share = |v: f64| v / offered;
     let (low, high) = (share(slope - half), share(slope + half));
@@ -1470,7 +1469,7 @@ impl crate::config::OutcomeConfig {
             }
         }
         for measured in &series {
-            let Some((span, _)) = *measured else {
+            let Some((Some(span), _)) = *measured else {
                 return result("invalid", "backlog not measured", None, None);
             };
             let limit = self.max_request_window_ratio;
@@ -1671,6 +1670,14 @@ file = "unused"
         us: [u64; 10],
         policy: SamplingPolicy,
     ) -> (ProfileConfig, TupleStatsCollector, DetailedExperimentResults) {
+        measured_backlog(us, [0; 10], policy)
+    }
+
+    fn measured_backlog(
+        us: [u64; 10],
+        backlog: [u64; 10],
+        policy: SamplingPolicy,
+    ) -> (ProfileConfig, TupleStatsCollector, DetailedExperimentResults) {
         use xylem_core::stats::{LatencyBreakdown, ReceivedAt};
         let mut c = profile("").unwrap();
         c.outcome = Some(toml::from_str("max_backlog_growth = 0.001").unwrap());
@@ -1684,6 +1691,7 @@ file = "unused"
         let mut due = 0;
         for (k, micros) in us.into_iter().enumerate() {
             due += if k == 0 { 50 } else { 100 };
+            stats.record_backlog_sample(0, backlog[k]);
             if micros == 0 {
                 continue;
             }
@@ -1726,12 +1734,12 @@ file = "unused"
 
     #[test]
     fn outcome_uses_growth_not_absolute_latency_or_one_pause() {
-        let mut pause = [50_000; 10];
-        pause[4] = 500_000;
-        let mut first = [120_000; 10];
-        first[0] = 50_000;
-        for (us, name) in [([50_000; 10], "good"), (pause, "undecided"), (first, "undecided")] {
-            let (c, stats, r) = measured(us, SamplingPolicy::Unlimited);
+        let mut pause = [10; 10];
+        pause[4] = 100;
+        let mut first = [24; 10];
+        first[0] = 10;
+        for (backlog, name) in [([10; 10], "good"), (pause, "undecided"), (first, "undecided")] {
+            let (c, stats, r) = measured_backlog([50_000; 10], backlog, SamplingPolicy::Unlimited);
             let outcome = c.outcome.as_ref().unwrap().classify(&r, &c, &stats, &[0, 0]);
             assert_eq!(outcome.name, name, "{outcome:?}");
             assert!(outcome.backlog_growth[0].growth.abs() < 1e-12, "{outcome:?}");
@@ -1741,19 +1749,22 @@ file = "unused"
     #[test]
     fn growth_inside_a_longer_run() {
         let mut us = [1000; 10];
-        // Twice the rate at bucket 5, so 6.5 ms there gives 2.6 open requests.
+        let mut backlog = [0; 10];
+        // The backlog spike in bucket 4 must widen the interval despite zero replies.
         us[2..7].copy_from_slice(&[10_000, 11_000, 0, 6500, 14_000]);
-        let (_, stats, _) = measured(us, SamplingPolicy::Unlimited);
-        let (span, share) = growth(&stats, 0, 2 * BUCKET, 7 * BUCKET, 100.).unwrap();
-        assert_eq!(span, 0.0026);
+        backlog[2..7].copy_from_slice(&[20, 22, 34, 26, 28]);
+        let (_, stats, _) = measured_backlog(us, backlog, SamplingPolicy::Unlimited);
+        let (span, share) = growth(&stats, 0, 2 * BUCKET, 7 * BUCKET, 1000.).unwrap();
+        assert_eq!(span, Some(0.0026));
         assert!((share.growth - 0.004).abs() < 1e-12);
+        assert!(share.low < 0.0 && share.high > 0.01);
     }
 
     #[test]
     fn growth_interval_allows_for_dependent_buckets() {
-        let us = [50, 60, 75, 70, 65, 80, 90, 85, 80, 1].map(|ms| ms * 1000);
-        let (_, stats, _) = measured(us, SamplingPolicy::Unlimited);
-        let (_, b) = growth(&stats, 0, BUCKET / 2, 10 * BUCKET, 200.).unwrap();
+        let backlog = [10, 12, 15, 14, 13, 16, 18, 17, 16, 0];
+        let (_, stats, _) = measured_backlog([50_000; 10], backlog, SamplingPolicy::Unlimited);
+        let (_, b) = growth(&stats, 0, BUCKET / 2, 9 * BUCKET, 200.).unwrap();
         // Worked out apart from this code, with the lag-1 autocorrelation of 0.139
         for (value, expected) in [(b.growth, 0.0075), (b.low, 0.001369641), (b.high, 0.013630359)] {
             assert!((value - expected).abs() < 1e-8, "{b:?}");
@@ -1764,7 +1775,8 @@ file = "unused"
     fn outcome_first_match_wins_across_threads() {
         let mut us = std::array::from_fn(|k| 120_000 + k as u64 * 2000);
         us[9] = 1; // The last bucket would make the window look long enough.
-        let (c, stats, mut r) = measured(us, SamplingPolicy::Unlimited);
+        let backlog = std::array::from_fn(|k| k as u64);
+        let (c, stats, mut r) = measured_backlog(us, backlog, SamplingPolicy::Unlimited);
         let mut limits = c.outcome.clone().unwrap();
         let judge = |limits: &crate::config::OutcomeConfig, r: &DetailedExperimentResults| {
             limits.classify(r, &c, &stats, &[0, 0])
@@ -1804,11 +1816,11 @@ file = "unused"
         limits.min_idle_ratio = None;
         assert_eq!(judge(&limits, &r).reason, "window too short");
         limits.max_request_window_ratio = 0.2;
-        // 200 replies/s × 2 ms more per 500 ms = 0.8 more open/s, or 0.4% of 200/s.
+        // 1 more open request per 500 ms = 2/s, or 1% of 200/s.
         let over = judge(&limits, &r);
         assert_eq!(over.name, "over");
-        assert!((over.observed.unwrap() - 0.004).abs() < 1e-9);
-        assert!((over.backlog_growth[0].growth - 0.004).abs() < 1e-12);
+        assert!((over.observed.unwrap() - 0.01).abs() < 1e-9);
+        assert!((over.backlog_growth[0].growth - 0.01).abs() < 1e-12);
         assert_eq!(over.limit, Some(0.001));
         limits.max_backlog_growth = 0.03;
         for timed_out in [1, 0] {
@@ -1880,6 +1892,9 @@ file = "unused"
         for k in 1..10 {
             let at = ReceivedAt { ns: k * BUCKET, drained: false };
             stats.record_response_at(1, 0, 1, latency, &split, at);
+        }
+        for _ in 0..10 {
+            stats.record_backlog_sample(1, 0);
         }
         let mut r = results_of(&c, &stats);
         r.worker_threads = workers_with_close_timeouts(&[None]);

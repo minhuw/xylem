@@ -235,6 +235,15 @@ pub trait StatsRecorder: Send {
         debug_assert!(write_blocked <= count);
         self.record_unsent(group_id, connection_id, count, capped);
     }
+
+    /// Count matched measurement replies at receipt, before any wait for TX timestamps.
+    fn record_receipts(&mut self, _group_id: usize, _count: u64) {}
+
+    /// Capture the current measured two-way backlog for `group_id` at a
+    /// finished bucket boundary and return it.
+    fn sample_backlog(&mut self, _group_id: usize) -> u64 {
+        0
+    }
 }
 
 // Implement StatsRecorder for TupleStatsCollector (uses all dimensions)
@@ -401,6 +410,14 @@ impl StatsRecorder for TupleStatsCollector {
         counts.unsent += count;
         counts.write_blocked_unsent += write_blocked;
         counts.unsent_capped |= capped;
+    }
+
+    fn record_receipts(&mut self, group_id: usize, count: u64) {
+        TupleStatsCollector::record_receipts(self, group_id, count);
+    }
+
+    fn sample_backlog(&mut self, group_id: usize) -> u64 {
+        TupleStatsCollector::sample_backlog(self, group_id)
     }
 }
 

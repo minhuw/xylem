@@ -256,7 +256,8 @@ upper rate is within 3% of the lower rate. To confirm the bracket, Xylem
 checks the upper rate, the proposed limit, half that limit and the same
 upper rate again. Both upper checks must show overload. Xylem measures
 at the proposed limit for the full duration unless it detects overload.
-The limit holds only if the entire 99% growth interval lies below `max_backlog_growth`.
+The limit holds only if the entire 99% interval for [backlog growth](../thresholds.md#run-outcome)
+lies below `max_backlog_growth`. Live checks express growth as a share of the requested rate.
 
 The first time the upper rate holds at either check, Xylem restarts the
 search. For each later restart, the upper rate that holds must be at least

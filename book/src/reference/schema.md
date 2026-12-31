@@ -526,8 +526,10 @@ maximum duration into 48 equal blocks of whole `stats.bucket_duration` buckets.
 
 A curve load checks the 99% p99 interval at 6, 12, 24 and 48 blocks. A search
 probe normally checks growth at 3, 6 and 12 blocks. Confirmations use all five looks.
-The live growth interval uses 99% and `outcome.max_backlog_growth`. The finished
-outcome still uses 95%. An early decision closes the window at a bucket edge,
+Xylem compares backlog growth with `outcome.max_backlog_growth`. Live checks
+use a 99% interval relative to the requested rate. The finished outcome uses a 95%
+interval relative to the actual offered rate.
+An early decision closes the window at a bucket edge,
 subject to the duration cap. The index records each load's role, share as a
 fraction, live `decisions`, and p99 estimate and bounds at the deciding look.
 

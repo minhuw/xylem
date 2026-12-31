@@ -70,9 +70,11 @@ The first match across all groups and threads gives the [outcome](./output-forma
 8. **undecided** — the interval's upper end reaches `max_backlog_growth`. A longer run narrows the interval.
 9. **good** — none of the above.
 
-Steps 3 and 4 omit the last bucket, which includes drain latencies, and buckets without latency samples. Little’s law estimates open requests as replies per second times mean latency in seconds from the intended send time, weighted by replies across connections.
-Backlog growth is the median change in open requests per second across all pairs of remaining bucket starts (Theil–Sen), divided by the group’s offered rate (sent plus unsent per measured second).
-Its interval is that of a straight line's slope, widened by the autocorrelation of neighbouring buckets. It is approximate: in simulated 30-bucket runs it held the true growth in about 9 of 10.
+The window check in step 3 uses buckets with latency samples and skips the last bucket because it can include drain latencies.
+
+At bucket boundaries, workers sample each group’s backlog. It is the running total of measured two-way requests accepted by the transport minus matching replies received in the window. Workers subtract replies, including errors, on receipt, before resolving any deferred TX timestamp. Warmup, one-way sends and the drain are excluded. A bucket with sends and no replies increases the backlog. Timeouts do not reduce it.
+
+Backlog growth is the median change in backlog per second across all pairs of samples (Theil–Sen), divided by the group’s actual offered rate (sent plus unsent per measured second). The approximate slope interval widens with autocorrelation between neighbouring buckets.
 
 ## Exit status
 

@@ -1042,6 +1042,14 @@ impl ActualLoadLoop {
 /// Where a connection's entry sits in a time bucket: (group, thread, connection)
 type ConnectionKey = (usize, usize, usize);
 
+/// Per-group bucket-boundary backlog state: matched measured responses at
+/// receipt (in-window) and outstanding counts captured at each boundary.
+#[derive(Default)]
+struct GroupBacklog {
+    received: u64,
+    samples: Vec<u64>,
+}
+
 /// Statistics of one time bucket
 #[derive(Default)]
 struct Bucket {
@@ -1150,6 +1158,8 @@ pub struct TupleStatsCollector {
     /// Names of each group's operations, by index; see
     /// [`Self::register_operations`]
     operation_names: FastHashMap<usize, &'static [&'static str]>,
+    /// Opt-in per-group backlog tracking (`sent - received` at bucket boundaries).
+    backlog: FastHashMap<usize, GroupBacklog>,
 }
 
 // Keep observer state off the recorder's hot cache lines, including after
@@ -1201,6 +1211,7 @@ impl TupleStatsCollector {
             global_error_latency,
             breakdowns: FastHashMap::default(),
             operation_names: FastHashMap::default(),
+            backlog: FastHashMap::default(),
         }
     }
 
@@ -1832,6 +1843,29 @@ impl TupleStatsCollector {
         let (entry, global) = self.recording_entries_at(group_id, connection_id, None, operation);
         entry.record_error_reply(operation, drained);
         global.record_error_reply(operation, drained);
+    }
+
+    pub(super) fn record_receipts(&mut self, group_id: usize, count: u64) {
+        self.backlog.entry(group_id).or_default().received += count;
+    }
+
+    pub(super) fn sample_backlog(&mut self, group_id: usize) -> u64 {
+        let sent = self.request_counts(group_id).sent;
+        let entry = self.backlog.entry(group_id).or_default();
+        let outstanding = sent - entry.received;
+        entry.samples.push(outstanding);
+        outstanding
+    }
+
+    /// Append a bucket-boundary backlog sample for `group_id`.
+    pub fn record_backlog_sample(&mut self, group_id: usize, backlog: u64) {
+        self.backlog.entry(group_id).or_default().samples.push(backlog);
+    }
+
+    /// Per-group bucket-boundary backlog samples (`sent - received`), where
+    /// index `i` was captured at `experiment_start_ns + (i + 1) * bucket_duration`.
+    pub fn backlog_series(&self, group_id: usize) -> &[u64] {
+        self.backlog.get(&group_id).map_or(&[], |group| group.samples.as_slice())
     }
 
     /// Latency summary of a group's error replies
@@ -2520,6 +2554,7 @@ impl TupleStatsCollector {
             global_error_latency: LatencyStorage::from_policy(&first.sampling_policy),
             breakdowns: FastHashMap::default(),
             operation_names: FastHashMap::default(),
+            backlog: FastHashMap::default(),
         };
 
         // Validate policies before merging any entries.
@@ -2590,6 +2625,18 @@ impl TupleStatsCollector {
             merged.global_error_latency.merge_ref(&collector.global_error_latency);
             for (group_id, breakdowns) in &collector.breakdowns {
                 merged.breakdowns.entry(*group_id).or_default().merge(breakdowns);
+            }
+            for (id, group) in collector.backlog {
+                let Some(existing) = merged.backlog.get_mut(&id) else {
+                    merged.backlog.insert(id, group);
+                    continue;
+                };
+                // Only boundaries measured by every worker of this group are complete.
+                existing.received += group.received;
+                existing.samples.truncate(group.samples.len());
+                for (total, sample) in existing.samples.iter_mut().zip(group.samples) {
+                    *total += sample;
+                }
             }
             for (time_bucket, bucket) in collector.buckets {
                 let target = buckets.entry(time_bucket).or_default();

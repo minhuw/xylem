@@ -26,9 +26,10 @@ Without `[outcome]`, that section reads `No outcome recorded.`
 
 In JSON, the result can look like `"outcome": {"name":"over","reason":"backlog growth, lower end","observed":0.012,"limit":0.01,"backlog_growth":[{"group":0,"growth":0.015,"low":0.012,"high":0.018}]}`.
 Figures are counts or ratios, with `null` for unavailable or inapplicable
-values. `backlog_growth` gives the growth and its 95% interval for every
-open-loop group where it was measured, whatever the outcome. The HTML report
-shows the growth and its interval as percentages of the offered rate.
+values. `backlog_growth` gives the [growth in unanswered requests](./thresholds.md#run-outcome)
+and its 95% interval as fractions of the group’s actual offered rate. It includes
+all open-loop groups where growth was measured, whatever the outcome. The HTML
+report shows these fractions as percentages.
 
 ## Run phases
 

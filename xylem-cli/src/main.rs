@@ -329,7 +329,7 @@ fn run_scan(
             }
             let seconds = width.as_secs_f64();
             bins[k - 1].0 = k as f64 * seconds;
-            bins[k - 1].1 += bucket.sum_ns as f64 / (tick as f64 * rate);
+            bins[k - 1].1 += bucket.backlog as f64 / rate;
             seen[k - 1] += 1;
             let first = probe || plan.role == "confirm";
             let due = if plan.retry {
@@ -894,6 +894,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         // Calculate total connections for worker config, including those a
         // protocol opens for its own use (Protocol::connection_roles)
         let mut expects_reply = Vec::new();
+        let mut track_backlog = false;
         let mut opened = |group_id: &usize, load: usize| {
             let protocol = &protocols[group_id];
             let roles = xylem_common::Protocol::connection_roles(protocol, load);
@@ -902,6 +903,9 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                     matches!(protocol, xylem_cli::multi_protocol::MultiProtocol::Stream(_));
                 use xylem_common::ConnectionRole::Load;
                 expects_reply.extend(roles.iter().map(|&r| !stream && r == Load));
+                let policy = &config_for_worker.traffic_groups[*group_id].traffic_policy;
+                track_backlog |=
+                    !stream && !matches!(policy, PolicyConfig::ClosedLoop) && roles.contains(&Load);
             }
             roles.len()
         };
@@ -961,7 +965,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         let scan = reports.as_ref().map(|tx| {
             (tx, groups, &global_sampling_policy, cap, &config_for_worker.protocol_configs[0])
         });
-        let start = (start, prepared, worker_thread, expects_reply, scan);
+        let start = (start, prepared, worker_thread, expects_reply, track_backlog, scan);
 
         // Helper function to wire the request dumper, request timeouts, error
         // handling, reconnect limits, busy polling and the setup timeout into
@@ -985,6 +989,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 Option<PreloadTicket>,
                 output::WorkerThread,
                 Vec<bool>,
+                bool,
                 Option<ScanWorker>,
             ),
         ) -> xylem_core::Result<Option<WorkerResult>>
@@ -1013,9 +1018,12 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             worker.set_measurement_hook(measurement_hook);
             worker.set_unbounded_duration(experiment.duration.is_none());
 
-            let (mut ticket, prepared, mut thread, expects_reply, scan) = start;
+            let (mut ticket, prepared, mut thread, expects_reply, track_backlog, scan) = start;
             worker.set_warmup_preparation(prepared);
             worker.scanning = scan.is_some();
+            if track_backlog {
+                worker.enable_backlog_sampling(worker.stats().bucket_duration());
+            }
             let abort = ticket.run_abort();
             let mut cap = scan.and_then(|s| s.3);
             let mut scan_load = 0;
@@ -2167,9 +2175,10 @@ mod tests {
         for k in 0..4 {
             let at = ReceivedAt { ns: k * 4_000_000_000, drained: false };
             stats.record_response_at(0, 0, 8, latency, &split, at);
+            stats.record_backlog_sample(0, 0);
         }
         stats.end_measurement(16_000_000_000);
-        // One latency sample per bucket suffices for growth. Supply the full load totals.
+        // One latency sample per bucket suffices for the span check. Supply the full load totals.
         let q = stats.request_counts_mut(0);
         (q.sent, q.completed, q.unsent) = (159_825, 159_825, 175);
         let mut result = output::DetailedExperimentResults::from_tuple_stats(
@@ -2410,7 +2419,7 @@ mod tests {
             let tick = width.as_nanos() as u64;
             let mut stats =
                 TupleStatsCollector::with_start_time(SamplingPolicy::Unlimited, width, 0);
-            // Flat 4s medians exceed 2% even at 192s. One reply leaves growth unmeasured.
+            // Flat 4s medians exceed 2% even at 192s. One reply leaves the span unmeasured.
             let ns = if probe == Probe::Short { tick } else { 1_000 };
             let latency = Duration::from_nanos(ns);
             let split = LatencyBreakdown::user_space(latency);
@@ -2420,9 +2429,9 @@ mod tests {
                     let at = ReceivedAt { ns: (k - 1) * tick, drained: false };
                     stats.record_sent(0, None, false);
                     stats.record_response_at(0, 0, 8, latency, &split, at);
-                    bucket.sum_ns = ns;
                     bucket.histogram.record(ns).unwrap();
                 }
+                stats.record_backlog_sample(0, 0);
                 tx.send(Event::Bucket(k as usize, deadline.clone(), bucket)).unwrap();
             }
             deadlines.push(deadline);
@@ -2568,11 +2577,15 @@ mod tests {
                 let at = ReceivedAt { ns, drained: ns >= end };
                 stats.record_sent(0, None, false);
                 stats.record_response_at(0, 0, 8, latency, &split, at);
-                if !at.drained {
-                    let bucket = &mut buckets[(ns / tick) as usize];
-                    bucket.sum_ns += delay;
-                    bucket.histogram.record(delay).unwrap();
+                for bucket in &mut buckets[(sent / tick) as usize..(ns.min(end) / tick) as usize] {
+                    bucket.backlog += 1;
                 }
+                if !at.drained {
+                    buckets[(ns / tick) as usize].histogram.record(delay).unwrap();
+                }
+            }
+            for bucket in &buckets {
+                stats.record_backlog_sample(0, bucket.backlog);
             }
             stats.end_measurement(end);
             // The virtual worker has entered the last bucket before the first live look.
@@ -2611,7 +2624,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("scan.json");
         // At half the proposed limit, 120 replies with identical latency fill the
-        // first six blocks. Hold the rest until the drain to fail throughput.
+        // first six blocks. Hold the rest until the drain so the finished load overloads.
         let (status, _) = run_service_scan(&file, |load, i| {
             if load == 12 && i >= 120 {
                 960_000_000 + (i - 120) * 500_000
@@ -2636,9 +2649,9 @@ mod tests {
         assert_eq!(row["p99_high_us"], row["p99_us"]);
         let load = read(&dir.path().join(row["file"].as_str().unwrap()));
         assert_eq!(load["global"]["total_requests"], 120);
-        assert_eq!(load["outcome"]["reason"], "throughput");
+        assert_eq!(load["outcome"]["reason"], "backlog growth, lower end");
         assert_eq!(load["outcome"]["name"], row["outcome"]);
-        assert_eq!(row["outcome"], "failed");
+        assert_eq!(row["outcome"], "over");
         assert_eq!(row["accuracy_reached"], false);
         assert_eq!(row["next"], "Over. Next confirm load at 2031.25.");
     }
@@ -2784,6 +2797,90 @@ mod tests {
         assert_eq!(scan["loads"][0]["next"], scan["ended"]);
         assert_eq!(scan["limit"], serde_json::Value::Null);
         assert_eq!(scan["limit_confirmed"], false);
+    }
+
+    #[test]
+    fn scan_and_outcome_measure_a_stalled_fifo_and_a_complete_stall() {
+        use xylem_core::stats::{LatencyBreakdown, ReceivedAt, StatsRecorder};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scan.json");
+        let mut cfg = search_profile(&file, "xylem-echo", 4096);
+        cfg.traffic_groups[0].threads = vec![0, 1];
+        cfg.traffic_groups[0].connections_per_thread = 13; // 26 FIFO connections across 2 workers
+        cfg.scan.as_mut().unwrap().search_from = None;
+        cfg.scan.as_mut().unwrap().rates = Some(vec![19.0, 19.0]);
+        cfg.validate().unwrap();
+        let width = cfg.stats.bucket_duration;
+        let tick = width.as_nanos() as u64;
+        let (tx, rx) = mpsc::channel();
+        let (reply, _next) = mpsc::channel();
+        // Per 4s bucket, 25 FIFOs finish three requests each with flat latency.
+        // The 26th accepts one and stalls after its first reply. Throughput
+        // stays above 97% while the queue grows by 1/76 of offers. Then all stall.
+        let serve = |stats: &mut TupleStatsCollector, wid, ns, first: bool, stall_all: bool| {
+            let lat = Duration::from_micros(100);
+            let split = LatencyBreakdown::user_space(lat);
+            let at = ReceivedAt { ns, drained: false };
+            let mut bucket = ScanBucket::default();
+            for i in 0..(39 - 2 * wid) {
+                stats.record_sent(0, None, false);
+                if !stall_all && (wid == 0 || i < 36 || first) {
+                    stats.record_response_at(0, i / 3, 8, lat, &split, at);
+                    bucket.histogram.record(100_000).unwrap();
+                }
+            }
+            stats.record_receipts(0, bucket.histogram.len());
+            bucket.backlog = stats.sample_backlog(0);
+            bucket
+        };
+        for stall_all in [false, true] {
+            let deadline = Arc::new(AtomicU64::new(7));
+            let epoch = xylem_core::timing::time_ns();
+            for wid in 0..2usize {
+                let mut stats =
+                    TupleStatsCollector::with_start_time(SamplingPolicy::Unlimited, width, epoch);
+                stats.set_thread_id(wid);
+                stats.record_tx_bytes(0, 0, 8);
+                for k in 1..=7u64 {
+                    let bucket = serve(&mut stats, wid, epoch + (k - 1) * tick, k == 1, stall_all);
+                    tx.send(Event::Bucket(k as usize, deadline.clone(), bucket)).unwrap();
+                }
+                stats.end_measurement(epoch + 7 * tick);
+                let thread =
+                    output::WorkerThread::new(wid, xylem_core::threading::MemoryPolicy::none());
+                let result = ((stats, Default::default()), thread);
+                let report = (result, false, RunAbort::default(), reply.clone(), None, None);
+                tx.send(Event::Done(Box::new(report))).unwrap();
+            }
+        }
+        drop(tx);
+        let status =
+            run_scan(&mut cfg, 19.0, Search::new(false), 2, &Mutex::default(), rx).unwrap();
+        assert_eq!(status, Verdict::Pass);
+        let read = |p: &Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+        };
+        let index = read(&file);
+        let loads = &index["scan"]["loads"];
+        for (i, expected_growth) in [(0, 1.0 / 76.0), (1, 1.0)] {
+            assert_eq!(loads[i]["outcome"], if i == 0 { "over" } else { "invalid" });
+            let text = loads[i]["decisions"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with("Backlog growth above limit."), "{text}");
+            assert!(
+                text.contains(&format!("[{expected_growth:.5}, {expected_growth:.5}]")),
+                "{text}"
+            );
+            let load = read(&dir.path().join(loads[i]["file"].as_str().unwrap()));
+            let reason = if i == 0 {
+                "backlog growth, lower end"
+            } else {
+                "backlog not measured"
+            };
+            assert_eq!(load["outcome"]["reason"], reason);
+            let g = load["outcome"]["backlog_growth"][0]["growth"].as_f64().unwrap();
+            let measured = load["experiment"]["measured_duration_secs"].as_f64().unwrap();
+            assert!((g - expected_growth * measured / 28.0).abs() < 1e-12, "load {i}: {g}");
+        }
     }
 
     #[test]
