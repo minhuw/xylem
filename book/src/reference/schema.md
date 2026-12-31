@@ -573,6 +573,10 @@ to the actual offered rate.
 - At `low` (`role = "confirm"`, `share = 1.0`), Xylem measures for the full
   60 seconds unless it detects overload. Holding requires a live upper bound
   below the growth limit and a finished `good` outcome.
+- If `low` overloads, stays undecided or must be skipped, Xylem proposes a
+  lower rate. If `high` exceeds that rate by more than 3%, Xylem runs a
+  short `search` probe at the proposed rate and bisects as needed before
+  repeating the full confirmation, including both upper checks.
 
 The curve includes 10%, 30%, 50%, 70%, 80%, 90%, 95% and 100% of `low`.
 When neighbouring p99s differ by a factor greater than 1.5, Xylem adds
@@ -582,22 +586,16 @@ at the end.
 
 #### P99 precision
 
-For each latency, Xylem averages the fraction of requests above it across
-blocks. The p99 bounds use the outer crossings of 1% by the nominal 99%
-band for that fraction. Each check requires both bounds to lie within
-±`accuracy` of its own p99 estimate. A curve load can stop early for
-precision only if every check at that look passes.
+For every latency bin, Xylem averages the fraction of requests above it
+across blocks. The p99 bounds use the outer crossings of 1% by the nominal
+99% band for that fraction. Both bounds must lie within ±`accuracy` of the
+p99 estimate.
 
-For an adaptive curve load, each pair below gives the prefix in seconds
-from the start of measurement and the block length in seconds.
+For adaptive curve loads and repeats below 100%, Xylem checks one interval
+at 10, 20, 30 and 60 seconds using all completed one-second blocks from the
+start of measurement. The first passing check triggers a stop.
 
-| Look | Prefix / block length checked | Reported interval |
-|---|---|---|
-| 20 s | 15 / 1, 20 / 1, 20 / 2 | 20 / 1 |
-| 30 s | 20 / 1, 30 / 1, 30 / 2 | 30 / 1 |
-| 60 s | 60 / 5 | 60 / 5 |
-
-The 60-second check also applies at `share = 1.0`. A load's
+At `share = 1.0`, the sole p99 check uses all 60 one-second blocks. A load's
 `accuracy_reached` is true only if the deciding look meets the precision
 rule, the finished outcome is `good` and there was no live overload or
 cap-blocked send. It stays false for search probes, upper rechecks,

@@ -81,18 +81,6 @@ pub fn interval(blocks: &[Block]) -> Option<[f64; 3]> {
     }))
 }
 
-fn grouped_interval(seconds: &[Block], size: usize) -> Option<[f64; 3]> {
-    let mut blocks = Vec::with_capacity(seconds.len() / size);
-    for group in seconds.chunks(size) {
-        let mut block = Block::new();
-        for (&bin, &count) in group.iter().flatten() {
-            *block.entry(bin).or_default() += count;
-        }
-        blocks.push(block);
-    }
-    interval(&blocks)
-}
-
 #[derive(Default)]
 pub struct Look {
     pub p99: Option<[f64; 3]>,
@@ -189,22 +177,10 @@ impl Look {
         self.live_action(role).reason()
     }
 
-    fn precision(&mut self, blocks: &[Block], accuracy: f64, listed: bool) -> bool {
-        let within = |[q, l, u]: [f64; 3]| l >= (1.0 - accuracy) * q && u <= (1.0 + accuracy) * q;
-        if listed {
-            self.p99 = interval(blocks);
-            return self.p99.is_some_and(within);
-        }
-        if blocks.len() == 60 {
-            self.p99 = grouped_interval(blocks, 5);
-            return self.p99.is_some_and(within);
-        }
-        // The previous prefix contributes only its one-second interval.
-        let previous = if blocks.len() == 20 { 15 } else { 20 };
+    fn precision(&mut self, blocks: &[Block], accuracy: f64) -> bool {
         self.p99 = interval(blocks);
-        self.p99.is_some_and(within)
-            && interval(&blocks[..previous]).is_some_and(within)
-            && grouped_interval(blocks, 2).is_some_and(within)
+        self.p99
+            .is_some_and(|[q, l, u]| l >= (1.0 - accuracy) * q && u <= (1.0 + accuracy) * q)
     }
 
     pub fn decide(
@@ -235,15 +211,14 @@ impl Look {
         } else if confirm {
             matches!(k, 15 | 30 | 60)
         } else {
-            matches!(k, 20 | 30 | 60)
+            matches!(k, 10 | 20 | 30 | 60)
         };
         if !due {
             return false;
         }
         let at = width.as_secs_f64() * k as f64;
         // The proposed limit has just one precision check, at the full window.
-        let precise =
-            !probe && (!confirm || cap) && self.precision(blocks, scan.accuracy.unwrap(), listed);
+        let precise = !probe && (!confirm || cap) && self.precision(blocks, scan.accuracy.unwrap());
         if !listed && cap_blocked {
             // A blocked send is separate evidence from the growth interval.
             self.below = false;
@@ -290,6 +265,7 @@ pub struct Search {
     peak_hint: Option<f64>,
     check_carryover: bool,
     upwards: bool,
+    retreating: bool,
     search_steps: usize,
     pub limit_found: bool,
     pub invalid_confirmation: bool,
@@ -362,10 +338,18 @@ impl Search {
         Ok(next)
     }
 
-    fn propose_limit(&self, mut rate: f64) -> Result<Option<f64>, &'static str> {
-        while self.over_rates.contains(&rate) {
+    fn retreat(&mut self, mut rate: f64) -> Result<Option<f64>, &'static str> {
+        loop {
             rate = Self::step(rate, 0.97)?;
+            if !self.over_rates.contains(&rate) {
+                break;
+            }
         }
+        // Even one step leaves a gap of at least 0.03 / 0.97 relative to low.
+        self.retreating = true;
+        self.low = 0.0;
+        self.clear_curve();
+        self.role = "search";
         Ok(Some(rate))
     }
 
@@ -475,6 +459,15 @@ impl Search {
             self.revoked |= self.share.is_some_and(|s| s < 1.0);
             self.over_rates.push(rate);
         }
+        if self.retreating || self.share == Some(1.0) {
+            if over {
+                self.high = rate;
+            }
+            if action != Action::Held {
+                return self.retreat(rate);
+            }
+            self.retreating = false;
+        }
         if self.role == "search" {
             let hint = self.peak_hint.take();
             *(if over { &mut self.high } else { &mut self.low }) = rate;
@@ -513,8 +506,11 @@ impl Search {
                 return self.bisect();
             }
             if self.points.is_empty() {
+                if self.over_rates.contains(&self.low) {
+                    return self.retreat(self.low);
+                }
                 self.share = Some(1.0);
-                return self.propose_limit(self.low);
+                return Ok(Some(self.low));
             }
             self.limit_found = true;
             self.order = vec![0.1, 0.3, 0.7, 0.8, 0.9, 0.95];
@@ -525,25 +521,6 @@ impl Search {
             }
         } else {
             let share = self.share.unwrap();
-            if share == 1.0 {
-                if over {
-                    self.high = rate;
-                }
-                if action != Action::Held {
-                    return self.propose_limit(Self::step(rate, 0.97)?);
-                }
-                // A retreat or historical skip is only a proposal until held.
-                let changed = rate != self.low;
-                self.low = rate;
-                if self.narrow_gap().is_none() {
-                    return self.bisect();
-                }
-                if changed {
-                    // Rounding can leave a retreat within 3%. Check high afresh.
-                    self.clear_curve();
-                    return Ok(Some(self.high));
-                }
-            }
             if self.check_carryover && share == 0.5 {
                 self.halves.push(q);
                 self.affected = self.half_load_effect();
@@ -756,10 +733,13 @@ mod tests {
         assert_eq!(live(&p, &blocks, 1.0, false).1, [15.0]);
         assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
         assert_eq!(live(&p, &blocks, 1.0, false).1, [15.0]);
-        blocks[..4].fill(Block::new()); // Only the five-second blocks are all nonempty.
         let (look, times) = live(&p, &blocks, 0.0, false);
         assert_eq!(times, [15.0, 30.0, 60.0]);
         assert!(look.reached && look.below);
+        blocks[0].clear();
+        let (look, times) = live(&p, &blocks, 0.0, false);
+        assert_eq!(times, [15.0, 30.0, 60.0]);
+        assert!(!look.reached && look.below && look.p99.is_none());
         let result = outcome("undecided", "");
         assert_eq!(p.advance(100.0, 7, measured(&look, &result)), Ok(Some((97.0, "Undecided"))));
     }
@@ -781,33 +761,29 @@ mod tests {
     }
 
     #[test]
-    fn precision_requires_every_prescribed_interval_at_each_look() {
-        let mut p = Search {
-            role: "curve",
-            share: Some(0.5),
-            ..Search::default()
-        };
-        for (index, tail, stop) in [
-            (5, 0, 20),
-            (5, 40, 30),  // Only 15/1 fails at 20s.
-            (17, 48, 30), // Only 20/2 fails at 20s. It is not required at 30s.
-            (17, 60, 60), // 20/1 still disqualifies the 30s look.
-        ] {
-            let mut blocks = vec![Block::from([(0, 1000)]); 60];
-            blocks[index] = Block::from([(0, 1000 - tail), (100, tail)]);
-            let (look, times) = live(&p, &blocks, 0.0, false);
-            assert_eq!(times.last(), Some(&(stop as f64)), "{index}, {tail}");
-            assert!(look.reached);
-            let expected = if stop == 60 {
-                grouped_interval(&blocks, 5)
-            } else {
-                interval(&blocks[..stop])
-            };
-            assert_eq!(look.p99, expected);
+    fn curve_and_repeat_check_the_current_one_second_blocks_at_each_look() {
+        let mut p = Search { share: Some(0.5), ..Search::default() };
+        for role in ["repeat", "curve"] {
+            p.role = role;
+            for (tail, expected, reached) in [
+                (0, &[10.0][..], true),
+                (40, &[10.0, 20.0], true),
+                (60, &[10.0, 20.0, 30.0], true),
+                (90, &[10.0, 20.0, 30.0, 60.0], true),
+                (200, &[10.0, 20.0, 30.0, 60.0], false),
+            ] {
+                let mut blocks = vec![Block::from([(0, 1000)]); 60];
+                blocks[5] = Block::from([(0, 1000 - tail), (100, tail)]);
+                let (look, times) = live(&p, &blocks, 0.0, false);
+                assert_eq!(times, expected, "{role}, {tail}");
+                assert_eq!(look.reached, reached, "{role}, {tail}");
+                let stop = *expected.last().unwrap() as usize;
+                assert_eq!(look.p99, interval(&blocks[..stop]));
+            }
         }
         let blocks = vec![Block::from([(0, 100)]); 60];
         let (look, times) = live(&p, &blocks, 1.0, false);
-        assert_eq!(times, [20.0]);
+        assert_eq!(times, [10.0]);
         assert!(look.over && !look.reached);
         assert!(!live(&p, &blocks, 0.0, true).0.reached);
         p.retry = true;
@@ -852,14 +828,34 @@ mod tests {
             p.advance(100.0, 7, measured(&Look::default(), &result)),
             Ok(Some((97.0, "Undecided")))
         );
-        assert_eq!((p.role, p.share, p.limit_found), ("confirm", Some(1.0), false));
-        assert_eq!((p.low, p.high), (100.0, 102.0));
+        assert_eq!((p.role, p.share, p.limit_found), ("search", None, false));
+        assert_eq!((p.low, p.high), (0.0, 102.0));
+        assert_eq!(p.cap(Duration::from_secs(60)), Duration::from_secs(15));
         assert_eq!(probe(&mut p, 97.0, false, 1.0), Some(99.5));
         assert_eq!((p.role, p.share, p.limit_found), ("search", None, false));
         assert_eq!(probe(&mut p, 99.5, false, 1.0), Some(102.0));
         first_high_low_and_half(&mut p, 99.5, 102.0);
         probe(&mut p, 102.0, true, 1.0);
         assert_eq!(p.confirmed_bracket(), Some((99.5, 102.0, 2.5 / 99.5)));
+    }
+
+    #[test]
+    fn failed_retreat_probes_keep_stepping_down_until_a_new_low() {
+        let mut p = checking_high(false);
+        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
+        let failed = outcome("failed", "");
+        for high in [100.0, 97.0] {
+            let next = p.advance(high, 7, measured(&Look::default(), &failed));
+            assert_eq!(next, Ok(Some((high * 0.97, "Over"))));
+            assert_eq!((p.role, p.share, p.low, p.high), ("search", None, 0.0, high));
+        }
+        let low = 97.0 * 0.97;
+        let mid = low + (97.0 - low) / 2.0;
+        assert_eq!(probe(&mut p, low, false, 1.0), Some(mid));
+        assert_eq!(probe(&mut p, mid, false, 1.0), Some(97.0));
+        first_high_low_and_half(&mut p, mid, 97.0);
+        probe(&mut p, 97.0, true, 1.0);
+        assert!(p.limit_confirmed());
     }
 
     fn checking_high(second: bool) -> Search {
@@ -1297,7 +1293,7 @@ mod tests {
         assert_eq!(probe(&mut p, 1_113_000.0, true, 1.0), Some(1_086_500.0));
         assert_eq!(probe(&mut p, 1_086_500.0, true, 1.0), Some(1_086_500.0));
         assert_eq!(probe(&mut p, 1_086_500.0, true, 1.0), Some(1_028_200.0));
-        assert_eq!((p.role, p.share), ("confirm", Some(1.0)));
+        assert_eq!((p.role, p.share, p.low, p.high), ("search", None, 0.0, 1_086_500.0));
         assert_eq!(probe(&mut p, 1_028_200.0, false, 1.0), Some(1_057_350.0));
         assert_eq!(probe(&mut p, 1_057_350.0, false, 1.0), Some(1_086_500.0));
         first_high_low_and_half(&mut p, 1_057_350.0, 1_086_500.0);
@@ -1358,9 +1354,12 @@ mod tests {
                 ..measured(&over, &result)
             };
             assert_eq!(p.advance(100.0, 7, m), Ok(Some((97.0, "Over (cap-blocked sends)"))));
+            assert_eq!((p.role, p.share, p.low, p.high), ("search", None, 0.0, 100.0));
             assert_eq!(probe(&mut p, 97.0, false, 10.0), Some(98.5));
             assert_eq!(probe(&mut p, 98.5, true, 1.0), Some(98.5));
             assert_eq!(probe(&mut p, 98.5, true, 1.0), Some(97.0));
+            assert_eq!((p.role, p.share), ("confirm", Some(1.0)));
+            assert_eq!(p.cap(Duration::from_secs(60)), Duration::from_secs(60));
             assert_eq!(probe(&mut p, 97.0, false, 10.0), Some(48.5));
             assert_eq!(probe(&mut p, 48.5, false, 1.0), Some(98.5));
             let mut job = probe(&mut p, 98.5, true, 1.0);

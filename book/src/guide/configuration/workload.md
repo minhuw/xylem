@@ -305,17 +305,15 @@ the old upper bound and resumes the search in 10% steps upwards. If an upper
 check stays undecided at the cap, Xylem tries 3% higher. Overload there makes
 the higher rate the new upper bound.
 
-At the proposed limit, overload makes that rate the new upper bound. On
-overload or an undecided result at the cap, Xylem proposes a rate 3% lower.
-It skips any proposed rate that showed overload earlier in the scan, stepping
-down another 3% each time. This includes rates marked `over` or `failed`
-before a restart. A proposal changes the lower bound only once it holds.
+Overload at the proposed limit makes it the new upper bound. After overload
+or an undecided result at the cap, Xylem proposes a rate 3% lower. It skips
+previously overloaded rates in further 3% steps, including rates marked
+`over` or `failed` before a restart.
 
-When the bracket changes, Xylem discards the old curve points and half-load
-comparisons. If the gap exceeds 3%, it returns to `search` to bisect again,
-then repeats the full confirmation sequence starting at the upper rate.
-Even if the gap stays within 3%, a change in the held lower rate requires
-the same fresh checks.
+If the upper bound exceeds the proposal by more than 3%, Xylem runs a short
+`search` probe at the proposed rate and bisects as needed. Only a hold sets
+a new lower bound. When the bracket changes, Xylem discards old curve points
+and half-load comparisons and repeats confirmation, including both upper checks.
 
 ### Read the curve
 
@@ -324,10 +322,10 @@ Xylem measures 10%, 30%, 70%, 80%, 90% and 95% in seed-dependent order.
 Where neighbouring p99s differ by more than a factor of 1.5 it adds
 midpoints, steepest first, up to 14 distinct rates.
 
-Below 100%, Xylem first checks p99 precision at 20 seconds, then at 30
-and 60 seconds if needed. With `accuracy = 0.05`, every interval at a
-[precision check](../../reference/schema.md#p99-precision) must fit within
-±5% of its own estimate.
+Below 100%, Xylem checks curve loads and repeats at 10, 20, 30 and 60 seconds.
+Each [p99 check](../../reference/schema.md#p99-precision) uses one nominal
+99% interval over all completed one-second blocks. With `accuracy = 0.05`,
+Xylem signals a stop as soon as both bounds lie within ±5% of the estimate.
 
 Set `check_carryover = true` to repeat half-load just after 10% and at the
 end. The [scan index](../../reference/schema.md#scan) reports

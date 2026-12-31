@@ -2668,7 +2668,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("scan.json");
         // At half the limit, one FIFO stalls after 7s. The other keeps latency
-        // flat through 20s, but by 60s the backlog clearly grows.
+        // flat through 10s, but by 60s the backlog clearly grows.
         let (status, _) = run_service_scan(&file, |load, i| {
             if load == 12 && i >= 7_000 && i.is_multiple_of(2) {
                 60_000_000_000 + (i - 7_000) * 500_000
@@ -2683,7 +2683,7 @@ mod tests {
         assert_eq!(row["share"], 0.5);
         let decisions = row["decisions"].as_array().unwrap();
         assert_eq!(decisions.len(), 1);
-        assert_eq!(decisions[0]["at_secs"], 20.0);
+        assert_eq!(decisions[0]["at_secs"], 10.0);
         assert!(decisions[0]["text"].as_str().unwrap().starts_with("Accuracy reached."));
         assert!(row["p99_us"].as_f64().unwrap() > 0.0);
         assert_eq!(row["p99_low_us"], row["p99_us"]);
