@@ -464,7 +464,9 @@ fn empty_buckets_from_an_idle_worker_reach_every_look() {
     let (index, results) = scan(v, "echo", 0);
     let load = &index["loads"][0];
     assert_eq!(load["accuracy_reached"], false);
-    assert!(load["p99_high_us"].is_null());
+    for key in ["p99_high_us", "p50_us", "p50_low_us", "p50_high_us"] {
+        assert_eq!(load.get(key), Some(&Value::Null), "{key}");
+    }
     assert_eq!(load["decisions"].as_array().unwrap().len(), 4);
     assert_eq!(results[0]["experiment"]["duration_secs"], 0.48);
 }

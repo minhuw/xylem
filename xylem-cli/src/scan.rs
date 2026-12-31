@@ -51,8 +51,8 @@ pub fn growth(bins: &[(f64, f64)], live: bool) -> (f64, f64) {
     (slope, width(residuals, Some(ss), live).1)
 }
 
-/// Mean tail share across blocks, inverted at 1% in log space.
-pub fn interval(blocks: &[Block]) -> Option<[f64; 3]> {
+/// Mean tail share across blocks, inverted for p50 and p99 in log space.
+fn intervals(blocks: &[Block]) -> Option<[[f64; 3]; 2]> {
     let totals: Vec<u64> = blocks.iter().map(|h| h.values().sum()).collect();
     if totals.contains(&0) {
         return None;
@@ -70,19 +70,18 @@ pub fn interval(blocks: &[Block]) -> Option<[f64; 3]> {
         let (v, h) = width(shares, None, true);
         band.push([v, v - h, v + h]);
     }
-    Some([0, 1, 2].map(|col| {
-        let j = if col == 2 {
-            band.iter().rposition(|v| v[col] >= 0.01).unwrap()
-        } else {
-            band.iter().position(|v| v[col] <= 0.01).unwrap() - 1
-        };
-        let (a, b) = (band[j][col], band[j + 1][col]);
-        1.01_f64.powf(first as f64 + j as f64 + (a - 0.01) / (a - b))
+    Some([0.50, 0.01].map(|tail| {
+        [0, 1, 2].map(|col| {
+            let j = band.iter().position(|v| v[col] <= tail).unwrap() - 1;
+            let (a, b) = (band[j][col], band[j + 1][col]);
+            1.01_f64.powf(first as f64 + j as f64 + (a - tail) / (a - b))
+        })
     }))
 }
 
 #[derive(Default)]
 pub struct Look {
+    pub p50: Option<[f64; 3]>,
     pub p99: Option<[f64; 3]>,
     pub over: bool,
     pub below: bool,
@@ -177,8 +176,14 @@ impl Look {
         self.live_action(role).reason()
     }
 
+    fn update_intervals(&mut self, blocks: &[Block]) {
+        let pair = intervals(blocks);
+        self.p50 = pair.map(|[p50, _]| p50);
+        self.p99 = pair.map(|[_, p99]| p99);
+    }
+
     fn precision(&mut self, blocks: &[Block], accuracy: f64) -> bool {
-        self.p99 = interval(blocks);
+        self.update_intervals(blocks);
         self.p99
             .is_some_and(|[q, l, u]| l >= (1.0 - accuracy) * q && u <= (1.0 + accuracy) * q)
     }
@@ -211,7 +216,7 @@ impl Look {
         } else if confirm {
             matches!(k, 15 | 30 | 60)
         } else {
-            matches!(k, 10 | 20 | 30 | 60)
+            matches!(k, 10 | 20 | 30)
         };
         if !due {
             return false;
@@ -246,9 +251,9 @@ impl Look {
         let text = format!("{text}. Growth interval [{:.5}, {:.5}].", s - h, s + h);
         self.decisions.push(serde_json::json!({"at_secs": at, "text": text}));
         let stop = self.over || holds || self.reached || cap;
-        // Keep the deciding prefix's p99 for diagnostics even on a growth-only stop.
+        // Keep the deciding prefix's intervals even on a growth-only stop.
         if stop && (probe || confirm && !cap) {
-            self.p99 = interval(blocks);
+            self.update_intervals(blocks);
         }
         stop
     }
@@ -353,11 +358,20 @@ impl Search {
         Ok(Some(rate))
     }
 
+    pub fn full_duration(&self, duration: Duration) -> Duration {
+        // Only adaptive curve points and repeats have a share below 100%.
+        if self.share.is_some_and(|s| s < 1.0) {
+            Duration::from_secs(30)
+        } else {
+            duration
+        }
+    }
+
     pub fn cap(&self, duration: Duration) -> Duration {
         if self.role == "search" && !self.retry {
             duration / 4
         } else {
-            duration
+            self.full_duration(duration)
         }
     }
 
@@ -612,20 +626,31 @@ mod tests {
                 let y = 2.0 + i as f64 * 0.031 + ((i / 3) % 5 * m) as f64 * 0.025;
                 bins.push((i as f64, y));
             }
-            let [q, lo, hi] = interval(&blocks).unwrap();
+            let [_, [q, lo, hi]] = intervals(&blocks).unwrap();
             let (s, h) = growth(&bins, true);
             println!("{m}  p99 {q} [{lo}, {hi}]  growth {s} ± {h}");
             for (actual, want) in [q, lo, hi, s, h].into_iter().zip(expected[m as usize - 1]) {
                 assert!((actual / want - 1.0).abs() < 1e-6, "{actual} vs {want}");
             }
             blocks[0].clear();
-            assert_eq!(interval(&blocks), None);
+            assert_eq!(intervals(&blocks), None);
         }
         // rule_on_runs.interval gets df just below 9 for these centred values.
         let mut r = vec![15, 18, 0, 7, 1, 0, -1, 0, -3, 0, -5, 0, -9, 0, -11, 0, -12];
         r.resize(24, 0);
         let (_, h) = width(r.into_iter().map(f64::from).collect(), None, true);
         assert!((h - 6.60306088442915).abs() < 1e-12);
+    }
+
+    #[test]
+    fn upper_bound_uses_the_first_crossing_even_if_the_band_rises_again() {
+        // The tail falls to 0.9% in every block at key 0. At key 1 only
+        // the last five blocks retain that tail, widening the band past 1%.
+        let blocks: Vec<_> = (0..10)
+            .map(|i| Block::from([(0, 991), (if i < 5 { 1 } else { 100 }, 9)]))
+            .collect();
+        let [_, [q, _, high]] = intervals(&blocks).unwrap();
+        assert!((high - q).abs() < 1e-12 && high < 1.0);
     }
 
     fn outcome(name: &str, reason: &str) -> Outcome {
@@ -723,7 +748,7 @@ mod tests {
         assert!(!look.decisions[0]["text"].as_str().unwrap().contains("Growth interval"));
         let (look, times) = live(&p, &blocks, 1.0, false);
         assert!(look.over && !look.reached);
-        assert_eq!(look.p99, interval(&blocks[..3]));
+        assert_eq!([look.p50.unwrap(), look.p99.unwrap()], intervals(&blocks[..3]).unwrap());
         assert_eq!(times, [3.0]);
         assert_eq!(live(&p, &blocks, 0.0, false).1, [3.0, 4.0, 5.0]);
         p.retry = true;
@@ -751,6 +776,7 @@ mod tests {
         let scan = cfg.scan.as_mut().unwrap();
         scan.rates = Some(vec![scan.search_from.take().unwrap()]);
         let p = Search::new(false);
+        assert_eq!(p.cap(cfg.experiment.duration.unwrap()), Duration::from_secs(96));
         let bins: Vec<_> = (1..=12).map(|k| (k as f64, 0.0)).collect();
         let blocks = vec![Block::from([(0, 100)]); 6];
         let mut look = Look::default();
@@ -769,27 +795,49 @@ mod tests {
                 (0, &[10.0][..], true),
                 (40, &[10.0, 20.0], true),
                 (60, &[10.0, 20.0, 30.0], true),
-                (90, &[10.0, 20.0, 30.0, 60.0], true),
-                (200, &[10.0, 20.0, 30.0, 60.0], false),
+                (90, &[10.0, 20.0, 30.0], false),
             ] {
-                let mut blocks = vec![Block::from([(0, 1000)]); 60];
+                let mut blocks = vec![Block::from([(0, 1000)]); 30];
                 blocks[5] = Block::from([(0, 1000 - tail), (100, tail)]);
                 let (look, times) = live(&p, &blocks, 0.0, false);
                 assert_eq!(times, expected, "{role}, {tail}");
                 assert_eq!(look.reached, reached, "{role}, {tail}");
                 let stop = *expected.last().unwrap() as usize;
-                assert_eq!(look.p99, interval(&blocks[..stop]));
+                assert_eq!(
+                    [look.p50.unwrap(), look.p99.unwrap()],
+                    intervals(&blocks[..stop]).unwrap()
+                );
             }
         }
-        let blocks = vec![Block::from([(0, 100)]); 60];
+        let blocks = vec![Block::from([(0, 100)]); 30];
         let (look, times) = live(&p, &blocks, 1.0, false);
         assert_eq!(times, [10.0]);
         assert!(look.over && !look.reached);
         assert!(!live(&p, &blocks, 0.0, true).0.reached);
         p.retry = true;
         let (look, times) = live(&p, &blocks, 0.0, false);
-        assert_eq!(times, [60.0]);
+        assert_eq!(times, [30.0]);
         assert!(!look.reached);
+    }
+
+    #[test]
+    fn a_wide_median_does_not_delay_a_precise_p99() {
+        let p = Search {
+            role: "curve",
+            share: Some(0.5),
+            ..Search::default()
+        };
+        let blocks: Vec<_> = (0..30)
+            .map(|i| {
+                let low = if i % 2 == 0 { 40 } else { 60 };
+                Block::from([(0, low), (100, 100 - low)])
+            })
+            .collect();
+        let (look, times) = live(&p, &blocks, 0.0, false);
+        assert_eq!(times, [10.0]);
+        assert!(look.reached);
+        let [_, low, high] = look.p50.unwrap();
+        assert!(high > 2.0 * low);
     }
 
     fn first_high_low_and_half(p: &mut Search, low: f64, high: f64) {
@@ -977,7 +1025,8 @@ mod tests {
             assert_eq!(p.advance(rate, 7, m), Ok(Some((rate, "Invalid. Retry at full duration"))));
             assert_eq!((p.role, p.share, p.limit_found), (role, share, found));
             assert!(p.retry && !p.limit_confirmed());
-            assert_eq!(p.cap(Duration::from_secs(60)), Duration::from_secs(60));
+            let full = if role == "search" { 60 } else { 30 };
+            assert_eq!(p.cap(Duration::from_secs(60)), Duration::from_secs(full));
             // Even a second short report cannot schedule another retry.
             assert_eq!(p.advance(rate, 7, m), Err("The load was invalid."));
             assert!(!p.retry && !p.limit_confirmed());
@@ -1366,6 +1415,7 @@ mod tests {
             assert_eq!(p.confirmed_bracket(), (!invalid).then_some((97.0, 98.5, 1.5 / 97.0)));
             let mut order = vec![];
             while let Some(x) = job {
+                assert_eq!(p.cap(Duration::from_secs(60)), Duration::from_secs(30));
                 let share = p.share.unwrap();
                 order.push(share);
                 job = probe(&mut p, x, false, if share == 0.5 { 2.0 } else { 1.0 });

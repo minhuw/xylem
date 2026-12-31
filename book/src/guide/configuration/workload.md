@@ -290,7 +290,7 @@ the upper rate is within 3% of the lower one.
 
 The first load gets the full five-second warm-up. Later search probes get
 two seconds and other loads get three. Each search probe measures for up
-to 15 seconds unless retried at full duration. To confirm the bracket,
+to 15 seconds or 60 seconds on a full retry. To confirm the bracket,
 Xylem checks the upper rate, the proposed limit, half that limit and the
 same upper rate again. Both upper checks must show overload. Each starts
 checking at 15 seconds and can continue to 30 and 60 seconds.
@@ -322,10 +322,13 @@ Xylem measures 10%, 30%, 70%, 80%, 90% and 95% in seed-dependent order.
 Where neighbouring p99s differ by more than a factor of 1.5 it adds
 midpoints, steepest first, up to 14 distinct rates.
 
-Below 100%, Xylem checks curve loads and repeats at 10, 20, 30 and 60 seconds.
-Each [p99 check](../../reference/schema.md#p99-precision) uses one nominal
-99% interval over all completed one-second blocks. With `accuracy = 0.05`,
-Xylem signals a stop as soon as both bounds lie within ±5% of the estimate.
+Each load below 100% on the curve runs for at most 30 seconds, including
+midpoints and half-load repeats. At 10, 20 and 30 seconds, Xylem checks one
+nominal 99% [p99 interval](../../reference/schema.md#p99-precision) over all
+completed one-second blocks. With `accuracy = 0.05`, it signals a stop as
+soon as both bounds lie within ±5% of the estimate. If the check still
+fails at 30 seconds, the index keeps the interval and `accuracy_reached`
+stays `false`. Xylem also reports p50, which does not affect stopping.
 
 Set `check_carryover = true` to repeat half-load just after 10% and at the
 end. The [scan index](../../reference/schema.md#scan) reports

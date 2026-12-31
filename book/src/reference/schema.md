@@ -546,10 +546,13 @@ results are ready to write and `written_unix_us` when the load file is written.
 The time to the next warm-up includes writing the index, the pause and the start delay.
 
 With `accuracy`, the index records each load's `role`, `share` as a fraction
-of the proposed limit when applicable, live `decisions` and the last p99
-estimate and bounds when available. Each decision's `at_secs` gives the
-length of the prefix checked. An early decision leaves at least one more
-bucket before the window closes at a bucket edge, subject to the load's cap.
+of the proposed limit when applicable, and live `decisions`. Each decision's
+`at_secs` gives the length of the prefix checked. The p50 estimate and bounds
+(`p50_us`, `p50_low_us`, `p50_high_us`) use the same deciding prefix as
+`p99_us`, `p99_low_us` and `p99_high_us`. All six fields are `null` when
+unmeasured, including when a block has no samples. An early decision leaves
+at least one more bucket before the window closes at a bucket edge, subject
+to the load's cap.
 
 #### Adaptive search
 
@@ -558,7 +561,7 @@ use a nominal 99% interval relative to the requested rate. The finished
 [outcome](../guide/thresholds.md#run-outcome) uses a 95% interval relative
 to the actual offered rate.
 
-- A `search` probe has a 15-second cap except on a full retry. A due send
+- A `search` probe runs for up to 15 seconds or 60 on a full retry. A due send
   blocked by the pending request cap can end a probe early, even before
   the first growth check. Send lag alone does not establish that a send
   was cap-blocked. Starting at 3 seconds, Xylem checks each second whether
@@ -586,14 +589,17 @@ at the end.
 
 #### P99 precision
 
-For every latency bin, Xylem averages the fraction of requests above it
-across blocks. The p99 bounds use the outer crossings of 1% by the nominal
-99% band for that fraction. Both bounds must lie within ±`accuracy` of the
-p99 estimate.
+For each latency bin, Xylem averages the fraction of requests above it
+across blocks and computes a nominal 99% band for that mean. For the mean
+and each bound separately, it takes the first downward crossing of 50% for
+p50 and 1% for p99. Only p99 determines precision. Both p99 bounds must lie
+within ±`accuracy` of the estimate.
 
-For adaptive curve loads and repeats below 100%, Xylem checks one interval
-at 10, 20, 30 and 60 seconds using all completed one-second blocks from the
-start of measurement. The first passing check triggers a stop.
+Adaptive `curve` loads (including the first 50% point and midpoints) and
+`repeat` loads have a 30-second cap. At 10, 20 and 30 seconds, Xylem checks
+one p99 interval over all completed one-second blocks since measurement
+began. The first passing check signals a stop. If the 30-second check fails,
+the index keeps the measured interval with `accuracy_reached = false`.
 
 At `share = 1.0`, the sole p99 check uses all 60 one-second blocks. A load's
 `accuracy_reached` is true only if the deciding look meets the precision
@@ -614,7 +620,8 @@ An `invalid` load never raises the lower bound. For `window too short` or
 `backlog not measured`, a live overload or a cap-blocked send still rules
 out the rate. Without that evidence, Xylem can retry a shortened load once
 at the same rate, role and share. The retry takes its only live look at
-60 seconds. If the retry would exceed `max_duration` or a full window still
+30 seconds for `curve` and `repeat` or 60 seconds for `search` and `confirm`.
+If the retry would exceed `max_duration` or a full window still
 lacks data without evidence of overload, the search ends with status 3.
 Other invalid outcomes also stop the search with status 3. These include
 `unblocked late sends`, a failed `late_sends` validity check,

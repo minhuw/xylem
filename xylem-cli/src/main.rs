@@ -309,14 +309,14 @@ fn run_scan(
         let width = config.stats.bucket_duration;
         let tick = width.as_nanos() as u64;
         let duration = config.experiment.duration.unwrap();
-        let total = (duration.as_nanos() / width.as_nanos()) as usize;
-        let end = (plan.cap(duration).as_nanos() / width.as_nanos()) as usize;
+        let cap = plan.cap(duration);
+        let end = (cap.as_nanos() / width.as_nanos()) as usize;
         let mut cap_blocked = false;
         let mut reports = Vec::new();
         let mut look = Look::default();
-        let mut bins = vec![(0.0, 0.0); total];
-        let mut seen = vec![(0, false); total];
-        let mut blocks = vec![Block::new(); if search { total } else { 48 }];
+        let mut bins = vec![(0.0, 0.0); end];
+        let mut seen = vec![(0, false); end];
+        let mut blocks = vec![Block::new(); if search { end } else { 48 }];
         let mut chosen = None;
         while reports.len() < count {
             let event = rx.recv()?;
@@ -330,7 +330,7 @@ fn run_scan(
             if chosen.is_some() || k > end {
                 continue;
             }
-            let b = (k - 1) / (total / blocks.len());
+            let b = (k - 1) / (end / blocks.len());
             for h in bucket.histogram.iter_recorded() {
                 let us = h.value_iterated_to().max(1) as f64 / 1000.0;
                 *blocks[b].entry(us.log(1.01).ceil() as i32).or_default() += h.count_at_value();
@@ -381,7 +381,7 @@ fn run_scan(
             std::mem::take(&mut *accounts.lock().unwrap_or_else(PoisonError::into_inner));
         let target = (group.target.clone(), group.protocol.clone());
         let file = path.with_extension(format!("load-{number:02}.json"));
-        config.experiment.duration = Some(chosen.unwrap_or(duration));
+        config.experiment.duration = Some(chosen.unwrap_or(cap));
         let configured = std::mem::replace(&mut config.experiment.warmup, warmup);
         let finished = finish_load(config, results, accounts, target, &file);
         config.experiment.warmup = configured;
@@ -397,7 +397,7 @@ fn run_scan(
             outcome: &outcome,
             timed_out: result.global.requests.timed_out,
             cap_blocked,
-            shortened: chosen.is_some_and(|d| d < duration),
+            shortened: chosen.is_some_and(|d| d < plan.full_duration(duration)),
         };
         let next =
             next_load(config, number, Some((rate, measurement)), exhausted, &mut plan, elapsed);
@@ -445,6 +445,9 @@ fn scan_accuracy_fields(
     json!({
         "role": role,
         "share": share,
+        "p50_us": look.p50.map(|p| p[0]),
+        "p50_low_us": look.p50.map(|p| p[1]),
+        "p50_high_us": look.p50.map(|p| p[2]),
         "p99_us": look.p99.map(|p| p[0]),
         "p99_low_us": look.p99.map(|p| p[1]),
         "p99_high_us": look.p99.map(|p| p[2]),
@@ -2667,11 +2670,11 @@ mod tests {
     fn scan_writes_false_accuracy_when_reached_load_finishes_non_good() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("scan.json");
-        // At half the limit, one FIFO stalls after 7s. The other keeps latency
-        // flat through 10s, but by 60s the backlog clearly grows.
+        // At half the limit, one FIFO stalls after 4s. The other keeps latency
+        // flat through 10s, but by 30s the backlog clearly grows.
         let (status, _) = run_service_scan(&file, |load, i| {
-            if load == 12 && i >= 7_000 && i.is_multiple_of(2) {
-                60_000_000_000 + (i - 7_000) * 500_000
+            if load == 12 && i >= 4_000 && i.is_multiple_of(2) {
+                30_000_000_000 + (i - 4_000) * 500_000
             } else {
                 i * 500_000
             }
@@ -2689,7 +2692,7 @@ mod tests {
         assert_eq!(row["p99_low_us"], row["p99_us"]);
         assert_eq!(row["p99_high_us"], row["p99_us"]);
         let load = read(&dir.path().join(row["file"].as_str().unwrap()));
-        assert_eq!(load["global"]["total_requests"], 7_000 + (59_766 - 7_000) / 2);
+        assert_eq!(load["global"]["total_requests"], 4_000 + (29_883 - 4_000) / 2);
         assert_eq!(load["outcome"]["reason"], "backlog growth, lower end");
         assert_eq!(load["outcome"]["name"], row["outcome"]);
         assert_eq!(row["outcome"], "over");
@@ -2717,7 +2720,6 @@ mod tests {
     fn scan_search_confirms_a_deterministic_2000_rps_service_curve() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("scan.json");
-        let duration = Duration::from_secs(60);
         let (status, jobs) = run_service_scan(&file, |_, i| i * 500_000);
         assert_eq!(status, Verdict::Pass);
         assert_eq!(status.exit_code(), 0);
@@ -2746,15 +2748,15 @@ mod tests {
         let mut shares = Vec::new();
         for (i, &(rate, cap, warmup)) in jobs.iter().enumerate() {
             let row = &loads[i];
-            let (role, warmup_secs) = match i {
-                0 => ("search", 4),
-                1..=8 => ("search", 2),
-                9 | 10 | 12 => ("confirm", 3),
-                _ => ("curve", 3),
+            let (role, cap_secs, warmup_secs) = match i {
+                0 => ("search", 15, 4),
+                1..=8 => ("search", 15, 2),
+                9 | 10 | 12 => ("confirm", 60, 3),
+                _ => ("curve", 30, 3),
             };
             assert_eq!(row["role"], role);
             assert_eq!(row["rate"], rate);
-            assert_eq!(cap, duration / if i < 9 { 4 } else { 1 });
+            assert_eq!(cap, Duration::from_secs(cap_secs));
             assert_eq!(warmup, Duration::from_secs(warmup_secs));
             let share = row["share"].as_f64();
             assert_eq!(share, (i >= 10 && i != 12).then_some(rate / LIMIT));
@@ -2799,6 +2801,67 @@ mod tests {
         }
         shares.sort_by(f64::total_cmp);
         assert_eq!(shares, [0.1, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95]);
+    }
+
+    #[test]
+    fn scan_curve_miss_reports_both_intervals_and_cannot_retry_a_full_window() {
+        use xylem_core::stats::{LatencyBreakdown, ReceivedAt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scan.json");
+        let mut cfg = search_profile(&file, "xylem-echo", 256);
+        let mut plan = Search::new(true);
+        plan.role = "curve";
+        plan.share = Some(0.5);
+        let (tx, rx) = mpsc::channel();
+        let deadline = Arc::new(AtomicU64::default());
+        let mut stats = TupleStatsCollector::with_start_time(
+            SamplingPolicy::Unlimited,
+            cfg.stats.bucket_duration,
+            0,
+        );
+        // One slow block keeps the p99 wide. Even the median exceeds 2% of the window.
+        for k in 1..=30 {
+            let ns = if k == 6 { 2_000_000_000 } else { 1_000_000_000 };
+            let latency = Duration::from_nanos(ns);
+            let split = LatencyBreakdown::user_space(latency);
+            let at = ReceivedAt {
+                ns: (k - 1) * 1_000_000_000,
+                drained: false,
+            };
+            stats.record_sent(0, None, false);
+            stats.record_response_at(0, 0, 8, latency, &split, at);
+            stats.record_backlog_sample(0, 0);
+            let mut bucket = ScanBucket::default();
+            bucket.histogram.record(ns).unwrap();
+            tx.send(Event::Bucket(k as usize, deadline.clone(), bucket)).unwrap();
+        }
+        stats.end_measurement(30_000_000_000);
+        let thread = output::WorkerThread::new(0, xylem_core::threading::MemoryPolicy::none());
+        let result = ((stats, Default::default()), thread);
+        let report = (result, false, RunAbort::default(), mpsc::channel().0, None, None);
+        tx.send(Event::Done(Box::new(report))).unwrap();
+        drop(tx);
+        let status = run_scan(&mut cfg, 10_000.0, plan, 1, &Mutex::default(), rx).unwrap();
+        assert_eq!(deadline.load(Ordering::Acquire), SCAN_STOP | 30);
+        assert_eq!(status, Verdict::InvalidRun);
+        let index = read(&file);
+        assert_eq!(index["scan"]["ended"], "The load was invalid.");
+        let row = &index["scan"]["loads"][0];
+        assert_eq!(row["accuracy_reached"], false);
+        assert_eq!(row["decisions"][2]["at_secs"], 30.0);
+        assert!(row["decisions"][2]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Duration cap, accuracy not reached."));
+        let median = row["p50_us"].as_f64().unwrap();
+        assert!(row["p50_low_us"].as_f64().unwrap() < median);
+        assert!(median < row["p50_high_us"].as_f64().unwrap());
+        assert!(row["p99_us"].as_f64().unwrap() > 1.5 * median);
+        let load = read(&file.with_extension("load-01.json"));
+        assert_eq!(load["experiment"]["duration_secs"], 30.0);
+        assert_eq!(load["experiment"]["measured_duration_secs"], 30.0);
+        assert_eq!(load["outcome"]["reason"], "window too short");
     }
 
     #[test]
