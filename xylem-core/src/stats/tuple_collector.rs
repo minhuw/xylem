@@ -961,6 +961,9 @@ pub type LatencyHistogram = Vec<(f64, u64)>;
 pub struct BucketLatencyHistogram {
     pub time_secs: f64,
     pub latency_histogram: LatencyHistogram,
+    /// Network and server time of responses with a kernel split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_server_histogram: Option<LatencyHistogram>,
 }
 
 /// Time series data point
@@ -1057,6 +1060,31 @@ struct Bucket {
     entries: FastHashMap<ConnectionKey, StatsEntry>,
     /// Global storage of the bucket, under the global policy
     global: Option<StatsEntry>,
+    /// Unbounded three-digit HDR bins like `PartStats`, only for groups with splits.
+    network_server: FastHashMap<usize, HdrBins>,
+}
+
+impl Bucket {
+    fn merge(&mut self, other: Self) {
+        for (key, entry) in other.entries {
+            self.entries.entry(key).and_modify(|e| e.merge_from(&entry)).or_insert(entry);
+        }
+        merge_into(&mut self.global, other.global);
+        for (group, bins) in other.network_server {
+            self.network_server.entry(group).and_modify(|b| b.merge(&bins)).or_insert(bins);
+        }
+    }
+}
+
+/// Upper bound for total latency in the policies that report 1% histograms.
+fn histogram_max_ns(policy: &SamplingPolicy) -> Option<u64> {
+    match policy {
+        SamplingPolicy::Unlimited => Some(u64::MAX),
+        SamplingPolicy::HdrHistogram { max_value_us, .. } => {
+            Some(max_value_us.map_or(u64::MAX, |us| us.saturating_mul(1000)))
+        }
+        _ => None,
+    }
 }
 
 /// Index of a recorded bucket or where to insert it. Only deferred events
@@ -1528,18 +1556,20 @@ impl TupleStatsCollector {
         group_id: usize,
         connection_id: usize,
     ) -> (&mut StatsEntry, &mut StatsEntry) {
-        self.recording_entries_at(group_id, connection_id, None, None)
+        self.recording_entries_at(group_id, connection_id, None, None, None)
     }
 
     /// The entries of an event at `at`, or now if `None`. Once the window's
     /// end is known, events at or after it belong to the last bucket.
-    /// Both have the storage of `operation`, if any.
+    /// Both have the storage of `operation`, if any. A successful response's
+    /// kernel split is recorded in the same bucket as its latency.
     fn recording_entries_at(
         &mut self,
         group_id: usize,
         connection_id: usize,
         at: Option<ReceivedAt>,
         operation: Option<u8>,
+        breakdown: Option<&LatencyBreakdown>,
     ) -> (&mut StatsEntry, &mut StatsEntry) {
         let Self {
             buckets,
@@ -1586,6 +1616,15 @@ impl TupleStatsCollector {
                 i
             });
             let bucket = &mut buckets[i].1;
+            if let Some(split) = breakdown.and_then(|b| b.kernel.as_ref()) {
+                if *keep_records && histogram_max_ns(policy).is_some() {
+                    let bins = bucket
+                        .network_server
+                        .entry(group_id)
+                        .or_insert_with(|| HdrBins::new(HdrLayout::new(3, None)));
+                    bins.record(split.network_server.as_nanos().min(u64::MAX as u128) as u64);
+                }
+            }
             (Some(&mut bucket.entries), Some(&mut bucket.global))
         };
         let entry = if group_in_total {
@@ -1689,9 +1728,8 @@ impl TupleStatsCollector {
         global.record_response(None, latency, drained);
     }
 
-    /// Record a request completed by a successful response of `bytes`
-    /// bytes, as [`Self::record_rx_bytes`], [`Self::record_latency`] and
-    /// [`Self::record_breakdown`] would, with one lookup of its entries
+    /// Record a successful response's bytes, latency and breakdown with one
+    /// lookup of its entries, including any kernel split in its time bucket.
     pub fn record_response(
         &mut self,
         group_id: usize,
@@ -1735,7 +1773,8 @@ impl TupleStatsCollector {
 
         self.request_counts_mut(group_id).completed += 1;
         let drained = self.measurement_end_ns.is_some();
-        let (entry, global) = self.recording_entries_at(group_id, connection_id, None, operation);
+        let (entry, global) =
+            self.recording_entries_at(group_id, connection_id, None, operation, Some(breakdown));
         if !drained {
             entry.record_rx_bytes(bytes);
             global.record_rx_bytes(bytes);
@@ -1787,8 +1826,13 @@ impl TupleStatsCollector {
             self.materialize_ordered();
         }
         self.request_counts_mut(group_id).completed += 1;
-        let (entry, global) =
-            self.recording_entries_at(group_id, connection_id, Some(received), operation);
+        let (entry, global) = self.recording_entries_at(
+            group_id,
+            connection_id,
+            Some(received),
+            operation,
+            Some(breakdown),
+        );
         if !received.drained {
             entry.record_rx_bytes(bytes);
             global.record_rx_bytes(bytes);
@@ -1840,7 +1884,8 @@ impl TupleStatsCollector {
             self.global_error_latency.record(latency);
         }
         let drained = self.measurement_end_ns.is_some();
-        let (entry, global) = self.recording_entries_at(group_id, connection_id, None, operation);
+        let (entry, global) =
+            self.recording_entries_at(group_id, connection_id, None, operation, None);
         entry.record_error_reply(operation, drained);
         global.record_error_reply(operation, drained);
     }
@@ -1908,9 +1953,9 @@ impl TupleStatsCollector {
         }
     }
 
-    /// Record where a completed measurement request's latency went. Like
-    /// its latency, a request completed during the drain is included, and an
-    /// error reply is not: its latency goes to the error latency instead.
+    /// Record a successful response's breakdown for the whole group, including
+    /// responses received during the drain. Use [`Self::record_response`] or
+    /// [`Self::record_response_at`] to also record the split in its time bucket.
     #[inline]
     pub fn record_breakdown(&mut self, group_id: usize, breakdown: &LatencyBreakdown) {
         if self.ordered.is_some() {
@@ -2195,30 +2240,29 @@ impl TupleStatsCollector {
         group_id: usize,
         include_records: bool,
     ) -> (Option<LatencyHistogram>, Option<Vec<BucketLatencyHistogram>>) {
-        let max_ns = match self.get_group_policy(group_id) {
-            SamplingPolicy::Unlimited => u64::MAX,
-            SamplingPolicy::HdrHistogram { max_value_us, .. } => {
-                max_value_us.map_or(u64::MAX, |us| us.saturating_mul(1000))
-            }
-            _ => return (None, None),
+        let Some(max_ns) = histogram_max_ns(self.get_group_policy(group_id)) else {
+            return (None, None);
         };
-        let add = |counts: &mut BTreeMap<i32, u64>, ns: u64, n| {
+        let add = |counts: &mut BTreeMap<i32, u64>, ns: u64, n, max_ns| {
             // Zero shares the lowest step with 1 ns.
             let us = ns.clamp(1, max_ns) as f64 / 1000.0;
             *counts.entry(us.log(1.01).ceil() as i32).or_default() += n;
+        };
+        let add_bins = |counts: &mut BTreeMap<i32, u64>, bins: &HdrBins, max_ns| {
+            for (&bin, &n) in &bins.counts {
+                add(counts, bins.layout.highest(bin as usize), n, max_ns);
+            }
         };
         let add_entry = |counts: &mut BTreeMap<i32, u64>, entry: &StatsEntry| {
             let operations = entry.operations.iter().map(|op| &op.latency);
             for storage in std::iter::once(&entry.latency).chain(operations) {
                 // Use the same upper end of each HDR bin as the merged percentiles.
                 match &storage.quantiles {
-                    Quantiles::Samples(r) => r.iter().for_each(|&ns| add(counts, ns, 1)),
+                    Quantiles::Samples(r) => r.iter().for_each(|&ns| add(counts, ns, 1, max_ns)),
                     Quantiles::HdrHistogram { hist, .. } => hist.iter_recorded().for_each(|bin| {
-                        add(counts, bin.value_iterated_to(), bin.count_at_value());
+                        add(counts, bin.value_iterated_to(), bin.count_at_value(), max_ns);
                     }),
-                    Quantiles::HdrBins { bins, .. } => bins.counts.iter().for_each(|(&bin, &n)| {
-                        add(counts, bins.layout.highest(bin as usize), n);
-                    }),
+                    Quantiles::HdrBins { bins, .. } => add_bins(counts, bins, max_ns),
                     _ => unreachable!(),
                 }
             }
@@ -2228,7 +2272,7 @@ impl TupleStatsCollector {
         };
         let mut total = BTreeMap::new();
         if let Some(log) = self.ordered.as_ref().filter(|log| log.group == group_id) {
-            log.samples().for_each(|ns| add(&mut total, ns, 1));
+            log.samples().for_each(|ns| add(&mut total, ns, 1, max_ns));
         }
         if let Some(entry) = self.group_totals.get(&group_id) {
             add_entry(&mut total, entry);
@@ -2248,6 +2292,11 @@ impl TupleStatsCollector {
                 buckets.push(BucketLatencyHistogram {
                     time_secs: *time as f64 * self.bucket_duration().as_secs_f64(),
                     latency_histogram: steps(counts),
+                    network_server_histogram: bucket.network_server.get(&group_id).map(|bins| {
+                        let mut counts = BTreeMap::new();
+                        add_bins(&mut counts, bins, u64::MAX);
+                        steps(counts)
+                    }),
                 });
             }
         }
@@ -2639,11 +2688,7 @@ impl TupleStatsCollector {
                 }
             }
             for (time_bucket, bucket) in collector.buckets {
-                let target = buckets.entry(time_bucket).or_default();
-                for (key, entry) in bucket.entries {
-                    target.entries.entry(key).and_modify(|e| e.merge_from(&entry)).or_insert(entry);
-                }
-                merge_into(&mut target.global, bucket.global);
+                buckets.entry(time_bucket).or_default().merge(bucket);
             }
             for (group_id, entry) in collector.group_totals {
                 merged
@@ -2698,11 +2743,7 @@ impl TupleStatsCollector {
         }
         self.buckets[i].0 = last;
         for (_, bucket) in self.buckets.split_off(i + 1) {
-            let target = &mut self.buckets[i].1;
-            for (key, entry) in bucket.entries {
-                target.entries.entry(key).and_modify(|e| e.merge_from(&entry)).or_insert(entry);
-            }
-            merge_into(&mut target.global, bucket.global);
+            self.buckets[i].1.merge(bucket);
         }
     }
 
@@ -3401,6 +3442,31 @@ mod tests {
                 assert!(upper / 1.01 < us && us <= upper);
             }
         }
+    }
+
+    #[test]
+    fn folded_network_histogram_keeps_zero_and_splits_above_the_latency_bound() {
+        use xylem_transport::{KernelClock, KernelTimestamp, Timestamp};
+
+        let policy = SamplingPolicy::HdrHistogram { sigfigs: 3, max_value_us: Some(1) };
+        let mut c = TupleStatsCollector::with_start_time(policy, BUCKET, 0);
+        c.register_operations(0, READ_WRITE);
+        let ts = Timestamp::now();
+        let clock = KernelClock::Realtime;
+        let stamp = |nanos| ts.with_kernel(KernelTimestamp { nanos, clock });
+        let end = BUCKET.as_nanos() as u64;
+        let latency = Duration::from_micros(50);
+        for (ns, network_ns) in [(0, 0), (end, 40_000)] {
+            let split = LatencyBreakdown::between(&stamp(0), &stamp(network_ns));
+            let received = ReceivedAt { ns, drained: false };
+            c.record_operation_response_at(0, 0, Some(1), 8, latency, &split, received);
+        }
+        c.end_measurement(end);
+        let buckets = c.latency_histograms(0, true).1.unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].latency_histogram, [(1.0, 2)]);
+        let network = buckets[0].network_server_histogram.as_ref().unwrap();
+        assert_eq!(network, &[(1.01_f64.powi(-694), 1), (1.01_f64.powi(371), 1)]);
     }
 
     #[test]

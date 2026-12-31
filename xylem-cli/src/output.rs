@@ -2880,6 +2880,64 @@ mod raw_record_tests {
     }
 
     #[test]
+    fn network_server_histograms_merge_only_splits_in_receive_buckets() {
+        use xylem_core::stats::{KernelSplit, LatencyBreakdown, ReceivedAt};
+        use xylem_transport::KernelClock::{NicCalibrated, Realtime};
+
+        let user = LatencyBreakdown::user_space(Duration::from_nanos(1500));
+        let split = |clock, ns| LatencyBreakdown {
+            service: Duration::from_nanos(ns),
+            kernel: Some(KernelSplit {
+                clock,
+                network_server: Duration::from_nanos(ns),
+                host_stack: Duration::from_nanos(1800 - ns),
+                user_round_trip: Duration::from_nanos(1800),
+            }),
+            miss: None,
+            ..user
+        };
+        for policy in [SamplingPolicy::default(), SamplingPolicy::Unlimited] {
+            let bucket = Duration::from_millis(500);
+            let [mut a, mut b] = [0, 1].map(|id| {
+                let mut c = TupleStatsCollector::with_start_time(policy.clone(), bucket, 0);
+                c.set_thread_id(id);
+                c.end_measurement(1_500_000_000);
+                c
+            });
+            let record = |c: &mut TupleStatsCollector, ns, breakdown| {
+                let at = ReceivedAt { ns, drained: ns >= 1_500_000_000 };
+                c.record_response_at(0, 0, 1, Duration::from_micros(2), &breakdown, at);
+            };
+            record(&mut a, 0, split(Realtime, 1000));
+            record(&mut a, 100_000_000, user);
+            record(&mut b, 500_000_000, user);
+            record(&mut b, 200_000_000, split(NicCalibrated, 1000));
+            record(&mut b, 1_600_000_000, split(NicCalibrated, 1005));
+
+            let c = TupleStatsCollector::merge(vec![a, b]);
+            let groups = [group(0, policy)];
+            let report =
+                |records| serde_json::to_value(build_results(&c, &groups, records)).unwrap();
+            let stats = &report(true)["traffic_groups"][0]["stats"];
+            let field = "latency_histogram_by_bucket";
+            let upper = 1.01_f64.powi(70);
+            assert_eq!(
+                stats[field],
+                serde_json::json!([
+                    {"time_secs": 0.0, "latency_histogram": [[upper, 3]],
+                     "network_server_histogram": [[1.0, 2]]},
+                    {"time_secs": 0.5, "latency_histogram": [[upper, 1]]},
+                    {"time_secs": 1.0, "latency_histogram": [[upper, 1]],
+                     "network_server_histogram": [[1.01, 1]]}
+                ])
+            );
+            assert_eq!(stats["latency_histogram"], serde_json::json!([[upper, 5]]));
+            assert!(stats.get("network_server_histogram").is_none());
+            assert!(report(false)["traffic_groups"][0]["stats"].get(field).is_none());
+        }
+    }
+
+    #[test]
     fn records_use_their_own_collector_counts_and_preserve_numeric_latencies() {
         let policies = [
             SamplingPolicy::None,
