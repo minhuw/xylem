@@ -288,6 +288,10 @@ it stops with status 3.
 Once it finds a limit, Xylem measures the other shares in seed-dependent order.
 It repeats half-load after 10% and at the end. Where neighbouring p99s differ
 by more than a factor of 1.5 it adds midpoints, steepest first, up to 14 rates.
+The [scan index](../../reference/schema.md#scan) reports `loads_affect_each_other`
+as `true` if any two half-load p99 intervals are more than 5% apart and `false`
+only if all three show agreement within 5% across every pair. Wide intervals
+can overlap and still leave the result `null`.
 
 ## Complete Example
 

@@ -563,7 +563,14 @@ stays false even if Xylem later finds a `limit`. At shares below 1.0, a live
 overload, a cap-blocked send or an `over` or `failed` outcome also rules out
 confirmation. This includes the first half-load and its repeats. Xylem excludes
 invalid loads from curve interpolation and from the comparison of half-load
-intervals. Disjoint intervals set `loads_affect_each_other`.
+intervals.
+
+`scan.loads_affect_each_other` compares the p99 intervals at `share = 0.5`
+using a fixed 5% margin independent of `scan.accuracy`. It is `true` as soon
+as one valid interval's lower bound exceeds 1.05 times another's upper bound.
+It is `false` only when all three valid intervals are available and each
+upper bound is at most 1.05 times the lower bound of each of the other two.
+Otherwise it is `null`. Overlap alone does not establish equivalence.
 
 With `search_from`, the index always includes `scan.limit_bracket`. When
 `scan.limit_confirmed` is true, this object gives the final rates `low` and

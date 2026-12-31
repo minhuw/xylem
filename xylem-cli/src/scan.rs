@@ -243,6 +243,21 @@ impl Search {
         (self.low > 0.0 && gap > 0.0 && gap <= 0.03).then_some(gap)
     }
 
+    fn half_load_effect(&self) -> Option<bool> {
+        const FACTOR: f64 = 1.05;
+        let mut bands = self.halves.iter().flatten();
+        let mut equivalent = bands.clone().count() == 3;
+        while let Some(&[_, a_lo, a_hi]) = bands.next() {
+            for &[_, b_lo, b_hi] in bands.clone() {
+                if a_lo > FACTOR * b_hi || b_lo > FACTOR * a_hi {
+                    return Some(true);
+                }
+                equivalent &= a_hi <= FACTOR * b_lo && b_hi <= FACTOR * a_lo;
+            }
+        }
+        equivalent.then_some(false)
+    }
+
     fn clear_curve(&mut self) {
         self.share = None;
         self.points.clear();
@@ -446,9 +461,7 @@ impl Search {
             }
             if share == 0.5 {
                 self.halves.push(q);
-                let bands = self.halves.iter().flatten();
-                let apart = bands.clone().any(|a| bands.clone().any(|b| a[1] > b[2]));
-                self.affected = (apart || bands.count() == 3).then_some(apart);
+                self.affected = self.half_load_effect();
                 if self.halves.len() == 3 {
                     return Ok(None);
                 }
@@ -821,6 +834,42 @@ mod tests {
         }
         assert_eq!(p.affected, Some(false));
         assert_eq!(p.points.len(), 11);
+    }
+
+    #[test]
+    fn half_loads_require_separation_or_equivalence_across_distinct_bands() {
+        let base = Some([100.0; 3]);
+        let edge = Some([105.0; 3]);
+        let beyond = Some([105.01; 3]);
+        let middle = Some([104.0; 3]);
+        let good = outcome("good", "");
+        for (bands, second, last) in [
+            // The estimates drift by 7.58%, but all three intervals overlap.
+            ([Some([100.0, 96.0, 105.0]), middle, Some([107.58, 103.0, 112.0])], None, None),
+            ([base, edge, base], None, Some(false)),
+            ([base, Some([106.0, 105.0, 107.0]), base], None, None),
+            // Only the wide interval's own endpoints differ by more than 5%.
+            ([middle, Some([104.0, 100.0, 108.0]), middle], None, Some(false)),
+            ([beyond, base, None], Some(true), Some(true)),
+            ([base, None, beyond], None, Some(true)),
+            ([base, None, edge], None, None),
+        ] {
+            let mut p = Search {
+                role: "curve",
+                share: Some(0.5),
+                low: 100.0,
+                high: 102.0,
+                limit_found: true,
+                ..Search::default()
+            };
+            let decisions = bands.map(|p99| {
+                let look = Look { p99, ..Look::default() };
+                p.advance(50.0, 7, measured(&look, &good)).unwrap();
+                p.affected
+            });
+            assert_eq!(decisions, [None, second, last], "{bands:?}");
+            assert!(p.limit_confirmed());
+        }
     }
 
     #[test]
