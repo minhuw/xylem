@@ -609,6 +609,16 @@ On a NIC that does not measure `rx_missed`, `nic_rx_drops` reads:
     occurred; omitted if the wall clock was unavailable or invalid.
   - `late_sends_per_sec`: count of late sends (`lag > 100 µs`) in each
     1-second bucket from the start of the measurement window.
+  - The three `unblocked_late` counts sum to the thread's contribution to
+    `requests.unblocked_late_sends` (measured two-way sends more than 100 µs
+    late without transport write backpressure). Older reports omit this object.
+    - `no_pdu_overlap` counts sends whose connection released its last open
+      PDU by the intended send time or had no open PDU to release.
+    - `pdu_wait_upper_estimate` counts sends where that release came after
+      the intended send time and the transport accepted the request within
+      100 µs of release. The estimate includes stalls and gaps between PDUs.
+    - `late_after_pdu_release` counts sends where that release came after
+      the intended send time and acceptance came more than 100 µs later.
 - `cap_blocked_sends` counts open-loop arrivals, including unsent ones, that
   waited for a slot at `max_pending_per_connection`. With group dispatch,
   no connection on the shared schedule could take the arrival and at least

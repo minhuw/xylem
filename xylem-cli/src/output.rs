@@ -19,7 +19,7 @@ use xylem_core::connection::ConnectionReport;
 use xylem_core::stats::tuple_collector::{BucketLatencyHistogram, LatencyHistogram};
 use xylem_core::stats::{
     AggregatedStats, BreakdownClock, BreakdownSummary, OperationStats, PartSummary, RequestCounts,
-    SendLagSummary, SplitMissCounts, TupleStatsCollector, WorkerSendLagSummary,
+    SendLagSummary, SplitMissCounts, TupleStatsCollector, UnblockedLateSends, WorkerSendLagSummary,
     LATE_SEND_THRESHOLD,
 };
 use xylem_core::threading::LostConnections;
@@ -442,6 +442,9 @@ pub struct WorkerSendLag {
     /// Count of late sends (`lag > LATE_SEND_THRESHOLD`) in each 1-second
     /// bucket from the start of the measurement window
     pub late_sends_per_sec: Vec<u64>,
+    /// Unblocked late sends grouped by PDU release time, absent in older reports
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unblocked_late: Option<UnblockedLateSends>,
 }
 
 impl From<WorkerSendLagSummary> for WorkerSendLag {
@@ -450,6 +453,7 @@ impl From<WorkerSendLagSummary> for WorkerSendLag {
             max_us: micros(summary.max),
             max_at_unix_us: summary.max_at_unix_us,
             late_sends_per_sec: summary.late_sends_per_sec,
+            unblocked_late: Some(summary.unblocked_late),
         }
     }
 }

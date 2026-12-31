@@ -412,6 +412,8 @@ pub struct SentRequest {
     /// (or when the reconnect handshake started), set only when `lag` is
     /// `Some`
     pub sent_ns: Option<u64>,
+    /// Last PDU release on this socket at send time, or 0 before the first release.
+    pub last_pdu_release_ns: u64,
     /// Whether it is a measurement request: no warmup or setup request
     pub measured: bool,
     /// Whether a server response is expected (false for one-way writes)
@@ -768,6 +770,9 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     out_head: usize,
     /// What the protocol holds back of its driven bytes, as it last said
     rest: Rest,
+    /// When the last open message ended on this socket, even if no request
+    /// was queued yet. Zero until the first release.
+    last_pdu_release_ns: u64,
     /// How many bytes at the end of `out` came after the last piece of a
     /// message the protocol gives in pieces ([`Rest::OpenMessage`]): they
     /// wait for its end. 0 without such a message.
@@ -871,6 +876,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             out: Vec::new(),
             out_head: 0,
             rest: Rest::Nothing,
+            last_pdu_release_ns: 0,
             held: 0,
             owing: false,
             queued_bytes: 0,
@@ -1211,10 +1217,13 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         self.bytes.sent += accepted as u64;
         let at = self.out.len() - self.held;
         self.out.splice(at..at, piece[accepted..].iter().copied());
-        self.rest = rest;
         if rest != Rest::OpenMessage {
+            if self.rest == Rest::OpenMessage {
+                self.last_pdu_release_ns = crate::timing::time_ns();
+            }
             self.held = 0;
         }
+        self.rest = rest;
     }
 
     fn queue_metadata(&mut self, len: usize, request: Option<QueueMeta<ReqId>>, cap_blocked: bool) {
@@ -1435,6 +1444,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 bytes: request.len,
                 lag,
                 sent_ns,
+                last_pdu_release_ns: self.last_pdu_release_ns,
                 measured: !request.is_warmup && !request.is_setup,
                 expects_response: request.expects_response,
                 write_blocked: request.write_blocked,
@@ -3715,6 +3725,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         if let Some(state) = self.connection_states.get_mut(&id) {
             self.generation = self.generation.checked_add(1).expect("socket generation exhausted");
             state.generation = self.generation;
+            state.last_pdu_release_ns = 0;
             if state.on_heap && !state.in_setup {
                 if let Some(index) = state.dispatcher {
                     self.dispatchers[index].remove_idle(id);
@@ -5573,6 +5584,7 @@ mod tests {
             bytes: 2,
             lag: None,
             sent_ns: None,
+            last_pdu_release_ns: 0,
             measured: false,
             expects_response: true,
             write_blocked: false,
@@ -5584,6 +5596,47 @@ mod tests {
         let send_ns = |id: u64| state.requests.get(&id).unwrap().send_ts.clock_ns();
         assert_eq!(send_ns(1), send_ns(2), "one send timestamp");
         assert_eq!(sent[0].sent_ns, Some(send_ns(1)));
+    }
+
+    #[test]
+    fn only_ending_an_open_message_records_a_pdu_release() {
+        use crate::timing::{test_clock, time_ns};
+
+        let _clock = test_clock::TestClock::start();
+        let (_, mut pool) = fake_pool(false, 1);
+        let start = time_ns();
+        for rest in [Rest::WholeMessages, Rest::OpenMessage, Rest::OpenMessage] {
+            pool.send_piece(0, b"p", rest).unwrap();
+        }
+        assert_eq!(pool.get_state(0).unwrap().last_pdu_release_ns, 0);
+
+        // No request is queued yet. Giving a whole message afterwards does
+        // not move the release.
+        pool.send_piece(0, b"p", Rest::WholeMessages).unwrap();
+        pool.send_piece(0, b"p", Rest::Nothing).unwrap();
+        assert_eq!(pool.get_state(0).unwrap().last_pdu_release_ns, start + test_clock::TICK_NS);
+
+        pool.send_piece(0, b"p", Rest::OpenMessage).unwrap();
+        pool.queue_one_way(0, b"q", 1, false, Some(start), None).unwrap();
+        pool.send_piece(0, b"p", Rest::Nothing).unwrap();
+        assert_eq!(pool.get_state(0).unwrap().last_pdu_release_ns, start + 2 * test_clock::TICK_NS);
+        assert_eq!(time_ns(), start + 3 * test_clock::TICK_NS);
+        pool.close_for_reconnect(0).unwrap();
+        assert_eq!(pool.get_state(0).unwrap().last_pdu_release_ns, 0);
+    }
+
+    #[test]
+    fn each_send_captures_the_last_pdu_release_at_acceptance() {
+        let (_, mut pool) = fake_pool(false, 2);
+        let releases = [10, 20];
+        for release in releases {
+            pool.queue_request(0, b"q", release, false, None).unwrap();
+            pool.get_state_mut(0).unwrap().last_pdu_release_ns = release;
+            pool.flush().unwrap();
+        }
+        let mut sent = Vec::new();
+        pool.take_sent(&mut sent);
+        assert_eq!(sent.iter().map(|s| s.last_pdu_release_ns).collect::<Vec<_>>(), releases);
     }
 
     #[test]
@@ -5637,6 +5690,7 @@ mod tests {
             bytes: 3,
             lag: None,
             sent_ns: None,
+            last_pdu_release_ns: 0,
             measured: true,
             expects_response: true,
             write_blocked: true,

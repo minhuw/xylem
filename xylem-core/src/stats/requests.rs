@@ -236,6 +236,20 @@ pub struct SendLagSummary {
     pub max: Option<Duration>,
 }
 
+/// Disjoint counts of [`RequestCounts::unblocked_late_sends`] by the last
+/// PDU release on the connection as of request acceptance.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnblockedLateSends {
+    /// No PDU was released after the request came due.
+    pub no_pdu_overlap: u64,
+    /// The request came due before the last PDU release and was accepted within
+    /// [`LATE_SEND_THRESHOLD`] of release. Other delays may overlap.
+    pub pdu_wait_upper_estimate: u64,
+    /// The request came due before the last PDU release and was accepted more
+    /// than [`LATE_SEND_THRESHOLD`] after release.
+    pub late_after_pdu_release: u64,
+}
+
 /// Per-worker-thread open-loop send-lag diagnostics over the measurement window
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerSendLagSummary {
@@ -247,6 +261,8 @@ pub struct WorkerSendLagSummary {
     /// Count of late sends (`lag > LATE_SEND_THRESHOLD`) in each 1-second
     /// bucket from the start of the measurement window
     pub late_sends_per_sec: Vec<u64>,
+    /// Late sends on this thread that never encountered a blocked write.
+    pub unblocked_late: UnblockedLateSends,
 }
 
 #[cfg(test)]

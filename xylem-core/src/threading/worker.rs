@@ -13,8 +13,8 @@ use crate::connection::{
 };
 use crate::request_dump::RequestDumper;
 use crate::stats::{
-    project_unix_us, ReceivedAt, StatsRecorder, TupleStatsCollector, MAX_SAFE_INTEGER,
-    UNSENT_WALK_CAP,
+    project_unix_us, ReceivedAt, StatsRecorder, TupleStatsCollector, UnblockedLateSends,
+    LATE_SEND_THRESHOLD, MAX_SAFE_INTEGER, UNSENT_WALK_CAP,
 };
 use crate::threading::failure::{
     FailedConnection, FailureSource, LostConnections, ParseFailureReport, WorkerFailure,
@@ -312,6 +312,7 @@ struct ThreadSendLagTracker {
     /// Count of late sends (`lag > LATE_SEND_THRESHOLD`) in each 1-second
     /// bucket from `measure_start_ns`
     late_sends_per_sec: Vec<u64>,
+    unblocked_late: UnblockedLateSends,
     /// Number of 1-second buckets covering the measurement window
     measure_window_secs: usize,
 }
@@ -325,6 +326,7 @@ impl ThreadSendLagTracker {
         self.max_at_ns = None;
         self.measure_window_secs = 0;
         self.late_sends_per_sec.clear();
+        self.unblocked_late = UnblockedLateSends::default();
         if let Some(duration) = duration {
             let initial_secs = (duration.as_nanos().saturating_add(999_999_999) / 1_000_000_000)
                 .min(86_400) as usize;
@@ -351,7 +353,13 @@ impl ThreadSendLagTracker {
     }
 
     #[inline]
-    fn record(&mut self, lag: Option<Duration>, sent_ns: Option<u64>) {
+    fn record(
+        &mut self,
+        lag: Option<Duration>,
+        sent_ns: Option<u64>,
+        write_blocked: bool,
+        last_pdu_release_ns: u64,
+    ) {
         let Some(lag) = lag else {
             return;
         };
@@ -361,15 +369,25 @@ impl ThreadSendLagTracker {
             self.max_at_ns = sent_ns;
         }
         self.count += 1;
-        if lag > crate::stats::LATE_SEND_THRESHOLD {
-            let sec =
-                sent_ns.unwrap_or(self.measure_start_ns).saturating_sub(self.measure_start_ns)
-                    / 1_000_000_000;
+        if lag > LATE_SEND_THRESHOLD {
+            let sent_ns = sent_ns.expect("send lag requires a send timestamp");
+            let sec = sent_ns.saturating_sub(self.measure_start_ns) / 1_000_000_000;
             let sec = sec as usize;
             if sec >= self.late_sends_per_sec.len() {
                 self.late_sends_per_sec.resize(sec + 1, 0);
             }
             self.late_sends_per_sec[sec] += 1;
+            if !write_blocked {
+                let counts = &mut self.unblocked_late;
+                let intended_ns = sent_ns - lag_ns;
+                if last_pdu_release_ns <= intended_ns || last_pdu_release_ns > sent_ns {
+                    counts.no_pdu_overlap += 1;
+                } else if sent_ns - last_pdu_release_ns <= LATE_SEND_THRESHOLD.as_nanos() as u64 {
+                    counts.pdu_wait_upper_estimate += 1;
+                } else {
+                    counts.late_after_pdu_release += 1;
+                }
+            }
         }
     }
 
@@ -392,6 +410,7 @@ impl ThreadSendLagTracker {
             max: Duration::from_nanos(self.max_ns),
             max_at_unix_us,
             late_sends_per_sec,
+            unblocked_late: self.unblocked_late,
         })
     }
 }
@@ -2124,7 +2143,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                         sent.lag,
                         sent.write_blocked,
                     );
-                    self.send_lag.record(sent.lag, sent.sent_ns);
+                    self.send_lag.record(
+                        sent.lag,
+                        sent.sent_ns,
+                        sent.write_blocked,
+                        sent.last_pdu_release_ns,
+                    );
                     self.write_blocked_sends += u64::from(sent.write_blocked);
                 }
                 continue;
@@ -10990,7 +11014,13 @@ mod tests {
         );
         let late_total: u64 = summary.late_sends_per_sec.iter().sum();
         assert!(late_total > 0);
-        assert_eq!(late_total, worker.stats.request_counts_global().late_sends);
+        let counts = worker.stats.request_counts_global();
+        assert_eq!(late_total, counts.late_sends);
+        let split = summary.unblocked_late;
+        assert_eq!(
+            split.no_pdu_overlap + split.pdu_wait_upper_estimate + split.late_after_pdu_release,
+            counts.unblocked_late_sends
+        );
         assert_eq!(summary.late_sends_per_sec.len(), 1);
 
         // Missing, reversed, or overflowing wall-clock samples omit max_at_unix_us.
@@ -11074,17 +11104,41 @@ mod tests {
         tracker.start(epoch_ns, Some(Duration::from_secs(10)));
         tracker
             .set_wall_anchor(Some((1_700_000_000_000_000, epoch_ns)), Some(1_700_000_002_000_000));
-        // On-time send in sec 0 (not late)
-        tracker.record(Some(crate::stats::LATE_SEND_THRESHOLD), Some(epoch_ns + 100_000_000));
-        // Two late sends in sec 0, one late send (the max) in sec 1
-        tracker.record(Some(Duration::from_micros(250)), Some(epoch_ns + 200_000_000));
-        tracker.record(Some(Duration::from_micros(300)), Some(epoch_ns + 999_999_999));
-        tracker.record(Some(Duration::from_micros(5_000)), Some(epoch_ns + 1_250_000_000));
+        let at = |ns: u64| Some(epoch_ns + ns);
+        let lag = |us| Some(Duration::from_micros(us));
+        tracker.record(None, None, false, 0);
+        assert_eq!(tracker.summary(), None);
+        tracker.record(Some(LATE_SEND_THRESHOLD), at(100_000_000), false, 0);
+        // Blocked late sends still count in the time buckets.
+        tracker.record(lag(250), at(200_000_000), true, 0);
+        assert_eq!(tracker.unblocked_late, UnblockedLateSends::default());
+        tracker.record(lag(250), at(300_000_000), false, 0);
+        // Only releases in (intended_ns, sent_ns] overlap the send.
+        let sent_ns = epoch_ns + 999_999_999;
+        tracker.record(lag(300), Some(sent_ns), false, sent_ns - 300_000);
+        tracker.record(lag(300), Some(sent_ns), false, sent_ns + 1);
+        assert_eq!(tracker.unblocked_late.no_pdu_overlap, 3);
+        tracker.record(lag(300), Some(sent_ns), false, sent_ns);
+        tracker.record(lag(300), Some(sent_ns), false, sent_ns - 100_000);
+        assert_eq!(tracker.unblocked_late.pdu_wait_upper_estimate, 2);
+        let sent_ns = epoch_ns + 1_250_000_000;
+        tracker.record(lag(5_000), Some(sent_ns), false, sent_ns - 100_001);
         tracker.set_measure_window_end(epoch_ns + 2_000_000_000);
         let summary = tracker.summary().unwrap();
         assert_eq!(summary.max, Duration::from_micros(5_000));
         assert_eq!(summary.max_at_unix_us, Some(1_700_000_001_250_000));
-        assert_eq!(summary.late_sends_per_sec, vec![2, 1]);
+        assert_eq!(summary.late_sends_per_sec, vec![6, 1]);
+        assert_eq!(
+            summary.unblocked_late,
+            UnblockedLateSends {
+                no_pdu_overlap: 3,
+                pdu_wait_upper_estimate: 2,
+                late_after_pdu_release: 1,
+            }
+        );
+
+        tracker.start(epoch_ns, None);
+        assert_eq!(tracker.unblocked_late, UnblockedLateSends::default());
     }
 
     #[test]
