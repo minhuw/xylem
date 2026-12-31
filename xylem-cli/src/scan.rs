@@ -81,6 +81,18 @@ pub fn interval(blocks: &[Block]) -> Option<[f64; 3]> {
     }))
 }
 
+fn grouped_interval(seconds: &[Block], size: usize) -> Option<[f64; 3]> {
+    let mut blocks = Vec::with_capacity(seconds.len() / size);
+    for group in seconds.chunks(size) {
+        let mut block = Block::new();
+        for (&bin, &count) in group.iter().flatten() {
+            *block.entry(bin).or_default() += count;
+        }
+        blocks.push(block);
+    }
+    interval(&blocks)
+}
+
 #[derive(Default)]
 pub struct Look {
     pub p99: Option<[f64; 3]>,
@@ -177,37 +189,93 @@ impl Look {
         self.live_action(role).reason()
     }
 
+    fn precision(&mut self, blocks: &[Block], accuracy: f64, listed: bool) -> bool {
+        let within = |[q, l, u]: [f64; 3]| l >= (1.0 - accuracy) * q && u <= (1.0 + accuracy) * q;
+        if listed {
+            self.p99 = interval(blocks);
+            return self.p99.is_some_and(within);
+        }
+        if blocks.len() == 60 {
+            self.p99 = grouped_interval(blocks, 5);
+            return self.p99.is_some_and(within);
+        }
+        // The previous prefix contributes only its one-second interval.
+        let previous = if blocks.len() == 20 { 15 } else { 20 };
+        self.p99 = interval(blocks);
+        self.p99.is_some_and(within)
+            && interval(&blocks[..previous]).is_some_and(within)
+            && grouped_interval(blocks, 2).is_some_and(within)
+    }
+
     pub fn decide(
         &mut self,
         bins: &[(f64, f64)],
         blocks: &[Block],
         config: &crate::config::ProfileConfig,
-        probe: bool,
-        confirm: bool,
+        plan: &Search,
         cap: bool,
+        cap_blocked: bool,
     ) -> bool {
+        let scan = config.scan.as_ref().unwrap();
+        let listed = scan.rates.is_some();
+        let navigation = plan.role == "search";
+        let confirm = plan.role == "confirm";
+        let probe = navigation || confirm && plan.share.is_none();
+        let k = bins.len();
+        let width = config.stats.bucket_duration;
+        let due = if listed {
+            // The last block in the prefix can still be partial.
+            let duration = config.experiment.duration.unwrap();
+            let total = (duration.as_nanos() / width.as_nanos()) as usize;
+            [total / 8, total / 4, total / 2, total].contains(&k)
+        } else if plan.retry {
+            cap
+        } else if navigation {
+            cap_blocked || k >= 3
+        } else if confirm {
+            matches!(k, 15 | 30 | 60)
+        } else {
+            matches!(k, 20 | 30 | 60)
+        };
+        if !due {
+            return false;
+        }
+        let at = width.as_secs_f64() * k as f64;
+        // The proposed limit has just one precision check, at the full window.
+        let precise =
+            !probe && (!confirm || cap) && self.precision(blocks, scan.accuracy.unwrap(), listed);
+        if !listed && cap_blocked {
+            // A blocked send is separate evidence from the growth interval.
+            self.below = false;
+            self.reached = false;
+            self.decisions.push(serde_json::json!({
+                "at_secs": at, "text": "Cap-blocked send observed. Awaiting the finished outcome."
+            }));
+            return true;
+        }
         let limit = config.outcome.as_ref().unwrap().max_backlog_growth;
-        let accuracy = config.scan.as_ref().unwrap().accuracy.unwrap();
         let (s, h) = growth(bins, true);
         self.over = s - h > limit;
-        self.p99 = interval(blocks);
-        let within = |[q, l, u]: [f64; 3]| l >= (1.0 - accuracy) * q && u <= (1.0 + accuracy) * q;
-        self.reached = !probe && !self.over && blocks.len() >= 4 && self.p99.is_some_and(within);
         self.below = s + h < limit;
-        let holds = probe && self.below;
-        // Measure the proposed limit for the full window unless it overloads.
-        let accurate = self.reached && !confirm;
+        let holds = probe && k >= 5 && self.below;
+        self.reached = precise && !self.over && !plan.retry;
         let text = match () {
             _ if self.over => "Backlog growth above limit",
+            _ if holds => "Backlog growth below limit",
+            _ if cap && probe => "Duration cap, growth undecided",
             _ if cap && self.reached => "Duration cap, accuracy reached",
             _ if cap => "Duration cap, accuracy not reached",
-            _ if holds => "Backlog growth below limit",
-            _ if accurate => "Accuracy reached",
+            _ if self.reached => "Accuracy reached",
             _ => "Continue measuring",
         };
-        let at = config.stats.bucket_duration.as_secs_f64() * bins.len() as f64;
-        self.decisions.push(serde_json::json!({"at_secs":at, "text":format!("{text}. Growth interval [{:.5}, {:.5}].",s-h,s+h)}));
-        self.over || holds || accurate || cap
+        let text = format!("{text}. Growth interval [{:.5}, {:.5}].", s - h, s + h);
+        self.decisions.push(serde_json::json!({"at_secs": at, "text": text}));
+        let stop = self.over || holds || self.reached || cap;
+        // Keep the deciding prefix's p99 for diagnostics even on a growth-only stop.
+        if stop && (probe || confirm && !cap) {
+            self.p99 = interval(blocks);
+        }
+        stop
     }
 }
 
@@ -219,6 +287,8 @@ pub struct Search {
     pub share: Option<f64>,
     pub low: f64,
     high: f64,
+    peak_hint: Option<f64>,
+    check_carryover: bool,
     upwards: bool,
     search_steps: usize,
     pub limit_found: bool,
@@ -236,6 +306,12 @@ impl Search {
     pub fn new(search: bool) -> Self {
         let role = if search { "search" } else { "curve" };
         Self { role, ..Self::default() }
+    }
+
+    pub fn start(&mut self, scan: &crate::config::ScanConfig) -> f64 {
+        self.peak_hint = scan.peak_hint;
+        self.check_carryover = scan.check_carryover;
+        scan.peak_hint.map_or_else(|| scan.search_from.unwrap(), |peak| 0.90 * peak)
     }
 
     fn narrow_gap(&self) -> Option<f64> {
@@ -347,6 +423,9 @@ impl Search {
             _ if m.cap_blocked => Action::Capped,
             OutcomeKind::Over | OutcomeKind::Failed => Action::Over,
             _ if m.look.over => Action::Stop("Live overload disagreed with the finished outcome."),
+            _ if self.share == Some(1.0) && (m.shortened || kind != OutcomeKind::Good) => {
+                Action::Undecided
+            }
             OutcomeKind::Good | OutcomeKind::Undecided => m.look.live_action(self.role),
         }
     }
@@ -397,8 +476,12 @@ impl Search {
             self.over_rates.push(rate);
         }
         if self.role == "search" {
+            let hint = self.peak_hint.take();
             *(if over { &mut self.high } else { &mut self.low }) = rate;
             if self.high == 0.0 {
+                if let Some(peak) = hint {
+                    return Ok(Some(Self::step(peak, 1.02)?));
+                }
                 let factor = if self.upwards { 1.1 } else { 2.0 };
                 return Ok(Some(Self::step(rate, factor)?));
             }
@@ -434,10 +517,12 @@ impl Search {
                 return self.propose_limit(self.low);
             }
             self.limit_found = true;
-            self.order = vec![0.1, 0.2, 0.3, 0.4, 0.6, 0.7, 0.8, 0.9, 0.95];
+            self.order = vec![0.1, 0.3, 0.7, 0.8, 0.9, 0.95];
             self.order
                 .sort_by_key(|s| xylem_core::seed::derive_seed(seed, &format!("curve/{s}")));
-            self.order.insert(self.order.iter().position(|&s| s == 0.1).unwrap(), 0.5);
+            if self.check_carryover {
+                self.order.insert(self.order.iter().position(|&s| s == 0.1).unwrap(), 0.5);
+            }
         } else {
             let share = self.share.unwrap();
             if share == 1.0 {
@@ -459,7 +544,7 @@ impl Search {
                     return Ok(Some(self.high));
                 }
             }
-            if share == 0.5 {
+            if self.check_carryover && share == 0.5 {
                 self.halves.push(q);
                 self.affected = self.half_load_effect();
                 if self.halves.len() == 3 {
@@ -480,7 +565,10 @@ impl Search {
                 return Ok(Some(self.high));
             }
         }
-        let share = self.order.pop().or_else(|| self.middle()).unwrap_or(0.5);
+        let next = self.order.pop().or_else(|| self.middle());
+        let Some(share) = next.or(self.check_carryover.then_some(0.5)) else {
+            return Ok(None);
+        };
         self.role = if share == 0.5 { "repeat" } else { "curve" };
         self.share = Some(share);
         Ok(Some(self.low * share))
@@ -592,6 +680,140 @@ mod tests {
         };
         let result = outcome(if over { "over" } else { "good" }, "");
         plan.advance(rate, 7, measured(&look, &result)).unwrap().map(|(rate, _)| rate)
+    }
+
+    fn profile() -> crate::config::ProfileConfig {
+        serde_json::from_value(serde_json::json!({
+            "experiment": {"name": "scan", "duration": "60s"},
+            "stats": {"bucket_duration": "1s"},
+            "outcome": {"max_backlog_growth": 0.01},
+            "scan": {"search_from": 50, "accuracy": 0.05},
+            "traffic_groups": [], "output": {"format": "json", "file": "scan.json"}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn peak_hint_only_seeds_the_initial_bracket() {
+        let mut scan = profile().scan.unwrap();
+        let mut p = Search::new(true);
+        assert_eq!(p.start(&scan), 50.0);
+        scan.peak_hint = Some(100.0);
+        for (over, second, third) in [(true, 45.0, 67.5), (false, 102.0, 204.0)] {
+            let mut p = Search::new(true);
+            assert_eq!(p.start(&scan), 90.0);
+            assert_eq!(probe(&mut p, 90.0, over, 1.0), Some(second));
+            assert_eq!(probe(&mut p, second, false, 1.0), Some(third));
+        }
+    }
+
+    #[test]
+    fn flat_curve_completes_without_repeats_by_default() {
+        let mut p = Search::new(true);
+        let mut next = Some(p.start(&profile().scan.unwrap()));
+        while let Some(rate) = next {
+            assert_ne!(p.role, "repeat");
+            next = probe(&mut p, rate, rate > 100.0, 1.0);
+        }
+        assert!(p.limit_confirmed());
+        assert_eq!(p.affected, None);
+        let shares: Vec<_> = p.points.iter().map(|p| p.0).collect();
+        assert_eq!(shares, [0.1, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 1.0]);
+    }
+
+    fn live(plan: &Search, blocks: &[Block], slope: f64, blocked: bool) -> (Look, Vec<f64>) {
+        let cfg = profile();
+        let end = plan.cap(Duration::from_secs(60)).as_secs() as usize;
+        let mut look = Look::default();
+        let mut bins = Vec::new();
+        for k in 1..=end {
+            bins.push((k as f64, k as f64 * slope));
+            if look.decide(&bins, &blocks[..k], &cfg, plan, k == end, blocked) {
+                let times = look.decisions.iter().map(|d| d["at_secs"].as_f64().unwrap()).collect();
+                return (look, times);
+            }
+        }
+        panic!("no decision at the duration cap");
+    }
+
+    #[test]
+    fn navigation_stops_on_distinct_evidence_and_confirmation_waits() {
+        let mut blocks = vec![Block::from([(0, 100)]); 60];
+        let mut p = Search::new(true);
+        let (look, times) = live(&p, &blocks, 0.0, true);
+        assert_eq!(times, [1.0]);
+        assert!(!look.over && !look.below && !look.reached);
+        assert!(!look.decisions[0]["text"].as_str().unwrap().contains("Growth interval"));
+        let (look, times) = live(&p, &blocks, 1.0, false);
+        assert!(look.over && !look.reached);
+        assert_eq!(look.p99, interval(&blocks[..3]));
+        assert_eq!(times, [3.0]);
+        assert_eq!(live(&p, &blocks, 0.0, false).1, [3.0, 4.0, 5.0]);
+        p.retry = true;
+        assert_eq!(live(&p, &blocks, 0.0, true).1, [60.0]);
+
+        let mut p = checking_high(false);
+        assert_eq!(live(&p, &blocks, 1.0, false).1, [15.0]);
+        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
+        assert_eq!(live(&p, &blocks, 1.0, false).1, [15.0]);
+        blocks[..4].fill(Block::new()); // Only the five-second blocks are all nonempty.
+        let (look, times) = live(&p, &blocks, 0.0, false);
+        assert_eq!(times, [15.0, 30.0, 60.0]);
+        assert!(look.reached && look.below);
+        let result = outcome("undecided", "");
+        assert_eq!(p.advance(100.0, 7, measured(&look, &result)), Ok(Some((97.0, "Undecided"))));
+    }
+
+    #[test]
+    fn listed_rates_wait_for_complete_blocks_and_ignore_the_live_cap() {
+        let mut cfg = profile();
+        cfg.experiment.duration = Some(Duration::from_secs(96));
+        let scan = cfg.scan.as_mut().unwrap();
+        scan.rates = Some(vec![scan.search_from.take().unwrap()]);
+        let p = Search::new(false);
+        let bins: Vec<_> = (1..=12).map(|k| (k as f64, 0.0)).collect();
+        let blocks = vec![Block::from([(0, 100)]); 6];
+        let mut look = Look::default();
+        assert!(!look.decide(&bins[..11], &blocks, &cfg, &p, false, true));
+        assert!(look.decisions.is_empty());
+        assert!(look.decide(&bins, &blocks, &cfg, &p, false, true));
+        assert!(look.reached);
+    }
+
+    #[test]
+    fn precision_requires_every_prescribed_interval_at_each_look() {
+        let mut p = Search {
+            role: "curve",
+            share: Some(0.5),
+            ..Search::default()
+        };
+        for (index, tail, stop) in [
+            (5, 0, 20),
+            (5, 40, 30),  // Only 15/1 fails at 20s.
+            (17, 48, 30), // Only 20/2 fails at 20s. It is not required at 30s.
+            (17, 60, 60), // 20/1 still disqualifies the 30s look.
+        ] {
+            let mut blocks = vec![Block::from([(0, 1000)]); 60];
+            blocks[index] = Block::from([(0, 1000 - tail), (100, tail)]);
+            let (look, times) = live(&p, &blocks, 0.0, false);
+            assert_eq!(times.last(), Some(&(stop as f64)), "{index}, {tail}");
+            assert!(look.reached);
+            let expected = if stop == 60 {
+                grouped_interval(&blocks, 5)
+            } else {
+                interval(&blocks[..stop])
+            };
+            assert_eq!(look.p99, expected);
+        }
+        let blocks = vec![Block::from([(0, 100)]); 60];
+        let (look, times) = live(&p, &blocks, 1.0, false);
+        assert_eq!(times, [20.0]);
+        assert!(look.over && !look.reached);
+        assert!(!live(&p, &blocks, 0.0, true).0.reached);
+        p.retry = true;
+        let (look, times) = live(&p, &blocks, 0.0, false);
+        assert_eq!(times, [60.0]);
+        assert!(!look.reached);
     }
 
     fn first_high_low_and_half(p: &mut Search, low: f64, high: f64) {
@@ -759,7 +981,7 @@ mod tests {
             assert_eq!(p.advance(rate, 7, m), Ok(Some((rate, "Invalid. Retry at full duration"))));
             assert_eq!((p.role, p.share, p.limit_found), (role, share, found));
             assert!(p.retry && !p.limit_confirmed());
-            assert_eq!(p.cap(Duration::from_secs(192)), Duration::from_secs(192));
+            assert_eq!(p.cap(Duration::from_secs(60)), Duration::from_secs(60));
             // Even a second short report cannot schedule another retry.
             assert_eq!(p.advance(rate, 7, m), Err("The load was invalid."));
             assert!(!p.retry && !p.limit_confirmed());
@@ -811,6 +1033,7 @@ mod tests {
     #[test]
     fn a_recovered_confirmation_stays_invalid_but_only_valid_halves_count() {
         let mut p = checking_high(false);
+        p.check_carryover = true;
         let result = outcome("invalid", "window too short");
         let look = Look {
             below: true,
@@ -833,7 +1056,7 @@ mod tests {
             next = probe(&mut p, rate, false, 1.0);
         }
         assert_eq!(p.affected, Some(false));
-        assert_eq!(p.points.len(), 11);
+        assert_eq!(p.points.len(), 8);
     }
 
     #[test]
@@ -857,6 +1080,7 @@ mod tests {
             let mut p = Search {
                 role: "curve",
                 share: Some(0.5),
+                check_carryover: true,
                 low: 100.0,
                 high: 102.0,
                 limit_found: true,
@@ -881,6 +1105,7 @@ mod tests {
             high: 102.0,
             limit_found: true,
             points: vec![(1.0, Some(1.0))],
+            check_carryover: true,
             halves: vec![Some([1.0, 0.9, 1.1])],
             ..Search::default()
         };
@@ -925,6 +1150,7 @@ mod tests {
                 let mut p = Search {
                     role,
                     share: Some(share),
+                    check_carryover: true,
                     low: 100.0,
                     high: 102.0,
                     limit_found: true,
@@ -972,7 +1198,7 @@ mod tests {
                 p.confirmed_bracket(),
                 (!capped).then_some((100.0, mid, (mid - 100.0) / 100.0))
             );
-            assert_eq!((p.points.len(), p.halves.len()), (2, 1));
+            assert_eq!((p.points.len(), p.halves.len()), (2, 0));
         }
     }
 
@@ -1117,7 +1343,10 @@ mod tests {
     fn confirmation_retreat_repeats_and_steepest_midpoints() {
         for invalid in [false, true] {
             let mut p = Search::new(true);
-            let mut rate = 100.0;
+            let mut scan = profile().scan.unwrap();
+            scan.check_carryover = true;
+            scan.search_from = Some(100.0);
+            let mut rate = p.start(&scan);
             while p.role == "search" {
                 rate = probe(&mut p, rate, rate > 100.0, 1.0).unwrap();
             }
@@ -1146,7 +1375,9 @@ mod tests {
             assert_eq!(p.affected, Some(true));
             assert_eq!(p.points.len(), 14);
             assert!(order.windows(2).any(|s| s == [0.1, 0.5]));
-            assert_eq!(&order[10..], &[0.975, 0.9875, 0.99375, 0.5]);
+            assert_eq!(order[7], 0.975);
+            assert!(order[7..13].windows(2).all(|s| s[1] == (s[0] + 1.0) / 2.0));
+            assert_eq!(order.last(), Some(&0.5));
         }
     }
 }

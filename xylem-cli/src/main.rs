@@ -223,14 +223,15 @@ type ScanWorker<'a> = (
     Option<Duration>,
     &'a config::ProtocolConfig,
 );
-type Next = (StartTicket, PolicyConfig, Option<u64>, Option<Duration>);
+type Next = (StartTicket, PolicyConfig, Option<u64>, Option<Duration>, Duration);
 enum Event {
     Bucket(usize, Arc<AtomicU64>, ScanBucket),
     Done(Box<LoadReport>),
 }
 type LoadReport = (WorkerResult, bool, RunAbort, mpsc::Sender<Next>, Option<u64>, Option<u64>);
 
-type Job = (f64, Option<u64>, Option<Duration>, Option<&'static str>);
+const CURVE_COMPLETE: &str = "The curve is complete.";
+type Job = (f64, Option<u64>, Option<Duration>, Duration, Option<&'static str>);
 fn next_load(
     config: &mut ProfileConfig,
     completed: usize,
@@ -252,12 +253,12 @@ fn next_load(
             let rate = *list.get(completed).ok_or(("The list is complete.", Verdict::Pass))?;
             (rate, None)
         }
-        (None, _) => (scan.search_from.unwrap(), None),
+        (None, _) => (plan.start(scan), None),
         (Some((rate, m)), _) => {
             let (rate, why) = plan
                 .advance(rate, seed.unwrap_or_default(), m)
                 .map_err(|why| (why, Verdict::InvalidRun))?
-                .ok_or(("The curve is complete.", Verdict::Pass))?;
+                .ok_or((CURVE_COMPLETE, Verdict::Pass))?;
             (rate, Some(why))
         }
     };
@@ -268,7 +269,12 @@ fn next_load(
     } else {
         scan.pause
     };
-    let reserved = elapsed + pause + e.warmup + cap + e.drain_timeout;
+    let warmup = if completed == 0 || scan.rates.is_some() {
+        e.warmup
+    } else {
+        e.warmup.min(Duration::from_secs(if plan.role == "search" { 2 } else { 3 }))
+    };
+    let reserved = elapsed + pause + warmup + cap + e.drain_timeout;
     if scan.max_duration.is_some_and(|max| reserved > max) {
         if plan.retry {
             return Err((
@@ -283,7 +289,7 @@ fn next_load(
         _ => unreachable!(),
     }
     let seed = seed.map(|s| xylem_core::seed::derive_seed(s, &format!("scan/{completed}")));
-    Ok((next, seed, scan.accuracy.map(|_| cap), reason))
+    Ok((next, seed, scan.accuracy.map(|_| cap), warmup, reason))
 }
 
 fn run_scan(
@@ -297,18 +303,20 @@ fn run_scan(
     let start = std::time::Instant::now();
     let mut loads = Vec::new();
     let path = config.output.file.clone();
+    let mut warmup = config.experiment.warmup;
+    let search = config.scan.as_ref().unwrap().search_from.is_some();
     loop {
         let width = config.stats.bucket_duration;
         let tick = width.as_nanos() as u64;
         let duration = config.experiment.duration.unwrap();
         let total = (duration.as_nanos() / width.as_nanos()) as usize;
         let end = (plan.cap(duration).as_nanos() / width.as_nanos()) as usize;
-        let probe = plan.role == "search" || plan.role == "confirm" && plan.share.is_none();
+        let mut cap_blocked = false;
         let mut reports = Vec::new();
         let mut look = Look::default();
         let mut bins = vec![(0.0, 0.0); total];
-        let mut seen = vec![0; total];
-        let mut blocks = vec![Block::new(); 48];
+        let mut seen = vec![(0, false); total];
+        let mut blocks = vec![Block::new(); if search { total } else { 48 }];
         let mut chosen = None;
         while reports.len() < count {
             let event = rx.recv()?;
@@ -322,7 +330,7 @@ fn run_scan(
             if chosen.is_some() || k > end {
                 continue;
             }
-            let b = (k - 1) / (total / 48);
+            let b = (k - 1) / (total / blocks.len());
             for h in bucket.histogram.iter_recorded() {
                 let us = h.value_iterated_to().max(1) as f64 / 1000.0;
                 *blocks[b].entry(us.log(1.01).ceil() as i32).or_default() += h.count_at_value();
@@ -330,17 +338,15 @@ fn run_scan(
             let seconds = width.as_secs_f64();
             bins[k - 1].0 = k as f64 * seconds;
             bins[k - 1].1 += bucket.backlog as f64 / rate;
-            seen[k - 1] += 1;
-            let first = probe || plan.role == "confirm";
-            let due = if plan.retry {
-                k == end
-            } else {
-                [total / 8, total / 4, total / 2, total].contains(&k) || first && k == total / 16
-            };
-            if seen[k - 1] == count
-                && due
-                && look.decide(&bins[..k], &blocks[..=b], config, probe, first, k == end)
-            {
+            // A faster worker may already have reported a later, blocked bucket.
+            let (workers, blocked) = &mut seen[k - 1];
+            *workers += 1;
+            *blocked |= bucket.cap_blocked;
+            if *workers != count {
+                continue;
+            }
+            cap_blocked |= *blocked;
+            if look.decide(&bins[..k], &blocks[..=b], config, &plan, k == end, cap_blocked) {
                 // At least one bucket more, and none before the last that a worker has entered
                 let last = |seen: u64| (seen & !SCAN_STOP).max(k as u64 + 1).min(end as u64);
                 let seen = deadline
@@ -376,16 +382,21 @@ fn run_scan(
         let target = (group.target.clone(), group.protocol.clone());
         let file = path.with_extension(format!("load-{number:02}.json"));
         config.experiment.duration = Some(chosen.unwrap_or(duration));
-        let (result, sorted, written) = finish_load(config, results, accounts, target, &file)?;
+        let configured = std::mem::replace(&mut config.experiment.warmup, warmup);
+        let finished = finish_load(config, results, accounts, target, &file);
+        config.experiment.warmup = configured;
         config.experiment.duration = Some(duration);
+        let (result, sorted, written) = finished?;
         let (role, share) = (plan.role, plan.share);
         let elapsed = start.elapsed();
         let outcome = result.outcome.unwrap();
+        let cap_blocked = (search && cap_blocked)
+            || result.worker_threads.iter().any(|w| w.cap_blocked_sends > 0);
         let measurement = Measurement {
             look: &look,
             outcome: &outcome,
             timed_out: result.global.requests.timed_out,
-            cap_blocked: result.worker_threads.iter().any(|w| w.cap_blocked_sends > 0),
+            cap_blocked,
             shortened: chosen.is_some_and(|d| d < duration),
         };
         let next =
@@ -404,7 +415,7 @@ fn run_scan(
             "written_unix_us": written,
             "outcome": outcome.name, "next": reason}));
         if config.scan.as_ref().unwrap().accuracy.is_some() {
-            let fields = scan_accuracy_fields(role, share, &look, &outcome);
+            let fields = scan_accuracy_fields(role, share, &look, &outcome, cap_blocked);
             let entry = loads.last_mut().unwrap().as_object_mut().unwrap();
             entry.extend(fields.as_object().unwrap().clone());
         }
@@ -413,12 +424,12 @@ fn run_scan(
             return Ok(status);
         }
         let (seed, cap);
-        (rate, seed, cap, _) = next.unwrap();
+        (rate, seed, cap, warmup, _) = next.unwrap();
         // The whole pause follows the scan file, so that whoever waits for it can read counters
         std::thread::sleep(config.scan.as_ref().unwrap().pause);
         for (reply, ticket) in replies.into_iter().zip(StartGate::tickets(count, abort)) {
             reply
-                .send((ticket, config.traffic_groups[0].traffic_policy.clone(), seed, cap))
+                .send((ticket, config.traffic_groups[0].traffic_policy.clone(), seed, cap, warmup))
                 .map_err(|_| anyhow::anyhow!("Scan worker stopped"))?;
         }
     }
@@ -429,6 +440,7 @@ fn scan_accuracy_fields(
     share: Option<f64>,
     look: &Look,
     outcome: &output::Outcome,
+    cap_blocked: bool,
 ) -> serde_json::Value {
     json!({
         "role": role,
@@ -436,7 +448,7 @@ fn scan_accuracy_fields(
         "p99_us": look.p99.map(|p| p[0]),
         "p99_low_us": look.p99.map(|p| p[1]),
         "p99_high_us": look.p99.map(|p| p[2]),
-        "accuracy_reached": look.reached && outcome.name == "good",
+        "accuracy_reached": look.reached && outcome.name == "good" && !cap_blocked,
         "decisions": look.decisions,
     })
 }
@@ -456,6 +468,7 @@ fn write_index(
         let bracket = plan.confirmed_bracket().filter(|_| !invalid);
         top["limit_confirmed"] = bracket.is_some().into();
         if scan.search_from.is_some() {
+            top["curve_complete"] = matches!(ended, Some((CURVE_COMPLETE, Verdict::Pass))).into();
             top["limit_bracket"] = bracket.map(|(low, high, relative_gap)| {
                 json!({"low":low, "high":high, "relative_gap":relative_gap})
             }).into();
@@ -709,7 +722,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
 
     let (reports, scan, arrival_seed, cap) = if let Some(s) = &config.scan {
         let mut plan = Search::new(s.search_from.is_some());
-        let (rate, seed, cap, _) =
+        let (rate, seed, cap, ..) =
             match next_load(&mut config, 0, None, false, &mut plan, Duration::ZERO) {
                 Ok(job) => job,
                 Err((why, status)) => {
@@ -1091,13 +1104,14 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 reports
                     .send(Event::Done(Box::new(message)))
                     .map_err(|_| xylem_core::Error::Other("Scan controller stopped".into()))?;
-                let (gate, policy, arrival_seed, next_cap) = loop {
+                let (gate, policy, arrival_seed, next_cap, warmup) = loop {
                     match rx.try_recv() {
                         Ok(load) => break load,
                         Err(Empty) if !abort.is_set() => worker.poll_between_loads()?,
                         _ => return worker.finish_scan().map(|_| None),
                     }
                 };
+                worker.set_warmup(warmup);
                 worker.next_load(groups, &policy, arrival_seed)?;
                 // Scans have one group. Count loads even when the rate repeats.
                 scan_load += 1;
@@ -1970,19 +1984,19 @@ mod tests {
 
     #[test]
     fn scan_rejects_a_worker_that_missed_the_chosen_end() {
-        let mut cfg: ProfileConfig = serde_json::from_value(json!({
-            "experiment":{"name":"scan","duration":"48ms"}, "stats":{"bucket_duration":"1ms"},
-            "scan":{"search_from":1,"accuracy":0.05}, "outcome":{"max_backlog_growth":0.01},
-            "traffic_groups":[], "output":{"file":"unused.json"}
-        }))
-        .unwrap();
+        let mut cfg = search_profile(Path::new("unused.json"), "xylem-echo", 256);
         let (tx, rx) = mpsc::channel();
-        let deadline = Arc::new(AtomicU64::new(12));
-        for k in [1, 1, 2, 2, 3, 3] {
-            tx.send(Event::Bucket(k, deadline.clone(), ScanBucket::default())).unwrap();
-        }
-        for (id, length) in [(0, 12_000_000), (1, 13_000_000)] {
-            let mut stats = TupleStatsCollector::new(Default::default(), Duration::from_millis(1));
+        let deadline = Arc::new(AtomicU64::new(4));
+        for (id, length) in [(0, 5_000_000_000), (1, 6_000_000_000)] {
+            // The fast worker's cap at 4s must not stop an earlier all-worker prefix.
+            for k in 1..=4 {
+                let bucket = ScanBucket {
+                    cap_blocked: id == 0 && k == 4,
+                    ..Default::default()
+                };
+                tx.send(Event::Bucket(k, deadline.clone(), bucket)).unwrap();
+            }
+            let mut stats = TupleStatsCollector::new(Default::default(), cfg.stats.bucket_duration);
             stats.start_measurement(1);
             stats.end_measurement(1 + length);
             let thread = output::WorkerThread::new(id, xylem_core::threading::MemoryPolicy::none());
@@ -1990,14 +2004,15 @@ mod tests {
             let report = (result, false, RunAbort::default(), mpsc::channel().0, None, None);
             tx.send(Event::Done(Box::new(report))).unwrap();
         }
-        let err = run_scan(&mut cfg, 1.0, Search::new(true), 2, &Mutex::default(), rx).unwrap_err();
-        assert_eq!(err.to_string(), "Load 1, worker 1 measured 13ms instead of 12ms");
+        let err =
+            run_scan(&mut cfg, 10_000.0, Search::new(true), 2, &Mutex::default(), rx).unwrap_err();
+        assert_eq!(err.to_string(), "Load 1, worker 1 measured 6s instead of 5s");
     }
 
     fn search_profile(file: &Path, protocol: &str, pending: usize) -> ProfileConfig {
         let mut cfg: ProfileConfig = serde_json::from_value(json!({
-            "experiment":{"name":"scan","duration":"192s"},
-            "stats":{"bucket_duration":"4s","include_records":true},
+            "experiment":{"name":"scan","duration":"60s"},
+            "stats":{"bucket_duration":"1s","include_records":true},
             "outcome":{"max_backlog_growth":0.001},
             "scan":{"search_from":10000,"accuracy":0.05,"pause":"0s"},
             "output":{"format":"json","file":file},
@@ -2010,15 +2025,17 @@ mod tests {
         cfg
     }
 
+    fn read(path: &Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
     fn index_snapshot(
         cfg: &ProfileConfig,
         plan: &Search,
         ended: Option<(&str, Verdict)>,
     ) -> serde_json::Value {
         write_index(cfg, &[], plan, ended).unwrap();
-        let mut index: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&cfg.output.file).unwrap()).unwrap();
-        index["scan"].take()
+        read(&cfg.output.file)["scan"].take()
     }
 
     #[test]
@@ -2040,13 +2057,15 @@ mod tests {
                 limit: None,
                 backlog_growth: vec![],
             };
-            let fields = scan_accuracy_fields("curve", None, &look, &outcome);
-            assert_eq!(fields["accuracy_reached"], expected, "{name}, reached={reached}");
+            for capped in [false, true] {
+                let fields = scan_accuracy_fields("curve", None, &look, &outcome, capped);
+                assert_eq!(fields["accuracy_reached"], expected && !capped, "{name}, {reached}");
+            }
         }
     }
 
     #[test]
-    fn scan_index_before_the_first_load_only_adds_a_bracket_for_search() {
+    fn scan_index_before_the_first_load_only_adds_curve_fields_for_search() {
         let dir = tempfile::tempdir().unwrap();
         for (search, accuracy) in [(true, Some(0.05)), (false, Some(0.05)), (false, None)] {
             let mut cfg = search_profile(&dir.path().join("scan.json"), "xylem-echo", 256);
@@ -2055,6 +2074,7 @@ mod tests {
             scan.accuracy = accuracy;
             if !search {
                 scan.rates = Some(vec![scan.search_from.take().unwrap()]);
+                cfg.experiment.duration = Some(Duration::from_secs(48));
             }
             let mut plan = Search::new(search);
             let stop = next_load(&mut cfg, 0, None, false, &mut plan, Duration::ZERO).unwrap_err();
@@ -2067,6 +2087,7 @@ mod tests {
             }
             if search {
                 expected["limit_bracket"] = json!(null);
+                expected["curve_complete"] = json!(false);
             }
             assert_eq!(index_snapshot(&cfg, &plan, Some(stop)), expected);
         }
@@ -2128,6 +2149,7 @@ mod tests {
                 let index = index_snapshot(&cfg, &plan, ended);
                 assert_eq!(index["limit"], 100.0);
                 assert_eq!(index["limit_confirmed"], confirmed);
+                assert_eq!(index["curve_complete"], false);
                 assert_eq!(index.get("limit_bracket"), Some(&expected));
             }
         }
@@ -2138,7 +2160,7 @@ mod tests {
         let stop = ("The next load would exceed max_duration.", Verdict::Pass);
         for (max, expected) in [
             (budget - Duration::from_nanos(1), Err(stop)),
-            (budget, Ok((98.5, None, Some(cap), Some("Held")))),
+            (budget, Ok((98.5, None, Some(cap), Duration::ZERO, Some("Held")))),
         ] {
             cfg.scan.as_mut().unwrap().max_duration = Some(max);
             let mut plan = Search::new(true);
@@ -2164,7 +2186,7 @@ mod tests {
         use xylem_core::stats::{LatencyBreakdown, ReceivedAt};
 
         let mut cfg = search_profile(Path::new("unused.json"), "xylem-echo", 256);
-        // The first probe sees three flat buckets. The load ends one bucket later.
+        // Use the same finished outcome for the search and confirmation looks.
         let mut stats = TupleStatsCollector::with_start_time(
             SamplingPolicy::Unlimited,
             cfg.stats.bucket_duration,
@@ -2172,8 +2194,8 @@ mod tests {
         );
         let latency = Duration::from_micros(1);
         let split = LatencyBreakdown::user_space(latency);
-        for k in 0..4 {
-            let at = ReceivedAt { ns: k * 4_000_000_000, drained: false };
+        for k in 0..16 {
+            let at = ReceivedAt { ns: k * 1_000_000_000, drained: false };
             stats.record_response_at(0, 0, 8, latency, &split, at);
             stats.record_backlog_sample(0, 0);
         }
@@ -2239,10 +2261,12 @@ mod tests {
             }
             let (rate, ..) =
                 next_load(&mut cfg, 0, None, false, &mut plan, Duration::ZERO).unwrap();
-            let bins = [4.0, 8.0, 12.0].map(|t| (t, if over { t * 0.01 } else { 1e-6 }));
-            let blocks = bins.map(|_| Block::from([(0, 40_000)]));
+            let k = if role == "search" { 5 } else { 15 };
+            let bins: Vec<_> =
+                (1..=k).map(|t| (t as f64, if over { t as f64 * 0.01 } else { 0.0 })).collect();
+            let blocks = vec![Block::from([(0, 10_000)]); k];
             let mut look = Look::default();
-            assert!(look.decide(&bins, &blocks, &cfg, true, true, false));
+            assert!(look.decide(&bins, &blocks, &cfg, &plan, false, false));
             assert_eq!(look.over, over);
             let m = Measurement {
                 look: &look,
@@ -2252,7 +2276,7 @@ mod tests {
                 shortened: true,
             };
             let next = next_load(&mut cfg, 1, Some((rate, m)), false, &mut plan, Duration::ZERO);
-            assert_eq!(next.map(|job| (job.0, job.3)), expected, "{role}: {outcome:?}");
+            assert_eq!(next.map(|job| (job.0, job.4)), expected, "{role}: {outcome:?}");
             assert_eq!((look.over, look.below), (over, !over));
             assert_eq!(plan.invalid_confirmation, role == "confirm");
             assert_eq!(plan.low, if role == "confirm" { 9_800.0 } else { 0.0 });
@@ -2267,7 +2291,8 @@ mod tests {
         cfg.experiment.drain_timeout = Duration::from_secs(3);
         cfg.scan.as_mut().unwrap().pause = Duration::from_secs(2);
         let elapsed = Duration::from_secs(10);
-        let budget = Duration::from_secs(10 + 2 + 4 + 192 + 3);
+        let warmup = Duration::from_secs(2);
+        let budget = Duration::from_secs(10 + 2 + 2 + 60 + 3);
         let look = Look { below: true, ..Look::default() };
         let outcome = output::Outcome {
             name: "invalid".into(),
@@ -2280,7 +2305,8 @@ mod tests {
             cfg.scan.as_mut().unwrap().max_duration = Some(max);
             let mut plan = Search::new(true);
             let first = next_load(&mut cfg, 0, None, false, &mut plan, Duration::ZERO).unwrap();
-            assert_eq!(first.2, Some(Duration::from_secs(48)));
+            assert_eq!(first.2, Some(Duration::from_secs(15)));
+            assert_eq!(first.3, cfg.experiment.warmup);
             let m = Measurement {
                 look: &look,
                 outcome: &outcome,
@@ -2307,6 +2333,7 @@ mod tests {
                     first.0,
                     seed(1),
                     cfg.experiment.duration,
+                    warmup,
                     Some("Invalid. Retry at full duration")
                 ))
             );
@@ -2317,7 +2344,7 @@ mod tests {
             };
             let m = Measurement { outcome: &good, shortened: false, ..m };
             let job = next_load(&mut cfg, 2, Some((first.0, m)), false, &mut plan, elapsed);
-            assert_eq!(job, Ok((2.0 * first.0, seed(2), first.2, Some("Held"))));
+            assert_eq!(job, Ok((2.0 * first.0, seed(2), first.2, warmup, Some("Held"))));
             assert!(!plan.retry);
         }
     }
@@ -2330,22 +2357,22 @@ mod tests {
         let file = dir.path().join("scan.json");
         let mut cfg = search_profile(&file, "stream", 2);
         // Resume just above a known low. A blocked probe should confirm the
-        // high, even when it transferred no bytes. Each load lasts four buckets.
+        // high, even when it transferred no bytes.
         let mut plan = Search::new(true);
         plan.low = 9_800.0;
         let rate = cfg.scan.as_ref().unwrap().search_from.unwrap();
         let (tx, rx) = mpsc::channel();
         let (reply, _next) = mpsc::channel();
-        for blocked in [1001, 0] {
-            let deadline = Arc::new(AtomicU64::new(3));
-            for k in 1..=3 {
+        for (blocked, seconds) in [(1001, 6), (0, 16)] {
+            let deadline = Arc::new(AtomicU64::default());
+            for k in 1..=seconds {
                 tx.send(Event::Bucket(k, deadline.clone(), ScanBucket::default())).unwrap();
             }
             let mut stats =
                 TupleStatsCollector::new(SamplingPolicy::None, cfg.stats.bucket_duration);
             // No completion, TX entry or stalled connection to materialize the group.
             stats.record_unsent_with_write_blocked(0, 0, 1001, false, blocked);
-            stats.end_measurement(stats.experiment_start_ns() + 16_000_000_000);
+            stats.end_measurement(stats.experiment_start_ns() + seconds as u64 * 1_000_000_000);
             let thread = output::WorkerThread::new(0, xylem_core::threading::MemoryPolicy::none());
             let result = ((stats, Default::default()), thread);
             let report = (result, false, RunAbort::default(), reply.clone(), None, None);
@@ -2354,9 +2381,6 @@ mod tests {
         drop(tx);
         let status = run_scan(&mut cfg, rate, plan, 1, &Mutex::default(), rx).unwrap();
         assert_eq!(status, Verdict::InvalidRun);
-        let read = |path: &Path| -> serde_json::Value {
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-        };
         let index = read(&file);
         let scan = &index["scan"];
         let loads = scan["loads"].as_array().unwrap();
@@ -2391,6 +2415,7 @@ mod tests {
         Short,
         Missing,
         Capped,
+        LiveCap,
         TimedOut,
     }
 
@@ -2406,7 +2431,7 @@ mod tests {
             cfg.experiment.warmup = Duration::from_secs(4);
             cfg.experiment.drain_timeout = Duration::from_secs(4);
             let scan = cfg.scan.as_mut().unwrap();
-            scan.pause = Duration::from_secs(2);
+            scan.pause = Duration::from_secs(3);
             scan.max_duration = Some(Duration::from_secs(seconds));
         }
         let (tx, rx) = mpsc::channel();
@@ -2414,17 +2439,24 @@ mod tests {
         let mut deadlines = Vec::new();
         for &(_, seconds, probe) in rows {
             // Keep the deadline at the first look so it cannot hide an early stop.
-            let deadline = Arc::new(AtomicU64::new(3));
+            let deadline = Arc::new(AtomicU64::new(1));
             let width = cfg.stats.bucket_duration;
             let tick = width.as_nanos() as u64;
             let mut stats =
                 TupleStatsCollector::with_start_time(SamplingPolicy::Unlimited, width, 0);
-            // Flat 4s medians exceed 2% even at 192s. One reply leaves the span unmeasured.
-            let ns = if probe == Probe::Short { tick } else { 1_000 };
+            // Flat 2s medians exceed 2% even at 60s. One reply leaves the span unmeasured.
+            let ns = if probe == Probe::Short {
+                2 * tick
+            } else {
+                1_000
+            };
             let latency = Duration::from_nanos(ns);
             let split = LatencyBreakdown::user_space(latency);
-            for k in 1..=seconds / 4 {
-                let mut bucket = ScanBucket::default();
+            for k in 1..=seconds {
+                let mut bucket = ScanBucket {
+                    cap_blocked: probe == Probe::LiveCap,
+                    ..Default::default()
+                };
                 if k == 1 || probe == Probe::Short {
                     let at = ReceivedAt { ns: (k - 1) * tick, drained: false };
                     stats.record_sent(0, None, false);
@@ -2450,9 +2482,6 @@ mod tests {
         drop(tx);
         let status =
             run_scan(&mut cfg, 10_000.0, Search::new(true), 1, &Mutex::default(), rx).unwrap();
-        let read = |path: &Path| -> serde_json::Value {
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-        };
         let index = read(&file);
         let scan = &index["scan"];
         let loads = scan["loads"].as_array().unwrap();
@@ -2467,24 +2496,33 @@ mod tests {
         assert_eq!(scan.get("limit_bracket"), Some(&serde_json::Value::Null));
         assert_eq!(scan.get("limit"), Some(&serde_json::Value::Null));
         assert_eq!(scan["limit_confirmed"], false);
+        assert_eq!(scan["curve_complete"], false);
         assert!(scan["ended"].is_string());
         assert_eq!(loads.last().unwrap()["next"], scan["ended"]);
         for (i, &(rate, seconds, probe)) in rows.iter().enumerate() {
             if i > 0 {
-                let (_, policy, _, cap) = jobs.try_recv().unwrap();
+                let (_, policy, _, cap, warmup) = jobs.try_recv().unwrap();
                 let PolicyConfig::FixedRate { rate: scheduled, .. } = policy else {
                     panic!("expected fixed rate")
                 };
                 assert_eq!(scheduled, rate);
-                assert_eq!(cap, Some(Duration::from_secs(if seconds == 192 { 192 } else { 48 })));
+                assert_eq!(cap, Some(Duration::from_secs(if seconds == 60 { 60 } else { 15 })));
+                assert_eq!(warmup, Duration::ZERO);
             }
-            assert_eq!(deadlines[i].load(Ordering::Acquire), SCAN_STOP | (seconds / 4));
+            assert_eq!(deadlines[i].load(Ordering::Acquire), SCAN_STOP | seconds);
             let row = &loads[i];
             assert_eq!(row["role"], "search");
             assert_eq!(row["rate"], rate);
             assert_eq!(row["outcome"], "invalid");
             let last = row["decisions"].as_array().unwrap().last().unwrap();
-            assert_eq!(last["at_secs"], if seconds == 192 { 192.0 } else { 12.0 });
+            assert_eq!(
+                last["at_secs"],
+                if seconds == 60 {
+                    60.0
+                } else {
+                    (seconds - 1) as f64
+                }
+            );
             let load = read(&dir.path().join(row["file"].as_str().unwrap()));
             assert_eq!(load["experiment"]["duration_secs"], seconds as f64);
             assert_eq!(load["experiment"]["measured_duration_secs"], seconds as f64);
@@ -2507,38 +2545,40 @@ mod tests {
     #[test]
     fn scan_search_retries_a_missing_or_short_window_once_at_full_duration() {
         for first in [Probe::Missing, Probe::Short] {
-            check_invalid_search(&[(10_000.0, 16, first), (10_000.0, 192, Probe::Short)], None);
+            check_invalid_search(&[(10_000.0, 6, first), (10_000.0, 60, Probe::Short)], None);
         }
     }
 
     #[test]
     fn scan_search_reserves_warmup_full_retry_drain_and_pause() {
         check_invalid_search(
-            &[(10_000.0, 16, Probe::Short)],
-            Some((201, "The full-duration retry would exceed max_duration.", Verdict::InvalidRun)),
+            &[(10_000.0, 6, Probe::Short)],
+            Some((68, "The full-duration retry would exceed max_duration.", Verdict::InvalidRun)),
         );
     }
 
     #[test]
     fn scan_search_budget_stops_before_the_next_probe_without_a_limit() {
         check_invalid_search(
-            &[(10_000.0, 16, Probe::Capped)],
-            Some((57, "The next load would exceed max_duration.", Verdict::Pass)),
+            &[(10_000.0, 6, Probe::Capped)],
+            Some((23, "The next load would exceed max_duration.", Verdict::Pass)),
         );
     }
 
     #[test]
     fn scan_search_masked_cap_sets_high_and_masked_timeout_stops() {
-        check_invalid_search(
-            &[(10_000.0, 16, Probe::Capped), (5_000.0, 16, Probe::TimedOut)],
-            None,
-        );
+        for (seconds, probe) in [(2, Probe::LiveCap), (6, Probe::Capped)] {
+            check_invalid_search(
+                &[(10_000.0, seconds, probe), (5_000.0, 6, Probe::TimedOut)],
+                None,
+            );
+        }
         // If the first invalid had established a low, the cap would confirm 10k instead.
         check_invalid_search(
             &[
-                (10_000.0, 16, Probe::Missing),
-                (10_000.0, 192, Probe::Capped),
-                (5_000.0, 16, Probe::TimedOut),
+                (10_000.0, 6, Probe::Missing),
+                (10_000.0, 60, Probe::Capped),
+                (5_000.0, 6, Probe::TimedOut),
             ],
             None,
         );
@@ -2547,17 +2587,21 @@ mod tests {
     fn run_service_scan(
         file: &Path,
         slot: fn(usize, u64) -> u64,
-    ) -> (Verdict, Vec<(f64, Duration)>) {
+    ) -> (Verdict, Vec<(f64, Duration, Duration)>) {
         use xylem_core::stats::{LatencyBreakdown, ReceivedAt};
 
-        let mut cfg = search_profile(file, "xylem-echo", 4096);
-        let start = cfg.scan.as_ref().unwrap().search_from.unwrap();
-        let width = Duration::from_millis(10);
-        let duration = Duration::from_millis(960);
+        let mut cfg = search_profile(file, "xylem-echo", 100_000);
+        cfg.traffic_groups[0].connections_per_thread = 2;
+        let width = cfg.stats.bucket_duration;
+        let duration = cfg.experiment.duration.unwrap();
         cfg.experiment.seed = Some(7);
-        cfg.stats.bucket_duration = width;
-        cfg.experiment.duration = Some(duration);
+        cfg.experiment.warmup = Duration::from_secs(4);
+        cfg.experiment.drain_timeout = Duration::from_secs(300);
         cfg.validate().unwrap();
+        let mut plan = Search::new(true);
+        let (start, _, cap, warmup, _) =
+            next_load(&mut cfg, 0, None, false, &mut plan, Duration::ZERO).unwrap();
+        let cap = cap.unwrap();
 
         let (tx, rx) = mpsc::channel();
         let serve = move |load: usize, rate: f64, cap: Duration, deadline: Arc<AtomicU64>| {
@@ -2576,7 +2620,7 @@ mod tests {
                 let split = LatencyBreakdown::user_space(latency);
                 let at = ReceivedAt { ns, drained: ns >= end };
                 stats.record_sent(0, None, false);
-                stats.record_response_at(0, 0, 8, latency, &split, at);
+                stats.record_response_at(0, i as usize % 2, 8, latency, &split, at);
                 for bucket in &mut buckets[(sent / tick) as usize..(ns.min(end) / tick) as usize] {
                     bucket.backlog += 1;
                 }
@@ -2601,21 +2645,21 @@ mod tests {
             next.recv().ok()
         };
         let worker = std::thread::spawn(move || {
-            let mut jobs = vec![(start, duration / 4)];
-            let mut next = serve(1, start, duration / 4, Arc::default());
-            while let Some((ticket, policy, _, cap)) = next {
+            let mut jobs = vec![(start, cap, warmup)];
+            let mut next = serve(1, start, cap, Arc::default());
+            while let Some((ticket, policy, _, cap, warmup)) = next {
                 assert!(jobs.len() < 35, "unexpected extra load: {jobs:?}");
                 let PolicyConfig::FixedRate { rate, .. } = policy else {
                     unreachable!()
                 };
                 let cap = cap.unwrap();
-                jobs.push((rate, cap));
+                jobs.push((rate, cap, warmup));
                 next = serve(jobs.len(), rate, cap, ticket.deadline());
             }
             jobs
         });
-        let status =
-            run_scan(&mut cfg, start, Search::new(true), 1, &Mutex::default(), rx).unwrap();
+        let status = run_scan(&mut cfg, start, plan, 1, &Mutex::default(), rx).unwrap();
+        assert_eq!(cfg.experiment.warmup, warmup);
         (status, worker.join().unwrap())
     }
 
@@ -2623,32 +2667,29 @@ mod tests {
     fn scan_writes_false_accuracy_when_reached_load_finishes_non_good() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("scan.json");
-        // At half the proposed limit, 120 replies with identical latency fill the
-        // first six blocks. Hold the rest until the drain so the finished load overloads.
+        // At half the limit, one FIFO stalls after 7s. The other keeps latency
+        // flat through 20s, but by 60s the backlog clearly grows.
         let (status, _) = run_service_scan(&file, |load, i| {
-            if load == 12 && i >= 120 {
-                960_000_000 + (i - 120) * 500_000
+            if load == 12 && i >= 7_000 && i.is_multiple_of(2) {
+                60_000_000_000 + (i - 7_000) * 500_000
             } else {
                 i * 500_000
             }
         });
         assert_eq!(status, Verdict::Pass);
-        let read = |path: &Path| -> serde_json::Value {
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-        };
         let index = read(&file);
         let row = &index["scan"]["loads"][11];
         assert_eq!(row["role"], "curve");
         assert_eq!(row["share"], 0.5);
         let decisions = row["decisions"].as_array().unwrap();
         assert_eq!(decisions.len(), 1);
-        assert_eq!(decisions[0]["at_secs"], 0.12);
+        assert_eq!(decisions[0]["at_secs"], 20.0);
         assert!(decisions[0]["text"].as_str().unwrap().starts_with("Accuracy reached."));
         assert!(row["p99_us"].as_f64().unwrap() > 0.0);
         assert_eq!(row["p99_low_us"], row["p99_us"]);
         assert_eq!(row["p99_high_us"], row["p99_us"]);
         let load = read(&dir.path().join(row["file"].as_str().unwrap()));
-        assert_eq!(load["global"]["total_requests"], 120);
+        assert_eq!(load["global"]["total_requests"], 7_000 + (59_766 - 7_000) / 2);
         assert_eq!(load["outcome"]["reason"], "backlog growth, lower end");
         assert_eq!(load["outcome"]["name"], row["outcome"]);
         assert_eq!(row["outcome"], "over");
@@ -2665,8 +2706,7 @@ mod tests {
             i * if load % 2 == 0 { 500_000 } else { 2_000_000 }
         });
         assert_eq!((status, status.exit_code()), (Verdict::InvalidRun, 3));
-        let index: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let index = read(&file);
         let scan = &index["scan"];
         assert_eq!(scan["ended"], "The search exceeded the step limit.");
         assert_eq!(scan["limit_confirmed"], false);
@@ -2677,13 +2717,10 @@ mod tests {
     fn scan_search_confirms_a_deterministic_2000_rps_service_curve() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("scan.json");
-        let duration = Duration::from_millis(960);
+        let duration = Duration::from_secs(60);
         let (status, jobs) = run_service_scan(&file, |_, i| i * 500_000);
         assert_eq!(status, Verdict::Pass);
         assert_eq!(status.exit_code(), 0);
-        let read = |path: &Path| -> serde_json::Value {
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-        };
         let index = read(&file);
         let scan = &index["scan"];
         // Bisection from 10k first brackets 2k within 3% at [1992.1875, 2031.25].
@@ -2696,27 +2733,29 @@ mod tests {
         let gap = bracket["relative_gap"].as_f64().unwrap();
         assert!((gap - (2031.25 - LIMIT) / LIMIT).abs() < f64::EPSILON);
         assert!(gap <= 0.03);
-        assert_eq!(scan["loads_affect_each_other"], false);
+        assert_eq!(scan.get("loads_affect_each_other"), Some(&serde_json::Value::Null));
+        assert_eq!(scan["curve_complete"], true);
         assert_eq!(scan["ended"], "The curve is complete.");
         let loads = scan["loads"].as_array().unwrap();
-        assert_eq!(loads.len(), 24);
+        assert_eq!(loads.len(), 19);
         assert_eq!(jobs.len(), loads.len());
         let rates: Vec<_> = jobs.iter().map(|j| j.0).collect();
         let probes = [10_000.0, 5000.0, 2500.0, 1250.0, 1875.0, 2187.5, 2031.25, 1953.125, LIMIT];
         assert_eq!(rates[..9], probes);
         assert_eq!(rates[9..13], [2031.25, LIMIT, LIMIT / 2.0, 2031.25]);
         let mut shares = Vec::new();
-        for (i, &(rate, cap)) in jobs.iter().enumerate() {
+        for (i, &(rate, cap, warmup)) in jobs.iter().enumerate() {
             let row = &loads[i];
-            let role = match i {
-                0..=8 => "search",
-                9 | 10 | 12 => "confirm",
-                _ if i > 12 && rate == LIMIT / 2.0 => "repeat",
-                _ => "curve",
+            let (role, warmup_secs) = match i {
+                0 => ("search", 4),
+                1..=8 => ("search", 2),
+                9 | 10 | 12 => ("confirm", 3),
+                _ => ("curve", 3),
             };
             assert_eq!(row["role"], role);
             assert_eq!(row["rate"], rate);
             assert_eq!(cap, duration / if i < 9 { 4 } else { 1 });
+            assert_eq!(warmup, Duration::from_secs(warmup_secs));
             let share = row["share"].as_f64();
             assert_eq!(share, (i >= 10 && i != 12).then_some(rate / LIMIT));
             assert_eq!(row["accuracy_reached"], share.is_some());
@@ -2725,6 +2764,7 @@ mod tests {
             }
             let load = read(&dir.path().join(row["file"].as_str().unwrap()));
             let seconds = cap.as_secs_f64();
+            assert_eq!(load["experiment"]["warmup_secs"], warmup.as_secs_f64());
             assert_eq!(load["experiment"]["duration_secs"], seconds);
             assert_eq!(load["experiment"]["measured_duration_secs"], seconds);
             assert_eq!(load["traffic_groups"][0]["policy"], format!("fixed-rate({rate})"));
@@ -2740,7 +2780,14 @@ mod tests {
             let growth = &load["outcome"]["backlog_growth"][0];
             assert_eq!(growth["low"].as_f64().unwrap() > 0.001, over);
             assert_eq!(load["verdict"], "pass");
-            assert_eq!(row["outcome"], if over { "over" } else { "good" });
+            // At 10k and 5k, even the first median exceeds 2% of the 15s probe.
+            // Live growth still rules these rates out.
+            if i < 2 {
+                assert_eq!(row["outcome"], "invalid");
+                assert_eq!(load["outcome"]["reason"], "window too short");
+            } else {
+                assert_eq!(row["outcome"], if over { "over" } else { "good" });
+            }
             assert_eq!(load["outcome"]["name"], row["outcome"]);
             if let Some(next) = loads.get(i + 1) {
                 let why = if over { "Over" } else { "Held" };
@@ -2751,35 +2798,27 @@ mod tests {
             }
         }
         shares.sort_by(f64::total_cmp);
-        assert_eq!(shares, [0.1, 0.2, 0.3, 0.4, 0.5, 0.5, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95]);
+        assert_eq!(shares, [0.1, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95]);
     }
 
     #[test]
     fn scan_invalid_confirmation_stops_before_max_duration() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("scan.json");
-        let mut cfg: ProfileConfig = serde_json::from_value(json!({
-            "experiment":{"name":"scan","duration":"48ms"},
-            "stats":{"bucket_duration":"1ms","include_records":true},
-            "outcome":{"max_backlog_growth":0.01},
-            "scan":{"search_from":102,"accuracy":0.05,"pause":"2s","max_duration":"2s"},
-            "output":{"format":"json","file":file},
-            "traffic_groups":[{"name":"echo","protocol":"xylem-echo","target":"127.0.0.1:1",
-                "threads":[0],"connections_per_thread":1,"max_pending_per_connection":1,
-                "traffic_policy":{"type":"fixed-rate","rate":102.0}}]
-        }))
-        .unwrap();
-        cfg.validate().unwrap();
+        let mut cfg = search_profile(&file, "xylem-echo", 1);
+        let scan = cfg.scan.as_mut().unwrap();
+        scan.pause = Duration::from_secs(2);
+        scan.max_duration = Some(scan.pause);
 
         // Empty buckets show no growth, but no requests were measured.
         let (tx, rx) = mpsc::channel();
-        let deadline = Arc::new(AtomicU64::new(3));
-        for k in 1..=3 {
+        let deadline = Arc::new(AtomicU64::new(15));
+        for k in 1..=15 {
             tx.send(Event::Bucket(k, deadline.clone(), ScanBucket::default())).unwrap();
         }
         let mut stats = TupleStatsCollector::new(Default::default(), cfg.stats.bucket_duration);
         stats.start_measurement(1);
-        stats.end_measurement(4_000_001);
+        stats.end_measurement(16_000_000_001);
         let thread = output::WorkerThread::new(0, xylem_core::threading::MemoryPolicy::none());
         let result = ((stats, Default::default()), thread);
         let report = (result, false, RunAbort::default(), mpsc::channel().0, None, None);
@@ -2787,9 +2826,8 @@ mod tests {
         drop(tx);
         let mut plan = Search::new(true);
         plan.role = "confirm";
-        let status = run_scan(&mut cfg, 102.0, plan, 1, &Mutex::default(), rx).unwrap();
-        let index: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let status = run_scan(&mut cfg, 10_000.0, plan, 1, &Mutex::default(), rx).unwrap();
+        let index = read(&file);
         let scan = &index["scan"];
         assert_eq!(scan["loads"][0]["outcome"], "invalid");
         assert_eq!(status, Verdict::InvalidRun);
@@ -2809,6 +2847,9 @@ mod tests {
         cfg.traffic_groups[0].connections_per_thread = 13; // 26 FIFO connections across 2 workers
         cfg.scan.as_mut().unwrap().search_from = None;
         cfg.scan.as_mut().unwrap().rates = Some(vec![19.0, 19.0]);
+        cfg.experiment.duration = Some(Duration::from_secs(192));
+        cfg.experiment.warmup = Duration::from_secs(5);
+        cfg.stats.bucket_duration = Duration::from_secs(4);
         cfg.validate().unwrap();
         let width = cfg.stats.bucket_duration;
         let tick = width.as_nanos() as u64;
@@ -2857,9 +2898,6 @@ mod tests {
         let status =
             run_scan(&mut cfg, 19.0, Search::new(false), 2, &Mutex::default(), rx).unwrap();
         assert_eq!(status, Verdict::Pass);
-        let read = |p: &Path| -> serde_json::Value {
-            serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
-        };
         let index = read(&file);
         let loads = &index["scan"]["loads"];
         for (i, expected_growth) in [(0, 1.0 / 76.0), (1, 1.0)] {
@@ -2871,6 +2909,7 @@ mod tests {
                 "{text}"
             );
             let load = read(&dir.path().join(loads[i]["file"].as_str().unwrap()));
+            assert_eq!(load["experiment"]["warmup_secs"], 5.0);
             let reason = if i == 0 {
                 "backlog growth, lower end"
             } else {

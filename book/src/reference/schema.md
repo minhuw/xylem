@@ -8,7 +8,7 @@ A complete Xylem configuration file contains the following sections:
 
 ```text
 [experiment]       # Experiment metadata and duration
-[scan]             # Optional list of loads on the same connections
+[scan]             # Optional rate list or search on the same connections
 [[traffic_groups]] # One or more traffic generation groups with protocol_config
 [output]           # Output format and destination
 [stats]            # Optional statistics settings
@@ -449,10 +449,11 @@ process at `rate/T`, seeded per entry from `experiment.seed`. Each entry
 sends arrivals on its longest-idle connection. A connection is idle when
 setup is complete, its protocol is ready and its pipeline has room.
 An arrival due while none is idle waits for the first to free up, with
-its send lag and latency counted from its intended time, so it counts in
-`late_sends`; arrivals still waiting at the end of the window count in
-`unsent`. The schedule starts when the first connection is set up. Give the
-group enough connections to cover the rate times the latency, plus bursts.
+its send lag and latency counted from its intended time. A request sent
+more than 100 µs late counts in `late_sends`. Arrivals still waiting at the
+end of the window count in `unsent`. The schedule starts when the first
+connection is set up. Give the group enough connections to cover the rate
+times the latency, plus bursts.
 `closed-loop` takes no `dispatch`.
 
 ```toml
@@ -504,10 +505,35 @@ the ramp in its [`warmup_ramp`](../guide/output-formats.md#request-accounting).
 
 ### Scan
 
-`[scan]` takes a nonempty `rates` array of positive rates in requests per second and
-an optional `pause` (default `"2s"`). Rates must reach `warmup_ramp.start_rate` if set.
-Use a single `fixed-rate` or `poisson` group on persistent TCP, Unix or ntcp connections, JSON output
-and [outcome](#run-outcome) with `max_backlog_growth`. Omit `[thresholds]`. See the [example](../guide/configuration/workload.md#scan).
+Use `[scan]` with one `fixed-rate` or `poisson` group on persistent TCP,
+Unix or ntcp connections, JSON output and [outcome](#run-outcome) with
+`max_backlog_growth`. Omit `[thresholds]`. Choose either `rates` or
+`search_from`. Rates are positive finite numbers in requests per second for
+the whole group. See the [examples](../guide/configuration/workload.md#scan).
+
+- `rates` lists one or more loads in order. Each rate must reach
+  `warmup_ramp.start_rate` if set. Each load uses `experiment.warmup` and
+  runs for `experiment.duration` unless you set `accuracy`. With `accuracy`,
+  the duration must divide into 48 equal blocks of whole `stats.bucket_duration`
+  buckets. Xylem checks p99 after 6, 12, 24 and 48 blocks.
+- `search_from` is required for adaptive search and sets the starting rate
+  when `peak_hint` is absent. Search also requires `accuracy`, exactly
+  `experiment.duration = "60s"` and `stats.bucket_duration = "1s"`.
+  Omit `warmup_ramp`.
+- `accuracy` is a fraction strictly between 0 and 1, such as `0.05` for ±5%.
+  It requires `user` or `nic` timestamps.
+- `peak_hint` (optional positive finite `f64`, search only) gives the total
+  rate from a matching closed-loop run. Xylem starts at 90% of the hint
+  and tries 102% if that holds.
+- `check_carryover` (boolean, default `false`, search only) adds two
+  half-load repeats to check whether earlier loads affect later ones.
+
+Search uses the configured warm-up for the first load. For later loads it
+caps that warm-up at 2 seconds for `search` and 3 seconds for other roles.
+Both lists and searches keep the full `experiment.drain_timeout` and wait
+`pause` (default `"2s"`) between loads.
+
+#### Scan files
 
 For `output.file = "run.json"`, each load gets a full `run.load-01.json`,
 `run.load-02.json`, etc. The index `run.json` lists files, rates, measurement
@@ -519,57 +545,96 @@ Each load also records `warmup_start_unix_us` when the first worker starts warm-
 results are ready to write and `written_unix_us` when the load file is written.
 The time to the next warm-up includes writing the index, the pause and the start delay.
 
-Use either `rates` or a positive starting rate `search_from`. The latter refuses
-`warmup_ramp` and requires `accuracy`, a fraction strictly between 0 and 1. With `rates`, omit `accuracy`
-for fixed lengths. With accuracy, use user or `nic` timestamps and divide the
-maximum duration into 48 equal blocks of whole `stats.bucket_duration` buckets.
+With `accuracy`, the index records each load's `role`, `share` as a fraction
+of the proposed limit when applicable, live `decisions` and the last p99
+estimate and bounds when available. Each decision's `at_secs` gives the
+length of the prefix checked. An early decision leaves at least one more
+bucket before the window closes at a bucket edge, subject to the load's cap.
 
-A curve load checks the 99% p99 interval at 6, 12, 24 and 48 blocks. A search
-probe normally checks growth at 3, 6 and 12 blocks. Confirmations use all five looks.
+#### Adaptive search
+
 Xylem compares backlog growth with `outcome.max_backlog_growth`. Live checks
-use a 99% interval relative to the requested rate. The finished outcome uses a 95%
-interval relative to the actual offered rate.
-An early decision closes the window at a bucket edge,
-subject to the duration cap. The index records each load's role, share as a
-fraction, live `decisions`, and p99 estimate and bounds at the deciding look.
+use a nominal 99% interval relative to the requested rate. The finished
+[outcome](../guide/thresholds.md#run-outcome) uses a 95% interval relative
+to the actual offered rate.
 
-`accuracy_reached` is true only when the live p99 interval at the deciding
-look meets the requested `accuracy` and the finished load's outcome is `good`.
-It stays false for search probes, upper confirmation checks (`role = "confirm"`
-and `share = null`) and loads with fewer than four blocks. A live overload at
-the deciding look keeps it false even if the finished outcome is `good`.
-The same rules apply at the duration cap, where a confirmation of the
-proposed limit (`share = 1.0`) can qualify.
+- A `search` probe has a 15-second cap except on a full retry. A due send
+  blocked by the pending request cap can end a probe early, even before
+  the first growth check. Send lag alone does not establish that a send
+  was cap-blocked. Starting at 3 seconds, Xylem checks each second whether
+  the lower growth bound exceeds the limit. From 5 seconds it also checks
+  for a tentative hold when the upper bound falls below the limit.
+- Xylem halves the rate if it starts too high or doubles it as needed to
+  bracket the limit, then bisects at the arithmetic midpoint until
+  `(high - low) / low <= 0.03`.
+- Xylem rechecks `high` twice (`role = "confirm"`, `share = null`), once
+  before `low` and once after the first half-load. Both must show overload.
+  Each recheck looks at 15, 30 and 60 seconds as needed.
+- At `low` (`role = "confirm"`, `share = 1.0`), Xylem measures for the full
+  60 seconds unless it detects overload. Holding requires a live upper bound
+  below the growth limit and a finished `good` outcome.
 
-With `search_from`, `next` explains how Xylem used the live checks and the
-finished load. The load keeps its usual [outcome](../guide/thresholds.md#run-outcome).
-A timed-out request stops the search with status 3 even if another check
-determined the outcome. A finished `over` or `failed` rules out the rate
-regardless of the live check. If the live check indicated overload and the
-finished outcome is `good` or `undecided`, the search stops with status 3.
-A live overload or a send blocked by the pending request cap rules out the
-rate even when the finished outcome is `invalid` because the window was too
-short or backlog growth went unmeasured.
+The curve includes 10%, 30%, 50%, 70%, 80%, 90%, 95% and 100% of `low`.
+When neighbouring p99s differ by a factor greater than 1.5, Xylem adds
+midpoints between their rates, largest ratio first, up to 14 distinct
+rates. With `check_carryover = true`, it repeats 50% just after 10% and
+at the end.
 
-An `invalid` probe never raises the lower bound. If the only problem is
-`window too short` or `backlog not measured` and the load ended early, Xylem
-can retry it once at the same rate, role and share. The retry takes its only
-live look at the end of `experiment.duration`. If the retry would exceed
-`max_duration` or a full window still lacks data without evidence of overload,
-the search ends inconclusively with status 3. Other invalid outcomes,
-including `client idle time` and `client idle time not measured`, also stop
-the search with status 3. A fixed `rates` list continues after an invalid load.
+#### P99 precision
 
-If either upper check or any load at share 1.0 is `invalid`, `limit_confirmed`
-stays false even if Xylem later finds a `limit`. At shares below 1.0, a live
-overload, a cap-blocked send or an `over` or `failed` outcome also rules out
-confirmation. This includes the first half-load and its repeats. Xylem excludes
-invalid loads from curve interpolation and from the comparison of half-load
-intervals.
+For each latency, Xylem averages the fraction of requests above it across
+blocks. The p99 bounds use the outer crossings of 1% by the nominal 99%
+band for that fraction. Each check requires both bounds to lie within
+±`accuracy` of its own p99 estimate. A curve load can stop early for
+precision only if every check at that look passes.
 
-`scan.loads_affect_each_other` compares the p99 intervals at `share = 0.5`
-using a fixed 5% margin independent of `scan.accuracy`. It is `true` as soon
-as one valid interval's lower bound exceeds 1.05 times another's upper bound.
+For an adaptive curve load, each pair below gives the prefix in seconds
+from the start of measurement and the block length in seconds.
+
+| Look | Prefix / block length checked | Reported interval |
+|---|---|---|
+| 20 s | 15 / 1, 20 / 1, 20 / 2 | 20 / 1 |
+| 30 s | 20 / 1, 30 / 1, 30 / 2 | 30 / 1 |
+| 60 s | 60 / 5 | 60 / 5 |
+
+The 60-second check also applies at `share = 1.0`. A load's
+`accuracy_reached` is true only if the deciding look meets the precision
+rule, the finished outcome is `good` and there was no live overload or
+cap-blocked send. It stays false for search probes, upper rechecks,
+full retries and loads with fewer than four blocks.
+
+#### Search outcomes
+
+Each load keeps its usual outcome. `next` explains how Xylem used it and
+the live checks. A timed-out request stops the search with status 3 even
+if another check determined the outcome. A finished `over` or `failed`
+rules out the rate, including a failure for `write-blocked sends`. If live
+growth showed overload but the finished outcome is `good` or `undecided`
+without a cap-blocked send, the search stops with status 3.
+
+An `invalid` load never raises the lower bound. For `window too short` or
+`backlog not measured`, a live overload or a cap-blocked send still rules
+out the rate. Without that evidence, Xylem can retry a shortened load once
+at the same rate, role and share. The retry takes its only live look at
+60 seconds. If the retry would exceed `max_duration` or a full window still
+lacks data without evidence of overload, the search ends with status 3.
+Other invalid outcomes also stop the search with status 3. These include
+`unblocked late sends`, a failed `late_sends` validity check,
+`client idle time` and `client idle time not measured`. A fixed `rates`
+list continues after an invalid load.
+
+If either upper check or any load at `share = 1.0` is `invalid`,
+`limit_confirmed` stays false even if Xylem later finds a `limit`. A
+cap-blocked send with a `good` or `undecided` outcome also rules out
+confirmation. Below `share = 1.0`, any live overload, cap-blocked send or
+`over` or `failed` outcome does so, including at the first half-load and
+its repeats. Xylem excludes invalid loads from curve interpolation and
+from the comparison of half-load intervals.
+
+`scan.loads_affect_each_other` is `null` when `check_carryover` is off.
+When enabled, Xylem compares p99 intervals at `share = 0.5` using a fixed
+5% margin independent of `scan.accuracy`. The result is `true` as soon as
+one valid interval's lower bound exceeds 1.05 times another's upper bound.
 It is `false` only when all three valid intervals are available and each
 upper bound is at most 1.05 times the lower bound of each of the other two.
 Otherwise it is `null`. Overlap alone does not establish equivalence.
@@ -583,32 +648,34 @@ With `search_from`, the index always includes `scan.limit_bracket`. When
 For all other `search_from` results, `scan.limit_confirmed` is false and
 `scan.limit_bracket` is JSON `null`. This includes a pending retry and any
 stop with status 3. Revoking confirmation leaves the numeric `scan.limit` in
-place. For a `rates` list, the index omits `scan.limit_bracket` with or
-without `accuracy`.
+place.
+
+`scan.curve_complete` is a boolean. It is `true` only when Xylem finishes
+the planned sequence, including any midpoints and requested repeats. It is
+`false` while work is pending or the curve is partial. Check
+`scan.limit_confirmed` separately for the bracket and each load's
+`accuracy_reached` for precision. A `rates` list omits `scan.curve_complete`
+and `scan.limit_bracket` with or without `accuracy`.
+
+#### When a scan stops
 
 If the search cannot make progress, it stops with status 3. `scan.ended`
 and the last load's `next` give the same reason.
 
-- `The search repeated the same unresolved bracket.` Confirmation sent the
-  same pair of bounds back for bisection twice, even across restarts.
-- `The search failed to narrow the bracket.` The first widened bracket that
-  confirmation sends back for bisection sets the initial width (`high - low`).
-  Each later bracket sent back must be at most 75% as wide as the narrowest
-  so far and must not contain any earlier one. Both checks start over on
-  each upward restart.
+- `The search exceeded the step limit.` Xylem allows 30 steps to narrow
+  and confirm the bracket, counting the first overload.
 - `The search cannot bisect the bracket further.` The midpoint falls on a bound.
 - `The search cannot advance the rate further.` The next step would leave the
   rate unchanged or take it outside the range of positive finite rates.
-  The first held upper rate can restart the search freely. A later restart
-  fails with the same reason if the held upper rate is less than 1.5% above
-  the one that last restarted the search.
 
-Optional `max_duration` stops before a load whose preceding pause, warm-up,
-maximum window and full drain timeout would not fit. The first load has no
-preceding pause. Except for the full-duration retry above, this stop exits 0
-with `The next load would exceed max_duration.` If the search has yet to find
-a limit, both `scan.limit` and `scan.limit_bracket` are `null`. A budget stop
-during the curve preserves a confirmed bracket.
+With `max_duration`, Xylem starts a load only if the remaining time covers
+its preceding pause, warm-up, full measurement cap and full drain timeout.
+The first load has no preceding pause. Even `max_duration = "600s"` can
+leave a partial curve. If the next load would exceed the budget, Xylem
+exits 0 with `The next load would exceed max_duration.` A full retry that
+would exceed the budget exits 3 instead. Before Xylem finds a limit, both
+`scan.limit` and `scan.limit_bracket` are `null`. A budget stop during the
+curve preserves a confirmed bracket.
 
 ### Sampling Policy
 

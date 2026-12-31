@@ -45,12 +45,18 @@ pub const SCAN_STOP: u64 = 1 << 63;
 pub struct ScanBucket {
     pub histogram: hdrhistogram::Histogram<u64>,
     pub backlog: u64,
+    /// A measured arrival has waited on the pending cap by this boundary.
+    pub cap_blocked: bool,
 }
 
 impl Default for ScanBucket {
     fn default() -> Self {
         let histogram = hdrhistogram::Histogram::new_with_max(u64::MAX, 2).unwrap();
-        Self { histogram, backlog: 0 }
+        Self {
+            histogram,
+            backlog: 0,
+            cap_blocked: false,
+        }
     }
 }
 
@@ -1303,6 +1309,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                 let epoch = self.send_lag.measure_start_ns;
                 let mut bucket = std::mem::take(self.live.as_mut().unwrap());
                 bucket.backlog = scan_backlog;
+                let active = |id| !self.protocols[&id].is_done();
+                bucket.cap_blocked = self.cap_blocked_sends > 0
+                    || self.pool.has_scan_cap_wait(epoch..self.next_bucket, active);
                 if !send(((self.next_bucket - epoch) / width) as usize, bucket) {
                     return Err(crate::Error::Other("Scan controller stopped".into()));
                 }
@@ -4416,6 +4425,35 @@ mod tests {
         worker.advance_scan(start + 5 * width.as_nanos() as u64).unwrap();
         assert_eq!(*buckets.lock().unwrap(), [(1, 0), (2, 0), (3, 0), (4, 1), (5, 0)]);
         assert_eq!(worker.stats.backlog_series(0), &[1, 1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_stalled_scan_reports_the_cap_only_after_a_measured_arrival_is_due() {
+        use crate::scheduler::FixedRatePolicy;
+        let _clock = timing::test_clock::TestClock::start();
+        for group in [false, true] {
+            let factory = FakeFactory::default();
+            let mut worker = if group {
+                group_worker(&factory, 1, 1, Box::new(FixedRatePolicy::new(250.0)))
+            } else {
+                fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::fixed_rate(250.0)))
+            };
+            // The peer never answers the 0 ms warmup request. Skip the 4 ms
+            // arrival. The 8 ms arrival first counts at the 9 ms boundary.
+            let width = Duration::from_millis(1);
+            worker.scanning = true;
+            worker.set_warmup(6 * width);
+            let (tx, rx) = std::sync::mpsc::channel();
+            worker.stream_buckets(
+                width,
+                4 * width,
+                Box::new(move |_, bucket| tx.send(bucket.cap_blocked).is_ok()),
+            );
+            worker.run().unwrap();
+            let evidence = rx.try_iter().collect::<Vec<_>>();
+            assert_eq!(evidence, [false, false, true, true], "group={group}");
+            assert_eq!(worker.cap_blocked_sends(), 1, "group={group}");
+        }
     }
 
     #[test]

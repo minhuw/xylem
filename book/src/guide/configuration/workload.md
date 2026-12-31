@@ -249,25 +249,61 @@ The two loads at 1000 requests per second get different
 occupy positions 0 and 2. If two adaptive scans take different paths, the
 same rate can fall at different positions and draw different requests.
 
-To find the limit and measure a curve, replace `rates` with `search_from = 1000`
-and `accuracy = 0.05`. Set `experiment.duration = "240s"` for one-second buckets.
-Xylem doubles the rate until it detects overload, then bisects until the
-upper rate is within 3% of the lower rate. To confirm the bracket, Xylem
-checks the upper rate, the proposed limit, half that limit and the same
-upper rate again. Both upper checks must show overload. Xylem measures
-at the proposed limit for the full duration unless it detects overload.
-The limit holds only if the entire 99% interval for [backlog growth](../thresholds.md#run-outcome)
-lies below `max_backlog_growth`. Live checks express growth as a share of the requested rate.
+### Find the limit and measure a curve
 
-The first time the upper rate holds at either check, Xylem restarts the
-search. For each later restart, the upper rate that holds must be at least
-1.5% higher than the one that last restarted the search. Otherwise Xylem
-stops with status 3 and `The search cannot advance the rate further.`
+This example keeps the same traffic policy and `[outcome]` settings.
+Adaptive search requires exactly 60 seconds per full window and
+one-second buckets.
 
-On each restart, the held rate becomes the lower bound. Xylem drops the old
-upper bound and resumes the search in 10% steps upwards. If an upper check
-stays undecided at the cap, Xylem tries 3% higher. Overload there makes the
-higher rate the new upper bound.
+```toml
+[experiment]
+name = "search"
+duration = "60s"
+warmup = "5s"
+
+[traffic_groups.traffic_policy]
+type = "fixed-rate"
+rate = 1000.0
+
+[stats]
+include_records = true
+bucket_duration = "1s"
+
+[outcome]
+max_backlog_growth = 0.01
+
+[scan]
+search_from = 1000
+accuracy = 0.05
+peak_hint = 10000.0
+check_carryover = false
+max_duration = "600s"
+```
+
+Use `peak_hint` only if you have the total requests per second from a
+closed-loop run with the same workload, target and connections. Here Xylem
+tries 90% of that rate (9000), then 102% (10200) if the first rate holds.
+Without a hint it starts at `search_from`, which is required either way.
+Xylem halves the rate if it starts too high or doubles it as needed to find
+an upper bound. It then tries the arithmetic midpoint of the bounds until
+the upper rate is within 3% of the lower one.
+
+The first load gets the full five-second warm-up. Later search probes get
+two seconds and other loads get three. Each search probe measures for up
+to 15 seconds unless retried at full duration. To confirm the bracket,
+Xylem checks the upper rate, the proposed limit, half that limit and the
+same upper rate again. Both upper checks must show overload. Each starts
+checking at 15 seconds and can continue to 30 and 60 seconds.
+
+Xylem measures the proposed limit for all 60 seconds unless it detects
+overload. The rate holds only if the live upper bound for
+[backlog growth](../thresholds.md#run-outcome) is below `max_backlog_growth`
+and the finished outcome is `good`.
+
+If either upper check holds, that rate becomes the lower bound. Xylem drops
+the old upper bound and resumes the search in 10% steps upwards. If an upper
+check stays undecided at the cap, Xylem tries 3% higher. Overload there makes
+the higher rate the new upper bound.
 
 At the proposed limit, overload makes that rate the new upper bound. On
 overload or an undecided result at the cap, Xylem proposes a rate 3% lower.
@@ -281,18 +317,28 @@ then repeats the full confirmation sequence starting at the upper rate.
 Even if the gap stays within 3%, a change in the held lower rate requires
 the same fresh checks.
 
-When confirmation sends a widened bracket back for bisection, its width
-(`high - low`) must shrink by at least 25% on each return after the first.
-An upward restart resets this comparison. If the search cannot make progress,
-it stops with status 3.
+### Read the curve
 
-Once it finds a limit, Xylem measures the other shares in seed-dependent order.
-It repeats half-load after 10% and at the end. Where neighbouring p99s differ
-by more than a factor of 1.5 it adds midpoints, steepest first, up to 14 rates.
-The [scan index](../../reference/schema.md#scan) reports `loads_affect_each_other`
-as `true` if any two half-load p99 intervals are more than 5% apart and `false`
-only if all three show agreement within 5% across every pair. Wide intervals
-can overlap and still leave the result `null`.
+The proposed limit and the first half-load supply the 100% and 50% points.
+Xylem measures 10%, 30%, 70%, 80%, 90% and 95% in seed-dependent order.
+Where neighbouring p99s differ by more than a factor of 1.5 it adds
+midpoints, steepest first, up to 14 distinct rates.
+
+Below 100%, Xylem first checks p99 precision at 20 seconds, then at 30
+and 60 seconds if needed. With `accuracy = 0.05`, every interval at a
+[precision check](../../reference/schema.md#p99-precision) must fit within
+±5% of its own estimate.
+
+Set `check_carryover = true` to repeat half-load just after 10% and at the
+end. The [scan index](../../reference/schema.md#scan) reports
+`loads_affect_each_other` as `true` if any two valid half-load p99 intervals
+are more than 5% apart and `false` only if all three show agreement within
+5% across every pair. Wide intervals can overlap and still leave the result
+`null`. It is also `null` when you skip the repeats.
+
+The 600-second budget can leave a partial curve, even with a confirmed
+limit. Check `scan.curve_complete` for completion, `scan.limit_confirmed`
+for the bracket and each load's `accuracy_reached` for p99 precision.
 
 ## Complete Example
 

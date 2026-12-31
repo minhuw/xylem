@@ -24,6 +24,14 @@ fn profile() -> Value {
     })
 }
 
+// Admit one 15s probe plus warmup and drain. Even the earliest live stop
+// leaves too little time for the pause and another probe.
+fn first_probe(v: &mut Value, rate: u64, accuracy: f64) {
+    v["experiment"]["duration"] = json!("60s");
+    v["stats"]["bucket_duration"] = json!("1s");
+    v["scan"] = json!({"search_from":rate, "accuracy":accuracy, "max_duration":"17s"});
+}
+
 #[test]
 fn scan_profile_restrictions_and_default_pause() {
     let parse = |v| serde_json::from_value::<ProfileConfig>(v).unwrap();
@@ -85,36 +93,46 @@ fn scan_diagnostics(dir: &Path) -> String {
     }
 }
 
-fn assert_limit_bracket(config: &Value, index: &Value) {
-    if config["scan"]["rates"].is_array() {
-        assert!(index.get("limit_bracket").is_none(), "{index}");
-        return;
-    }
-    if !index["limit_confirmed"].as_bool().unwrap() {
-        assert_eq!(index.get("limit_bracket"), Some(&Value::Null), "{index}");
-        return;
-    }
+fn assert_first_probe(index: &Value, results: &[Value], rate: u64) {
+    assert_eq!(results.len(), 1, "{index}");
+    assert_eq!(index["curve_complete"], false, "{index}");
+    assert_eq!(index.get("limit"), Some(&Value::Null));
+    assert_eq!(index.get("limit_bracket"), Some(&Value::Null));
+    assert_eq!(index["limit_confirmed"], false);
+    let entry = &index["loads"][0];
+    assert_eq!(entry["role"], "search");
+    assert_eq!(entry.get("share"), Some(&Value::Null));
+    assert_eq!(entry["rate"], rate as f64);
+    assert_eq!(entry["accuracy_reached"], false);
+    assert_eq!(entry["next"], index["ended"]);
+    let look = entry["decisions"].as_array().unwrap().last().unwrap();
+    let at = look["at_secs"].as_f64().unwrap();
+    let result = &results[0];
+    let duration = result["experiment"]["duration_secs"].as_f64().unwrap();
+    let text = look["text"].as_str().unwrap();
+    let earliest = if text.starts_with("Cap-blocked") {
+        1.0
+    } else if text.starts_with("Backlog growth above limit.") {
+        3.0
+    } else {
+        5.0
+    };
+    assert!((earliest..=15.0).contains(&at), "{entry}");
+    assert!(((at + 1.0).min(15.0)..=15.0).contains(&duration), "{entry}");
 
-    let bracket = index["limit_bracket"].as_object().unwrap();
-    assert_eq!(bracket.len(), 3, "{index}");
-    let low = bracket["low"].as_f64().unwrap();
-    let high = bracket["high"].as_f64().unwrap();
-    let gap = bracket["relative_gap"].as_f64().unwrap();
-    assert_eq!(bracket["low"], index["limit"]);
-    assert!(0.0 < low && low < high && 0.0 < gap && gap <= 0.03, "{index}");
-    // Parsing each endpoint can round it independently of the reported gap.
-    assert!((gap - (high - low) / low).abs() <= 4.0 * f64::EPSILON, "{index}");
-
-    // Ignore earlier proposals and probes. The final two upper checks surround the held low.
-    let loads = index["loads"].as_array().unwrap();
-    let mut checks = loads.iter().rev().filter(|load| load["role"] == "confirm");
-    for (key, share) in [("high", Value::Null), ("low", json!(1.0)), ("high", Value::Null)] {
-        let load = checks.next().expect("missing confirmation load");
-        assert_eq!(load.get("share"), Some(&share), "{load}");
-        assert_eq!(load["rate"], bracket[key], "{load}");
-        let over = matches!(load["outcome"].as_str().unwrap(), "over" | "failed");
-        assert_eq!(over, key == "high", "{load}");
-    }
+    let group = &result["traffic_groups"][0];
+    assert_eq!(group["policy"], format!("fixed-rate({rate})"));
+    let q = &result["global"]["requests"];
+    assert_eq!(*q, group["stats"]["requests"]);
+    let sent = q["sent"].as_u64().unwrap();
+    assert!(sent > 0, "{q}");
+    assert_eq!(q["completed"], sent);
+    assert_eq!(q["errors"], 0);
+    assert_eq!(q["failed"], 0);
+    assert_eq!(q["timed_out"], 0);
+    assert_eq!(q["unsent_capped"], false);
+    let offered = sent + q["unsent"].as_u64().unwrap();
+    assert_eq!(offered as f64, duration * rate as f64, "{q}");
 }
 
 fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value>) {
@@ -162,10 +180,7 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
         let mut frame = [0; 16];
         let mut count = 0;
         socket.set_nodelay(mode == "paced").unwrap();
-        let mut load = 1usize;
-        let mut load_file = results_dir.join(format!("echo.run.load-{load:02}.json"));
         let mut load_start = None;
-        let mut load_count = 0u64;
         while socket.read_exact(&mut frame).is_ok() {
             assert_eq!(u32::from_le_bytes(frame[..4].try_into().unwrap()), count);
             count += 1;
@@ -173,17 +188,10 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
                 break;
             }
             if mode == "paced" {
-                // Anchor each load's 2000 req/s service curve to its first
+                // Anchor the probe's 2000 req/s service curve to its first
                 // arrival so scheduling stalls do not drop capacity.
-                if load_file.exists() {
-                    load += 1;
-                    load_file = results_dir.join(format!("echo.run.load-{load:02}.json"));
-                    load_start = None;
-                    load_count = 0;
-                }
                 let start = *load_start.get_or_insert_with(Instant::now);
-                load_count += 1;
-                let due = start + Duration::from_micros(500 * load_count);
+                let due = start + Duration::from_micros(500 * u64::from(count));
                 thread::sleep(due.saturating_duration_since(Instant::now()));
             }
             if mode != "stall" {
@@ -204,7 +212,10 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
     let path = dir.path().join("profile.toml");
     config["traffic_groups"][0]["target"] = json!(addr.to_string());
     config["output"]["file"] = json!(dir.path().join("echo.run.json"));
-    config["scan"]["pause"] = json!("50ms");
+    let listed = config["scan"]["rates"].is_array();
+    if listed {
+        config["scan"]["pause"] = json!("50ms");
+    }
     std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
     let output = common::cli_output(Command::new(env!("CARGO_BIN_EXE_xylem")).arg("-P").arg(path));
     let counts = common::join_server(server, addr, 2).unwrap();
@@ -255,14 +266,20 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
     if mode == "paced" {
         let late = results.last().unwrap()["outcome"]["reason"] == "unblocked late sends";
         check_status(if late { 3 } else { status });
+        // The paced probe has no warmup, so every frame is measured.
+        assert_eq!(results[0]["global"]["requests"]["sent"], requests);
+    }
+    if listed {
+        assert!(index.get("limit_bracket").is_none(), "{index}");
+        assert!(index.get("curve_complete").is_none(), "{index}");
+    } else {
         let next = dir.path().join(format!("echo.run.load-{:02}.json", results.len() + 1));
         assert!(!next.try_exists().unwrap(), "{index}");
     }
-    if mode == "echo" {
+    if mode == "echo" || mode == "paced" {
         assert_eq!(requests, u64::from(counts.iter().sum::<u32>()));
         assert_eq!(bytes, requests * 16);
     }
-    assert_limit_bracket(&config, &index);
     (index, results)
 }
 
@@ -429,10 +446,11 @@ fn missing_idle_time_stops_only_a_search() {
     let mut v = profile();
     v["outcome"]["min_idle_ratio"] = json!(0.05);
     assert_eq!(scan(v.clone(), "echo", 0).1.len(), 3);
-    v["experiment"]["duration"] = json!("1920ms");
-    v["scan"] = json!({"search_from":1000,"accuracy":0.05,"max_duration":"2s"});
-    let (_, results) = scan(v, "echo", 3);
-    assert_eq!(results.len(), 1);
+    first_probe(&mut v, 1000, 0.05);
+    let (index, results) = scan(v, "echo", 3);
+    assert_first_probe(&index, &results, 1000);
+    assert_eq!(index["ended"], "Client idle time not measured.");
+    assert_eq!(results[0]["outcome"]["name"], "invalid");
     assert_eq!(results[0]["outcome"]["reason"], "client idle time not measured");
 }
 
@@ -451,47 +469,26 @@ fn empty_buckets_from_an_idle_worker_reach_every_look() {
     assert_eq!(results[0]["experiment"]["duration_secs"], 0.48);
 }
 
-fn assert_paced_limit(index: &Value) {
-    let limit = index["limit"].as_f64().unwrap();
-    assert!((1800.0..=2160.0).contains(&limit), "{index}");
-}
-
-// A delayed client can invalidate a load before or after the search finds the limit.
-fn assert_paced_late_stop(index: &Value, entry: &Value, result: &Value) {
-    let (reason, found) = match (entry["role"].as_str().unwrap(), entry["share"].as_f64()) {
-        ("confirm", None | Some(1.0)) => ("The confirmation was invalid.", false),
-        ("search", None) => ("The load was invalid.", false),
-        ("curve", Some(share)) if 0.0 < share && share < 1.0 => {
-            ("The load was invalid.", share != 0.5)
-        }
-        ("repeat", Some(0.5)) => ("The load was invalid.", true),
-        _ => panic!("{entry}"),
-    };
-    assert_eq!(entry["next"], reason);
-    assert_eq!(index["ended"], reason);
-    if found {
-        assert_paced_limit(index);
-    } else {
-        assert_eq!(index.get("limit"), Some(&Value::Null));
-    }
-    assert_eq!(index.get("limit_bracket"), Some(&Value::Null));
-    assert_eq!(index["limit_confirmed"], false);
-
+fn assert_paced_outcome(index: &Value, result: &Value) {
     let q = &result["global"]["requests"];
-    assert_eq!(*q, result["traffic_groups"][0]["stats"]["requests"]);
     let sent = q["sent"].as_u64().unwrap();
     let late = q["unblocked_late_sends"].as_u64().unwrap();
-    assert!(late > 0 && late <= sent, "{q}");
-    assert_eq!(q["late_sends"], late);
-    assert_eq!(q["completed"], sent);
-    assert_eq!(q["errors"], 0);
-    assert_eq!(q["failed"], 0);
-    assert_eq!(q["unsent"], 0);
+    assert!(late <= sent, "{q}");
     let ratio = late as f64 / sent as f64;
     let outcome = &result["outcome"];
+    if ratio <= 0.005 {
+        assert!(matches!(outcome["name"].as_str().unwrap(), "good" | "undecided"), "{outcome}");
+        assert_eq!(index["ended"], "The next load would exceed max_duration.");
+        return;
+    }
+
+    // A delayed client invalidates even a below-capacity probe.
+    assert_eq!(index["ended"], "The load was invalid.");
+    assert_eq!(q["late_sends"], late);
+    assert_eq!(q["unsent"], 0);
     assert_eq!(outcome["name"], "invalid");
+    assert_eq!(outcome["reason"], "unblocked late sends");
     assert_eq!(outcome["limit"], 0.005);
-    assert!(ratio > 0.005);
     assert!((outcome["observed"].as_f64().unwrap() - ratio).abs() <= f64::EPSILON);
     let checks = result["validity"].as_array().unwrap();
     let pacing = checks.iter().find(|v| v["check"] == "late_sends").unwrap();
@@ -507,90 +504,18 @@ fn search_measures_a_paced_echo_server() {
     let cpus = xylem_core::threading::get_available_core_ids().unwrap();
     v["traffic_groups"][0]["threads"] = json!([cpus.last().unwrap()]);
     v["traffic_groups"][0]["max_pending_per_connection"] = json!(64);
-    v["experiment"]["duration"] = json!("960ms");
     v["experiment"]["warmup"] = json!("0s");
     v["experiment"]["drain_timeout"] = json!("1s");
-    v["stats"]["bucket_duration"] = json!("20ms");
     v["outcome"] =
         json!({"max_backlog_growth":0.01,"max_request_window_ratio":1.0,"max_cpu_wait_ratio":1.0});
-    v["scan"] = json!({"search_from":1300,"accuracy":0.5});
+    first_probe(&mut v, 1300, 0.5);
+    v["scan"]["peak_hint"] = json!(1500.0);
     let (index, results) = scan(v, "paced", 0);
-    let loads = index["loads"].as_array().unwrap();
-    let mut confirmed = true;
-    let mut retry = false;
-    for (i, (entry, result)) in loads.iter().zip(results).enumerate() {
-        let t = result["experiment"]["duration_secs"].as_f64().unwrap();
-        let q = &result["global"]["requests"];
-        assert_eq!(q["timed_out"], 0, "{entry}");
-        assert_eq!(q["unsent_capped"], false);
-        let count = q["sent"].as_u64().unwrap() + q["unsent"].as_u64().unwrap();
-        assert!((count as f64 - t * entry["rate"].as_f64().unwrap()).abs() <= 1.0);
-        // Slots start at zero, so count = ceil(rate * ms / 1000). Use the rate
-        // printed by the policy and fuse the subtraction to retain fractional slots.
-        let policy = result["traffic_groups"][0]["policy"].as_str().unwrap();
-        let rate = policy.strip_prefix("fixed-rate(").unwrap().strip_suffix(')').unwrap();
-        let ms = (t * 1000.0).round();
-        let slack = (-rate.parse::<f64>().unwrap()).mul_add(ms, 1000.0 * count as f64);
-        assert!((0.0..1000.0).contains(&slack), "{policy} for {t}s: {q}");
-
-        if retry {
-            for key in ["rate", "role", "share"] {
-                assert_eq!(entry[key], loads[i - 1][key], "{index}");
-            }
-            assert_eq!(t, 0.96, "{entry}");
-        } else if entry["role"] == "search" {
-            assert!(t <= 0.24);
-        }
-        let last = entry["decisions"].as_array().unwrap().last().unwrap();
-        let live_over = last["text"].as_str().unwrap().starts_with("Backlog growth above limit.");
-        if entry["role"] == "search"
-            || entry["role"] == "confirm" && entry["share"].is_null()
-            || live_over
-            || entry["outcome"] != "good"
-        {
-            assert_eq!(entry["accuracy_reached"], false, "{entry}");
-        }
-
-        // A short window can mask a full pipeline in the finished outcome.
-        let outcome = &result["outcome"];
-        let invalid = outcome["name"] == "invalid";
-        let capped = result["worker_threads"][0]["cap_blocked_sends"].as_u64().unwrap() > 0;
-        let finished_over = matches!(outcome["name"].as_str().unwrap(), "over" | "failed");
-        let over = capped || finished_over || live_over;
-        if outcome["reason"] == "unblocked late sends" {
-            assert_eq!(i + 1, loads.len(), "{index}");
-            assert!(!over, "{entry}");
-            assert_paced_late_stop(&index, entry, &result);
-            return;
-        }
-        if entry["role"] == "confirm" && invalid
-            || entry["share"].as_f64().is_some_and(|s| s < 1.0) && over
-        {
-            confirmed = false;
-        }
-        let next = entry["next"].as_str().unwrap();
-        if i + 1 < loads.len() {
-            assert_eq!(next.starts_with("Over"), over, "{entry}");
-        }
-        if invalid {
-            assert!(matches!(
-                outcome["reason"].as_str().unwrap(),
-                "window too short" | "backlog not measured"
-            ));
-            if entry["role"] == "search" {
-                let rate = entry["rate"].as_f64().unwrap();
-                assert!(loads[i + 1]["rate"].as_f64().unwrap() <= rate, "{entry}");
-            }
-        }
-        let retry_next = invalid && !over;
-        assert_eq!(next.starts_with("Invalid. Retry at full duration."), retry_next, "{entry}");
-        if retry_next {
-            assert!(!retry && i + 1 < loads.len(), "{index}");
-        }
-        retry = retry_next;
-    }
-    assert_paced_limit(&index);
-    assert_eq!(index["limit_confirmed"], confirmed, "{index}");
+    assert_first_probe(&index, &results, 1350); // 90% of the hint
+    let last = index["loads"][0]["decisions"].as_array().unwrap().last().unwrap();
+    assert!(!last["text"].as_str().unwrap().starts_with("Backlog growth above limit."));
+    assert_eq!(results[0]["worker_threads"][0]["cap_blocked_sends"], 0);
+    assert_paced_outcome(&index, &results[0]);
 }
 
 #[test]
@@ -624,26 +549,44 @@ fn max_duration_reserves_warmup_and_drain_before_starting() {
 
 #[test]
 fn accurate_p99_counts_at_the_cap_but_confirmation_waits_for_growth() {
-    use xylem_cli::scan::{Block, Look};
+    use xylem_cli::scan::{Block, Look, Search};
     let mut v = profile();
     v["scan"]["accuracy"] = json!(0.05);
     v["experiment"]["duration"] = json!("1920ms");
     let mut config: ProfileConfig = serde_json::from_value(v).unwrap();
     config.validate().unwrap();
-    let mut look = Look::default();
-    let mut bins: Vec<_> = (0..6).map(|i| (i as f64, 1.0)).collect();
-    let blocks = vec![Block::from([(0, 100)]); 6];
-    for cap in [false, true] {
-        assert!(look.decide(&bins, &blocks, &config, false, false, cap));
-        assert!(look.reached);
+    let mut bins: Vec<_> = (1..=60).map(|i| (i as f64, 1.0)).collect();
+    let blocks = vec![Block::from([(0, 100)]); 60];
+    let listed = Search::new(false);
+    for k in 1..=48 {
+        let mut look = Look::default();
+        let due = matches!(k, 6 | 12 | 24 | 48);
+        let stop = look.decide(&bins[..k], &blocks[..k], &config, &listed, k == 48, false);
+        assert_eq!(stop, due);
+        assert_eq!(look.reached, due);
     }
-    assert!(!look.decide(&bins, &blocks, &config, false, true, false));
-    assert!(look.reached && look.below);
-    assert!(look.decide(&bins, &blocks, &config, false, true, true));
-    bins[0].1 = 1.5; // Growth now straddles the limit despite the exact p99.
-    assert!(!look.decide(&bins, &blocks, &config, false, true, false));
-    assert!(look.reached && !look.over);
-    assert!(look.decide(&bins, &blocks, &config, false, true, true));
-    assert_eq!(look.next_reason("confirm"), "Undecided");
-    assert_eq!(look.next_reason("search"), "Held");
+
+    let mut v = profile();
+    v["experiment"]["duration"] = json!("60s");
+    v["stats"]["bucket_duration"] = json!("1s");
+    v["scan"] = json!({"search_from":1000, "accuracy":0.05});
+    let mut config: ProfileConfig = serde_json::from_value(v).unwrap();
+    config.validate().unwrap();
+    let mut confirm = Search::new(true);
+    confirm.role = "confirm";
+    confirm.share = Some(1.0);
+    // A large first backlog makes the growth interval straddle the limit
+    // despite the exact p99. Both confirmations wait for the full window.
+    for (initial, expected) in [(1.0, "Held"), (15.0, "Undecided")] {
+        bins[0].1 = initial;
+        let mut look = Look::default();
+        for k in 1..=60 {
+            let stop = look.decide(&bins[..k], &blocks[..k], &config, &confirm, k == 60, false);
+            assert_eq!(stop, k == 60);
+            assert_eq!(look.reached, k == 60);
+        }
+        assert!(!look.over);
+        assert_eq!(look.next_reason("confirm"), expected);
+        assert_eq!(look.next_reason("search"), "Held");
+    }
 }
