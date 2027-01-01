@@ -570,15 +570,14 @@ to the actual offered rate.
 - Xylem halves the rate if it starts too high or doubles it as needed to
   bracket the limit, then bisects at the arithmetic midpoint. Tentative
   probe results guide these steps.
-- Before testing the proposed limit, Xylem rechecks the upper rate
-  (`role = "confirm"`, `share = null`) at 15, 30 and 60 seconds as needed.
-  A hold on recheck leaves any earlier valid overload on record.
+- Unless the upper rate already has a finished `over` or `failed` outcome,
+  Xylem rechecks it (`role = "confirm"`, `share = null`) at 15, 30 and
+  60 seconds as needed.
 - At the proposed limit (`role = "confirm"`, `share = 1.0`), Xylem measures
   for the full 60 seconds unless it detects overload. Holding requires a live
   upper bound below the growth limit and a finished `good` outcome.
-- If the proposed limit overloads or stays undecided, Xylem multiplies
-  the rate by 0.97 and runs a short `search` probe. It repeats this step
-  until a probe holds, then bisects as needed.
+- If the proposed limit overloads or stays undecided, Xylem goes straight
+  to a full confirmation 1.5% lower, midway between `rate * 0.97` and `rate`.
 
 Across all recorded loads, `low` is the highest rate to hold for the full
 60 seconds at `share = 1.0`. `high` is the nearest rate strictly above `low`

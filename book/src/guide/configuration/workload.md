@@ -291,18 +291,16 @@ short probe cannot by itself establish the upper bound.
 
 The first load gets the full five-second warm-up. Later search probes get
 two seconds and other loads get three. Each search probe measures for up
-to 15 seconds or 60 seconds on a full retry. Before testing the proposed
-limit, Xylem rechecks the upper rate at 15, 30 and 60 seconds as needed.
-Even if it holds, the earlier valid overload still counts.
+to 15 seconds or 60 seconds on a full retry. If no load at the upper rate
+has finished `over` or `failed`, Xylem rechecks that rate at 15, 30 and
+60 seconds as needed.
 
 Xylem measures the proposed limit for all 60 seconds unless it detects
 overload. The rate holds only if the live upper bound for
 [backlog growth](../thresholds.md#run-outcome) is below `max_backlog_growth`
-and the finished outcome is `good`.
-
-If the proposed limit overloads or remains undecided after 60 seconds,
-Xylem steps down by 3% and runs a short `search` probe. It keeps stepping
-down until a probe holds, then bisects as needed.
+and the finished outcome is `good`. If the rate overloads or remains
+undecided after 60 seconds, Xylem tries another full confirmation 1.5%
+lower without an intervening short probe.
 
 The limit is the highest rate that held for a full 60-second confirmation
 (`share = 1.0`). Search ends as soon as the nearest valid overload above

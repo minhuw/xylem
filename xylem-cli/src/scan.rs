@@ -301,7 +301,6 @@ pub struct Search {
     peak_hint: Option<f64>,
     check_carryover: bool,
     upwards: bool,
-    retreating: bool,
     search_steps: usize,
     pub limit_found: bool,
     pub invalid_confirmation: bool,
@@ -341,10 +340,9 @@ impl Search {
         equivalent.then_some(false)
     }
 
-    fn bisect(&mut self) -> Result<f64, &'static str> {
-        self.role = "search";
-        let mid = self.low + (self.high - self.low) / 2.0;
-        if !(self.low < mid && mid < self.high) {
+    fn midpoint(low: f64, high: f64) -> Result<f64, &'static str> {
+        let mid = low + (high - low) / 2.0;
+        if !(low < mid && mid < high) {
             return Err("The search cannot bisect the bracket further.");
         }
         Ok(mid)
@@ -500,42 +498,24 @@ impl Search {
 
     fn navigate(&mut self, rate: f64, action: Action) -> Result<f64, &'static str> {
         let over = action.is_over();
-        if self.high > 0.0 || self.role == "confirm" || over {
+        if self.high > 0.0 || over {
             self.search_steps += 1;
             if self.search_steps > MAX_SEARCH_STEPS {
                 return Err("The search exceeded the step limit.");
             }
         }
-        if self.retreating || self.share == Some(1.0) {
-            if action != Action::Held {
-                if over {
-                    self.high = rate;
-                }
-                // A 0.97 step leaves a gap of at least 0.03 / 0.97 relative
-                // to the new low. Probe it before proposing another limit.
-                self.retreating = true;
-                self.low = 0.0;
-                self.share = None;
-                self.role = "search";
-                return Self::step(rate, 0.97);
-            }
-            self.retreating = false;
-        }
-        if self.role == "confirm" && self.share.is_none() {
-            if action == Action::Undecided {
-                return Self::step(rate, 1.03);
-            }
-            // A good recheck leaves a previous overload at this rate intact.
-            if over || self.observations.over.contains(&rate) {
+        if self.share == Some(1.0) && action != Action::Held {
+            if over {
                 self.high = rate;
-                if narrow_gap(self.low, self.high).is_none() {
-                    return self.bisect();
-                }
-                self.share = Some(1.0);
-                return Ok(self.low);
             }
+            // Keep the exact midpoint of the former retreat and bisection.
+            self.low = Self::midpoint(Self::step(rate, 0.97)?, rate)?;
+            return Ok(self.low);
         }
-        if self.role == "confirm" {
+        if action == Action::Undecided {
+            return Self::step(rate, 1.03);
+        }
+        if self.role == "confirm" && !over {
             // A hold without a qualifying upper still needs an overload.
             self.role = "search";
             self.share = None;
@@ -551,10 +531,16 @@ impl Search {
             return Self::step(rate, if self.upwards { 1.1 } else { 2.0 });
         }
         if narrow_gap(self.low, self.high).is_none() {
-            return self.bisect();
+            self.role = "search";
+            return Self::midpoint(self.low, self.high);
         }
+        let check_high = self.role == "search" && !self.observations.over.contains(&self.high);
         self.role = "confirm";
-        Ok(self.high)
+        if check_high {
+            return Ok(self.high);
+        }
+        self.share = Some(1.0);
+        Ok(self.low)
     }
 
     fn start_curve(&mut self, seed: u64, p99: Option<f64>) -> f64 {
@@ -791,7 +777,7 @@ mod tests {
         assert_eq!(times, [15.0, 30.0, 60.0]);
         assert!(!look.reached && look.below && look.p99.is_none());
         let result = outcome("undecided", "");
-        assert_eq!(p.advance(100.0, 7, measured(&look, &result)), Ok(Some((97.0, "Undecided"))));
+        assert_eq!(p.advance(100.0, 7, measured(&look, &result)), Ok(Some((98.5, "Undecided"))));
     }
 
     #[test]
@@ -866,10 +852,9 @@ mod tests {
     }
 
     fn confirm_pair(p: &mut Search, low: f64, high: f64) {
-        assert_eq!((p.role, p.share, p.low, p.high), ("confirm", None, low, high));
+        assert_eq!((p.role, p.share, p.low, p.high), ("confirm", Some(1.0), low, high));
         assert!(p.points.is_empty() && p.halves.is_empty() && p.order.is_empty());
         assert_eq!(p.affected, None);
-        assert_eq!(probe(p, high, true, 1.0), Some(low));
         assert_eq!(probe(p, low, false, 1.0), Some(low / 2.0));
         assert_eq!((p.limit_found, p.role, p.share), (true, "curve", Some(0.5)));
         assert!(probe(p, low / 2.0, false, 1.0).unwrap() < low);
@@ -879,7 +864,7 @@ mod tests {
     #[test]
     fn confirmation_uses_the_relative_gap_including_the_exact_boundary() {
         let mut p = Search { low: 100.0, ..Search::new(true) };
-        assert_eq!(probe(&mut p, 103.0, true, 1.0), Some(103.0));
+        assert_eq!(probe(&mut p, 103.0, true, 1.0), Some(100.0));
         confirm_pair(&mut p, 100.0, 103.0);
         assert_eq!(p.confirmed_bracket(), Some((100.0, 103.0, 0.03)));
         assert!(p.limit_confirmed());
@@ -892,46 +877,36 @@ mod tests {
     }
 
     #[test]
-    fn undecided_low_retreats_without_replacing_high() {
-        let mut p = Search { low: 100.0, ..Search::new(true) };
-        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
-        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
-        let result = outcome("undecided", "");
-        assert_eq!(
-            p.advance(100.0, 7, measured(&Look::default(), &result)),
-            Ok(Some((97.0, "Undecided")))
-        );
-        assert_eq!((p.role, p.share, p.limit_found), ("search", None, false));
-        assert_eq!((p.low, p.high), (0.0, 102.0));
-        assert_eq!(p.cap(Duration::from_secs(60)), Duration::from_secs(15));
-        assert_eq!(probe(&mut p, 97.0, false, 1.0), Some(99.5));
-        assert_eq!((p.role, p.share, p.limit_found), ("search", None, false));
-        assert_eq!(probe(&mut p, 99.5, false, 1.0), Some(102.0));
-        confirm_pair(&mut p, 99.5, 102.0);
-        assert_eq!(p.confirmed_bracket(), Some((99.5, 102.0, 2.5 / 99.5)));
-    }
-
-    #[test]
-    fn failed_retreat_probes_keep_stepping_down_until_a_new_low() {
-        let mut p = checking_high();
-        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
-        let failed = outcome("failed", "");
-        for high in [100.0, 97.0] {
-            let next = p.advance(high, 7, measured(&Look::default(), &failed));
-            assert_eq!(next, Ok(Some((high * 0.97, "Over"))));
-            assert_eq!((p.role, p.share, p.low, p.high), ("search", None, 0.0, high));
+    fn undecided_or_invalid_low_cannot_supply_the_upper() {
+        for invalid in [false, true] {
+            let mut p = Search { low: 100.0, ..Search::new(true) };
+            assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
+            let look = Look { over: invalid, ..Look::default() };
+            let result = outcome(if invalid { "invalid" } else { "undecided" }, "window too short");
+            let why = if invalid { "Over" } else { "Undecided" };
+            assert_eq!(p.advance(100.0, 7, measured(&look, &result)), Ok(Some((98.5, why))));
+            assert_eq!((p.role, p.share), ("confirm", Some(1.0)));
+            // 102 is more than 3% above the full hold. Find a closer overload.
+            assert_eq!(probe(&mut p, 98.5, false, 9.0), Some(100.25));
+            assert_eq!((p.role, p.share, p.limit_found), ("search", None, false));
+            assert_eq!(probe(&mut p, 100.25, true, 1.0), Some(49.25));
+            assert_eq!((p.low, p.high, p.invalid_confirmation), (98.5, 100.25, invalid));
+            assert_eq!(p.limit_confirmed(), !invalid);
+            assert_eq!(p.points, [(1.0, Some(9.0))]);
         }
-        let low = 97.0 * 0.97;
-        let mid = low + (97.0 - low) / 2.0;
-        assert_eq!(probe(&mut p, low, false, 1.0), Some(mid));
-        assert_eq!(probe(&mut p, mid, false, 1.0), Some(97.0));
-        confirm_pair(&mut p, mid, 97.0);
-        assert!(p.limit_confirmed());
     }
 
     fn checking_high() -> Search {
         let mut p = Search { low: 100.0, ..Search::new(true) };
-        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
+        let look = Look::default();
+        let invalid = outcome("invalid", "backlog not measured");
+        let m = Measurement {
+            cap_blocked: true,
+            shortened: true,
+            ..measured(&look, &invalid)
+        };
+        assert_eq!(p.advance(102.0, 7, m), Ok(Some((102.0, "Over (cap-blocked sends)"))));
+        assert_eq!((p.role, p.share), ("confirm", None));
         p
     }
 
@@ -944,25 +919,23 @@ mod tests {
                 let result = outcome(name, "");
                 let look = Look { over, below: !over, ..Look::default() };
                 let m = measured(&look, &result);
-                let mut search = Search::new(true);
+                let mut search = Search { low: 100.0, ..Search::new(true) };
                 let search_step = search.advance(102.0, 7, m);
                 let mut p = checking_high();
                 let check = p.advance(102.0, 7, m);
                 if negative {
-                    assert_eq!(search_step, Ok(Some((51.0, "Over"))));
-                    assert_eq!((search.low, search.high), (0.0, 102.0));
+                    assert_eq!(search_step, Ok(Some((100.0, "Over"))));
+                    assert_eq!((search.role, search.share), ("confirm", Some(1.0)));
                     assert_eq!(check, Ok(Some((100.0, "Over"))));
                 } else if over {
                     let conflict = Err("Live overload disagreed with the finished outcome.");
                     assert_eq!(search_step, conflict);
                     assert_eq!(check, conflict);
-                    assert_eq!((search.low, search.high), (0.0, 0.0));
+                    assert_eq!((search.low, search.high), (100.0, 0.0));
                     assert_eq!((p.low, p.share, p.limit_found), (100.0, None, false));
                 } else {
                     assert_eq!(search_step, Ok(Some((204.0, "Held"))));
-                    assert_eq!(check, Ok(Some((100.0, "Held"))));
-                    assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(50.0));
-                    assert_eq!(p.mixed_rates(), if name == "good" { vec![102.0] } else { vec![] });
+                    assert_eq!(check, Ok(Some((102.0 * 1.1, "Held"))));
                 }
                 assert_eq!((look.over, look.below, result.name.as_str()), (over, !over, name));
             }
@@ -1002,14 +975,15 @@ mod tests {
         // A hidden worker cap still bounds a high, without confirming a
         // limit against an otherwise non-negative finished outcome.
         for name in ["good", "undecided"] {
-            let mut p = checking_high();
+            let mut p = Search { low: 100.0, ..Search::new(true) };
             let result = outcome(name, "");
             let below = Look { below: true, ..Look::default() };
             let m = Measurement {
                 cap_blocked: true,
                 ..measured(&below, &result)
             };
-            assert_eq!(p.advance(102.0, 7, m), Ok(Some((100.0, "Over (cap-blocked sends)"))));
+            assert_eq!(p.advance(102.0, 7, m), Ok(Some((102.0, "Over (cap-blocked sends)"))));
+            assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
             assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(50.0));
             assert!(p.limit_found && !p.limit_confirmed());
         }
@@ -1243,110 +1217,74 @@ mod tests {
             };
             assert_eq!(p.advance(higher, 7, m), Ok(Some((mid, why))));
             assert_eq!((p.role, p.high, p.limit_found), ("search", higher, false));
-            assert_eq!(probe(&mut p, mid, true, 1.0), Some(mid));
+            assert_eq!(probe(&mut p, mid, true, 1.0), Some(100.0));
             confirm_pair(&mut p, 100.0, mid);
             assert_eq!((p.limit_found, p.low, p.revoked), (true, 100.0, capped));
-            assert_eq!(p.confirmed_bracket(), (!capped).then_some((100.0, 102.0, 0.02)));
+            assert_eq!(p.limit_confirmed(), !capped);
             assert_eq!((p.points.len(), p.halves.len()), (2, 0));
         }
     }
 
     #[test]
-    fn invalid_client_stops_even_with_a_previous_valid_over() {
-        for reason in ["CPU wait", "unblocked late sends"] {
-            let mut p = checking_high();
+    fn invalid_low_stops_even_with_a_valid_over() {
+        for reason in ["CPU wait", "unblocked late sends", "backlog not measured"] {
+            let mut p = Search { low: 100.0, ..Search::new(true) };
+            assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
             let below = Look { below: true, ..Look::default() };
             let invalid = outcome("invalid", reason);
             assert_eq!(
-                p.advance(102.0, 7, measured(&below, &invalid)),
+                p.advance(100.0, 7, measured(&below, &invalid)),
                 Err("The confirmation was invalid.")
             );
-            assert_eq!((p.role, p.low, p.invalid_confirmation), ("confirm", 100.0, true));
-            assert!(!p.limit_found);
+            assert!(p.invalid_confirmation && !p.limit_found && p.points.is_empty());
         }
     }
 
     #[test]
-    fn invalid_low_cannot_start_the_curve() {
-        let mut p = Search { low: 100.0, ..Search::new(true) };
-        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
-        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
-        let below = Look { below: true, ..Look::default() };
-        let invalid = outcome("invalid", "backlog not measured");
+    fn failed_full_hold_keeps_the_exact_midpoint_and_mixed_upper() {
+        let high = 1227358.80485625;
+        let low = 1208948.4227834065;
+        let mut p = Search::new(true);
+        let mut rate = high;
+        while p.role == "search" {
+            rate = probe(&mut p, rate, rate > high, 1.0).unwrap();
+        }
+        assert_eq!(rate, high);
+        let failed = outcome("failed", "write-blocked sends");
         assert_eq!(
-            p.advance(100.0, 7, measured(&below, &invalid)),
-            Err("The confirmation was invalid.")
+            p.advance(rate, 7, measured(&Look::default(), &failed)),
+            Ok(Some((low, "Over")))
         );
-        assert!(p.invalid_confirmation && !p.limit_found && p.points.is_empty());
+        confirm_pair(&mut p, low, high);
+        assert_eq!(p.confirmed_bracket(), Some((low, high, (high - low) / low)));
+        assert_eq!(p.mixed_rates(), [high]);
     }
 
     #[test]
-    fn invalid_confirmation_survives_a_later_valid_pair() {
-        let mut p = Search { low: 100.0, ..Search::new(true) };
-        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(102.0));
-        assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
-        let over = Look { over: true, ..Look::default() };
-        let invalid = outcome("invalid", "window too short");
-        assert_eq!(p.advance(100.0, 7, measured(&over, &invalid)), Ok(Some((97.0, "Over"))));
-        assert_eq!(probe(&mut p, 97.0, false, 1.0), Some(98.5));
-        assert_eq!(probe(&mut p, 98.5, false, 1.0), Some(100.0));
-        confirm_pair(&mut p, 98.5, 100.0);
-        assert!(p.invalid_confirmation && !p.limit_confirmed());
-    }
-
-    #[test]
-    fn earlier_mixed_upper_closes_the_bracket_at_the_full_hold() {
-        let mixed = 439611.014979375;
+    fn valid_over_skips_the_upper_check_and_descent_uses_only_full_holds() {
         let mut p = Search::new(true);
-        let mut rate = probe(&mut p, mixed, true, 1.0).unwrap();
+        let mut rate = 308566.626;
         while p.role == "search" {
-            rate = probe(&mut p, rate, false, 1.0).unwrap();
+            rate = probe(&mut p, rate, rate >= 462849.939, 1.0).unwrap();
         }
-        assert_eq!(rate, mixed);
-        let low = p.low;
-        let look = Look { below: true, ..Look::default() };
-        let good = outcome("good", "");
-        let short = Measurement {
-            shortened: true,
-            ..measured(&look, &good)
-        };
-        assert_eq!(p.advance(mixed, 7, short), Ok(Some((low, "Held"))));
-        assert_eq!((p.role, p.share), ("confirm", Some(1.0)));
-        assert!(!p.limit_found && p.mixed_rates().is_empty());
-
-        assert_eq!(probe(&mut p, low, false, 9.0), Some(low / 2.0));
-        assert_eq!(p.confirmed_bracket(), Some((low, mixed, (mixed - low) / low)));
-        assert_eq!(p.mixed_rates(), [mixed]);
-        assert_eq!(p.points, [(1.0, Some(9.0))]);
-        assert_eq!((p.role, p.share), ("curve", Some(0.5)));
-        assert!(probe(&mut p, low / 2.0, false, 1.0).unwrap() < low);
-        assert_eq!(p.mixed_rates(), [mixed]);
-    }
-
-    #[test]
-    fn retreat_leaves_a_gap_over_three_percent_and_requires_bisection() {
-        let wide = 447743.81875649345;
-        let mut p = Search::new(true);
-        let mut rate = wide;
-        while p.role == "search" {
-            rate = probe(&mut p, rate, rate > wide, 1.0).unwrap();
+        for high in [453207.2319375, 446409.1234584375, 439712.98660656094, 433117.2918074625] {
+            assert_eq!((rate, p.role, p.share), (high, "confirm", Some(1.0)));
+            assert_eq!(p.cap(Duration::from_secs(60)), Duration::from_secs(60));
+            rate = probe(&mut p, rate, true, 1.0).unwrap();
         }
-        assert_eq!(probe(&mut p, rate, true, 1.0), Some(wide));
-        let low = probe(&mut p, wide, true, 1.0).unwrap();
-        assert_eq!(low, wide * 0.97);
-        let mid = low + (wide - low) / 2.0;
-        assert_eq!(probe(&mut p, low, false, 1.0), Some(mid));
-        assert_eq!((p.role, p.share, p.limit_found), ("search", None, false));
+        assert_eq!(rate, 426620.53243035055);
+        confirm_pair(&mut p, rate, 433117.2918074625);
+        assert!(p.limit_confirmed() && p.mixed_rates().is_empty());
     }
 
     #[test]
     fn last_scheduled_confirmation_can_close_the_bracket_at_the_step_limit() {
         for held in [true, false] {
             let mut p = Search::new(true);
-            // Halve down to 100, bisect six times, then recheck 100 on step 30.
-            let mut rate = 100.0 * 2.0_f64.powi(22);
+            // Halve down to 100, then bisect six times to propose the low on step 30.
+            let mut rate = 100.0 * 2.0_f64.powi(23);
             for step in 1..=30 {
-                rate = probe(&mut p, rate, step <= 23 || step == 30, 1.0).unwrap();
+                rate = probe(&mut p, rate, step <= 24, 1.0).unwrap();
             }
             assert_eq!((rate, p.role, p.share), (98.4375, "confirm", Some(1.0)));
             let look = Look { below: true, ..Look::default() };
@@ -1370,7 +1308,10 @@ mod tests {
         let mut stopped = None;
         for _ in 0..=MAX_SEARCH_STEPS {
             match p.advance(rate, 7, measured(&Look::default(), &undecided)) {
-                Ok(Some((next, _))) => rate = next,
+                Ok(Some((next, _))) => {
+                    assert!(next < rate);
+                    rate = next;
+                }
                 Err(reason) => {
                     stopped = Some(reason);
                     break;
@@ -1385,14 +1326,7 @@ mod tests {
 
     #[test]
     fn a_masked_cap_then_a_good_recheck_still_needs_a_valid_over() {
-        let mut p = Search { low: 100.0, ..Search::new(true) };
-        let look = Look::default();
-        let invalid = outcome("invalid", "window too short");
-        let m = Measurement {
-            cap_blocked: true,
-            ..measured(&look, &invalid)
-        };
-        assert_eq!(p.advance(102.0, 7, m), Ok(Some((102.0, "Over (cap-blocked sends)"))));
+        let mut p = checking_high();
         let mut rate = probe(&mut p, 102.0, false, 1.0).unwrap();
         assert_eq!((rate, p.role, p.low), (102.0 * 1.1, "search", 102.0));
         while !p.limit_found {
@@ -1413,23 +1347,23 @@ mod tests {
             while p.role == "search" {
                 rate = probe(&mut p, rate, rate > 100.0, 1.0).unwrap();
             }
-            assert_eq!(probe(&mut p, rate, true, 1.0), Some(100.0));
-            let over = Look { over: true, ..Look::default() };
+            assert_eq!((rate, p.share), (100.0, Some(1.0)));
             let result = outcome(if invalid { "invalid" } else { "over" }, "window too short");
+            let look = Look::default();
             let m = Measurement {
                 cap_blocked: true,
-                ..measured(&over, &result)
+                ..measured(&look, &result)
             };
-            assert_eq!(p.advance(100.0, 7, m), Ok(Some((97.0, "Over (cap-blocked sends)"))));
-            assert_eq!((p.role, p.share, p.low, p.high), ("search", None, 0.0, 100.0));
-            assert_eq!(probe(&mut p, 97.0, false, 10.0), Some(98.5));
-            assert_eq!(probe(&mut p, 98.5, true, 1.0), Some(98.5));
-            assert_eq!(probe(&mut p, 98.5, true, 1.0), Some(97.0));
+            assert_eq!(p.advance(rate, 7, m), Ok(Some((98.5, "Over (cap-blocked sends)"))));
             assert_eq!((p.role, p.share), ("confirm", Some(1.0)));
-            assert_eq!(p.cap(Duration::from_secs(60)), Duration::from_secs(60));
-            assert_eq!(probe(&mut p, 97.0, false, 10.0), Some(48.5));
-            let mut job = probe(&mut p, 48.5, false, 1.0);
-            assert_eq!(p.confirmed_bracket(), (!invalid).then_some((97.0, 98.5, 1.5 / 97.0)));
+            let mut half = probe(&mut p, 98.5, false, 10.0).unwrap();
+            if invalid {
+                // The masked cap could not establish the closer upper.
+                half = probe(&mut p, half, true, 1.0).unwrap();
+            }
+            assert_eq!(half, 49.25);
+            let mut job = probe(&mut p, half, false, 1.0);
+            assert_eq!(p.confirmed_bracket(), (!invalid).then_some((98.5, 100.0, 1.5 / 98.5)));
             let mut order = vec![];
             while let Some(x) = job {
                 assert_eq!(p.cap(Duration::from_secs(60)), Duration::from_secs(30));

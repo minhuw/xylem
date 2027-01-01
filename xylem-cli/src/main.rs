@@ -272,6 +272,9 @@ fn next_load(
     let warmup = if completed == 0 || scan.rates.is_some() {
         e.warmup
     } else {
+        // In two Masstree scans (Linux and ntcp) on 2026-12-31, only one of 26
+        // curve loads still showed a sustained slow start after 3 s of warm-up.
+        // The wide interval flagged that transition from 80% to 40% on Linux.
         e.warmup.min(Duration::from_secs(if plan.role == "search" { 2 } else { 3 }))
     };
     let reserved = elapsed + pause + warmup + cap + e.drain_timeout;
@@ -2122,71 +2125,78 @@ mod tests {
             cap_blocked: false,
             shortened: false,
         };
-        let over = Measurement { outcome: &overload, ..held };
+        let short = Measurement { shortened: true, ..held };
+        let over = Measurement {
+            look: &Look { over: true, ..Look::default() },
+            outcome: &overload,
+            ..short
+        };
+        let confirming = || {
+            let mut plan = Search::new(true);
+            let (mut rate, _) = plan.advance(10_000.0, 7, short).unwrap().unwrap();
+            while plan.role == "search" {
+                rate = plan.advance(rate, 7, over).unwrap().unwrap().0;
+            }
+            assert_eq!((rate, plan.role, plan.share), (10_000.0, "confirm", Some(1.0)));
+            plan
+        };
         let elapsed = Duration::from_secs(1200);
         cfg.scan.as_mut().unwrap().max_duration = Some(elapsed);
         for (last, confirmed) in [(held, true), (over, false)] {
-            let mut plan = Search::new(true);
-            plan.low = 100.0;
-            let (high, _) = plan.advance(102.0, 7, over).unwrap().unwrap();
-            assert_eq!(high, 102.0);
-            // A short hold on the recheck makes the high mixed. The low still needs a full hold.
-            let short = Measurement { shortened: true, ..held };
-            let (low, _) = plan.advance(high, 7, short).unwrap().unwrap();
-            assert_eq!((low, plan.role, plan.share), (100.0, "confirm", Some(1.0)));
+            let mut plan = confirming();
+            // The short probe held at 10k, but the full confirmation overloaded there.
+            let (low, _) = plan.advance(10_000.0, 7, over).unwrap().unwrap();
+            assert_eq!((low, plan.role, plan.share), (9850.0, "confirm", Some(1.0)));
             let pending = index_snapshot(&cfg, &plan, None);
             assert_eq!(pending.get("limit"), Some(&serde_json::Value::Null));
             assert_eq!(pending.get("limit_bracket"), Some(&serde_json::Value::Null));
             assert_eq!(pending["limit_confirmed"], false);
             let (rate, _) = plan.advance(low, 7, held).unwrap().unwrap();
-            assert_eq!((rate, plan.role, plan.share), (50.0, "curve", Some(0.5)));
+            assert_eq!((rate, plan.role, plan.share), (4925.0, "curve", Some(0.5)));
             let interim = index_snapshot(&cfg, &plan, None);
-            let bracket = json!({
-                "low": 100.0,
-                "high": 102.0,
-                "relative_gap": 0.02,
-                "mixed_rates": [102.0],
-            });
             assert_eq!(interim["limit_confirmed"], true);
-            assert_eq!(interim["limit_bracket"], bracket);
+            let bracket = &interim["limit_bracket"];
+            assert_eq!(bracket["low"], 9850.0);
+            assert_eq!(bracket["high"], 10_000.0);
+            assert_eq!(bracket["mixed_rates"], json!([10_000.0]));
+            let gap = bracket["relative_gap"].as_f64().unwrap();
+            assert!((gap - 150.0 / 9850.0).abs() < f64::EPSILON);
             // A drain timeout bypasses advance, leaving an otherwise confirmed plan.
-            let drain = next_load(&mut cfg, 4, Some((rate, last)), true, &mut plan, elapsed);
+            let drain = next_load(&mut cfg, 11, Some((rate, last)), true, &mut plan, elapsed);
             let invalid = index_snapshot(&cfg, &plan, Some(drain.unwrap_err()));
-            assert_eq!(invalid["limit"], 100.0);
+            assert_eq!(invalid["limit"], 9850.0);
             assert_eq!(invalid["limit_confirmed"], false);
             assert_eq!(invalid.get("limit_bracket"), Some(&serde_json::Value::Null));
 
             let stop =
-                next_load(&mut cfg, 4, Some((rate, last)), false, &mut plan, elapsed).unwrap_err();
+                next_load(&mut cfg, 11, Some((rate, last)), false, &mut plan, elapsed).unwrap_err();
             assert_eq!(stop, ("The next load would exceed max_duration.", Verdict::Pass));
-            let expected = if confirmed { bracket } else { json!(null) };
+            let expected = if confirmed {
+                bracket
+            } else {
+                &serde_json::Value::Null
+            };
             for ended in [None, Some(stop)] {
                 let index = index_snapshot(&cfg, &plan, ended);
-                assert_eq!(index["limit"], 100.0);
+                assert_eq!(index["limit"], 9850.0);
                 assert_eq!(index["limit_confirmed"], confirmed);
                 assert_eq!(index["curve_complete"], false);
-                assert_eq!(index.get("limit_bracket"), Some(&expected));
+                assert_eq!(index.get("limit_bracket"), Some(expected));
             }
         }
 
-        // Failing at 100 and holding at 97 widens the bracket past 3%.
-        let cap = cfg.experiment.duration.unwrap() / 4;
+        // A failed hold goes straight to a full confirmation at the midpoint.
+        let cap = cfg.experiment.duration.unwrap();
         let budget = elapsed + cap + cfg.experiment.drain_timeout;
         let stop = ("The next load would exceed max_duration.", Verdict::Pass);
         for (max, expected) in [
             (budget - Duration::from_nanos(1), Err(stop)),
-            (budget, Ok((98.5, None, Some(cap), Duration::ZERO, Some("Held")))),
+            (budget, Ok((9850.0, None, Some(cap), Duration::ZERO, Some("Over")))),
         ] {
             cfg.scan.as_mut().unwrap().max_duration = Some(max);
-            let mut plan = Search::new(true);
-            plan.low = 100.0;
-            let mut rate = 102.0;
-            for next in [102.0, 100.0, 97.0] {
-                rate = plan.advance(rate, 7, over).unwrap().unwrap().0;
-                assert_eq!(rate, next);
-            }
-            let job = next_load(&mut cfg, 4, Some((rate, held)), false, &mut plan, elapsed);
-            assert_eq!((plan.role, plan.share, plan.low), ("search", None, 97.0));
+            let mut plan = confirming();
+            let job = next_load(&mut cfg, 9, Some((10_000.0, over)), false, &mut plan, elapsed);
+            assert_eq!((plan.role, plan.share), ("confirm", Some(1.0)));
             assert_eq!(job, expected);
             let index = index_snapshot(&cfg, &plan, job.err());
             assert_eq!(index["ended"], json!(expected.err().map(|e| e.0)));
@@ -2371,14 +2381,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("scan.json");
         let mut cfg = search_profile(&file, "stream", 2);
-        // Resume just above a known low. A blocked probe should confirm the
-        // high, even when it transferred no bytes.
+        // A blocked probe establishes the high even when it transferred no bytes.
         let mut plan = Search::new(true);
         plan.low = 9_800.0;
         let rate = cfg.scan.as_ref().unwrap().search_from.unwrap();
         let (tx, rx) = mpsc::channel();
         let (reply, _next) = mpsc::channel();
-        for (blocked, seconds) in [(1001, 6), (0, 16)] {
+        for (blocked, seconds) in [(1001, 6), (0, 60)] {
             let deadline = Arc::new(AtomicU64::default());
             for k in 1..=seconds {
                 tx.send(Event::Bucket(k, deadline.clone(), ScanBucket::default())).unwrap();
@@ -2402,8 +2411,9 @@ mod tests {
         assert_eq!(loads.len(), 2);
         assert_eq!(loads[0]["rate"], 10_000.0);
         assert_eq!(loads[0]["outcome"], "failed");
-        assert_eq!(loads[0]["next"], "Over. Next confirm load at 10000.");
+        assert_eq!(loads[0]["next"], "Over. Next confirm load at 9800.");
         assert_eq!(loads[1]["role"], "confirm");
+        assert_eq!(loads[1]["share"], 1.0);
         assert_eq!(loads[1]["outcome"], "invalid");
         assert_eq!(scan["ended"], "The confirmation was invalid.");
         assert!(scan["limit"].is_null());
@@ -2685,7 +2695,7 @@ mod tests {
         // At half the limit, one FIFO stalls after 4s. The other keeps latency
         // flat through 10s, but by 30s the backlog clearly grows.
         let (status, _) = run_service_scan(&file, |load, i| {
-            if load == 12 && i >= 4_000 && i.is_multiple_of(2) {
+            if load == 11 && i >= 4_000 && i.is_multiple_of(2) {
                 30_000_000_000 + (i - 4_000) * 500_000
             } else {
                 i * 500_000
@@ -2693,7 +2703,7 @@ mod tests {
         });
         assert_eq!(status, Verdict::Pass);
         let index = read(&file);
-        let row = &index["scan"]["loads"][11];
+        let row = &index["scan"]["loads"][10];
         assert_eq!(row["role"], "curve");
         assert_eq!(row["share"], 0.5);
         let decisions = row["decisions"].as_array().unwrap();
@@ -2719,8 +2729,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("scan.json");
         let (status, _) = run_service_scan(&file, |load, i| {
-            // Drop from 2k to 1k rps at the low confirmation. Even 20 retreats stay above 1k.
-            i * if load <= 10 { 500_000 } else { 1_000_000 }
+            // Drop from 2k to 1k rps at the low confirmation. All retreats stay above 1k.
+            i * if load <= 9 { 500_000 } else { 1_000_000 }
         });
         assert_eq!((status, status.exit_code()), (Verdict::InvalidRun, 3));
         let index = read(&file);
@@ -2754,19 +2764,19 @@ mod tests {
         assert_eq!(scan["curve_complete"], true);
         assert_eq!(scan["ended"], "The curve is complete.");
         let loads = scan["loads"].as_array().unwrap();
-        assert_eq!(loads.len(), 18);
+        assert_eq!(loads.len(), 17);
         assert_eq!(jobs.len(), loads.len());
         let rates: Vec<_> = jobs.iter().map(|j| j.0).collect();
         let probes = [10_000.0, 5000.0, 2500.0, 1250.0, 1875.0, 2187.5, 2031.25, 1953.125, LIMIT];
         assert_eq!(rates[..9], probes);
-        assert_eq!(rates[9..12], [2031.25, LIMIT, LIMIT / 2.0]);
+        assert_eq!(rates[9..11], [LIMIT, LIMIT / 2.0]);
         let mut shares = Vec::new();
         for (i, &(rate, cap, warmup)) in jobs.iter().enumerate() {
             let row = &loads[i];
             let (role, cap_secs, warmup_secs) = match i {
                 0 => ("search", 15, 4),
                 1..=8 => ("search", 15, 2),
-                9 | 10 => ("confirm", 60, 3),
+                9 => ("confirm", 60, 3),
                 _ => ("curve", 30, 3),
             };
             assert_eq!(row["role"], role);
@@ -2774,9 +2784,9 @@ mod tests {
             assert_eq!(cap, Duration::from_secs(cap_secs));
             assert_eq!(warmup, Duration::from_secs(warmup_secs));
             let share = row["share"].as_f64();
-            assert_eq!(share, (i >= 10).then_some(rate / LIMIT));
+            assert_eq!(share, (i >= 9).then_some(rate / LIMIT));
             assert_eq!(row["accuracy_reached"], share.is_some());
-            if i >= 11 {
+            if i >= 10 {
                 shares.push(share.unwrap());
             }
             let load = read(&dir.path().join(row["file"].as_str().unwrap()));
