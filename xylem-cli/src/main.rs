@@ -1656,7 +1656,8 @@ fn finish_load(
     {
         for (expected, conn) in expects_reply.into_iter().zip(&addrs.1) {
             let bytes = conn.window_bytes.expect("completed measurement window");
-            silent[conn.group_id] += u64::from(expected && bytes.received == 0);
+            silent[conn.group_id] +=
+                u64::from(expected && conn.measured_sent && bytes.received == 0);
         }
         if let Some(calibration) = calibration {
             calibrations.push(calibration);

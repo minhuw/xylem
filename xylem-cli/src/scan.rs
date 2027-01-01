@@ -145,6 +145,7 @@ enum OutcomeKind {
     Undecided,
     Over,
     Failed,
+    Silent,
     Fault,
     Invalid(InvalidReason),
 }
@@ -152,6 +153,7 @@ enum OutcomeKind {
 impl OutcomeKind {
     fn from_outcome(outcome: &Outcome) -> Self {
         match outcome.name.as_str() {
+            "fault" if outcome.reason == "silent load connections" => Self::Silent,
             "fault" => Self::Fault,
             "over" => Self::Over,
             "failed" => Self::Failed,
@@ -491,8 +493,13 @@ impl Search {
         } else {
             Action::Stop("The load was invalid.")
         };
+        // Before the curve, a cap outweighs silence and invalid outcomes. Such a
+        // load only steers: `observe` still takes an upper from a valid over.
+        let steer = matches!(self.role, "search" | "confirm") && m.cap_blocked && m.timed_out == 0;
         match kind {
             OutcomeKind::Fault => Action::Stop("The load reported a fault."),
+            _ if steer => Action::Capped,
+            OutcomeKind::Silent => Action::Stop("The load reported a fault."),
             OutcomeKind::Invalid(InvalidReason::IdleLow) => {
                 Action::Stop("Client idle time too low.")
             }
@@ -1218,6 +1225,61 @@ mod tests {
             assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
             assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(50.0));
             assert!(p.limit_found && !p.limit_confirmed());
+        }
+    }
+
+    #[test]
+    fn a_cap_steers_past_masks_but_only_a_valid_over_bounds_the_bracket() {
+        let look = Look { below: true, ..Look::default() };
+        let (good, over) = (outcome("good", ""), outcome("over", "cap-blocked sends"));
+        let silence = outcome("fault", "silent load connections");
+        let held = Measurement {
+            duration: Duration::from_secs(60),
+            ..measured(&look, &good)
+        };
+        let capped = Measurement {
+            cap_blocked: true,
+            ..measured(&look, &over)
+        };
+        let silent = Measurement { outcome: &silence, ..capped };
+        let fault = Err("The load reported a fault.");
+        for role in ["curve", "repeat"] {
+            let mut p = Search { low: 100.0, ..Search::new(true) };
+            p.check_carryover = true;
+            let mut rate = 102.0;
+            // Each load runs at the rate that the previous one asked for.
+            for (m, next) in [
+                (silent, 102.0), // Recheck the upper.
+                (silent, 100.0), // Confirm the low.
+                (held, 101.0),   // The silent 102 cannot close the bracket.
+                (silent, 100.5), // Nor can 101.
+                (capped, 50.0),  // A valid over does, and the curve starts.
+            ] {
+                assert!(!p.limit_found);
+                rate = p.advance(rate, 7, m).unwrap().unwrap().0;
+                assert_eq!(rate, next);
+            }
+            assert_eq!(p.confirmed_bracket(), Some((100.0, 100.5, 0.5 / 100.0)));
+            while p.role != role {
+                rate = probe(&mut p, rate, false, 1.0).unwrap();
+            }
+            assert_eq!(p.advance(rate, 7, silent), fault, "{role}");
+        }
+        let steered = Ok(Some((102.0, "Over (cap-blocked sends)")));
+        for (name, reason, cap_blocked, next) in [
+            ("fault", "silent load connections", false, fault),
+            ("fault", "wrong answers", true, fault),
+            ("fault", "error replies", true, fault),
+            ("fault", "lost connections", true, fault),
+            ("invalid", "client idle time", true, steered),
+            ("invalid", "client idle time not measured", true, steered),
+            ("invalid", "CPU wait", true, steered),
+        ] {
+            let outcome = &outcome(name, reason);
+            let m = Measurement { outcome, cap_blocked, ..held };
+            let mut p = Search { low: 100.0, ..Search::new(true) };
+            assert_eq!(p.advance(102.0, 7, m), next, "{reason}");
+            assert!(p.observations.over.is_empty());
         }
     }
 

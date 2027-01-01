@@ -3307,6 +3307,7 @@ mod raw_record_tests {
             window_bytes: Some(ConnectionBytes { sent: window.0, received: window.1 }),
             window_requests_completed: Some(0),
             requests_sent: 0,
+            measured_sent: false,
             stalled: false,
         }
     }
