@@ -1119,6 +1119,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
                 Ok(report) => report,
                 Err(e) => return Err(self.network_error("ntcp push", e)),
             };
+            drive_gaps::push(report.transmitted, crate::time_ns().saturating_sub(now));
             self.push_work |= report.more_work;
             if !report.more || report.tx_blocked {
                 return Ok(());
@@ -1214,7 +1215,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             Ok(report) => report,
             Err(e) => return Err(self.network_error("ntcp drive", e)),
         };
-        drive_gaps::end(before, report.received);
+        drive_gaps::end(before, report.received, report.transmitted);
         self.drive_maxima.count(now, report.received, self.receive_burst);
         // The drive sent what the pushes left; a drive that ran out of
         // budget reports more work, which the caller drives again
