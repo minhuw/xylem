@@ -441,6 +441,7 @@ fn probe_stats() -> (Value, Value) {
         failed: 0,
         late_sends: 0,
         unblocked_late_sends: 0,
+        pdu_wait_upper_estimate: 0,
         one_way_sent: 0,
         one_way_blocked_late: 0,
         unsent: 0,
@@ -1509,7 +1510,7 @@ impl crate::config::OutcomeConfig {
                 }
             }
             if q.sent > 0 {
-                late = late.max(q.unblocked_late_sends as f64 / q.sent as f64);
+                late = late.max(q.client_late_sends() as f64 / q.sent as f64);
             }
             // A capped unsent count gives only a lower bound on the denominator.
             if !q.unsent_capped {
@@ -2028,6 +2029,33 @@ max_backlog_growth = 0.001
                 assert_eq!(o.reason, "write-blocked sends");
             }
         }
+    }
+
+    #[test]
+    fn outcome_excludes_estimated_pdu_waits_only_from_client_late_sends() {
+        let (c, stats, mut r) = measured([1000; 10], SamplingPolicy::Unlimited);
+        let judge = |r: &mut DetailedExperimentResults| {
+            evaluate(r, &c);
+            c.outcome.as_ref().unwrap().classify(r, &c, &stats, &[0, 0])
+        };
+        let group = &mut r.traffic_groups[0].stats;
+        group.total_requests = 1000;
+        let q = &mut group.requests;
+        q.sent = 1000;
+        (q.late_sends, q.unblocked_late_sends, q.pdu_wait_upper_estimate) = (10, 10, 5);
+        assert_eq!(judge(&mut r).name, "good");
+
+        r.traffic_groups[0].stats.requests.pdu_wait_upper_estimate = 4;
+        let o = judge(&mut r);
+        assert_eq!(o.reason, "unblocked late sends");
+        assert_eq!((o.observed, o.limit), (Some(0.006), Some(0.005)));
+
+        // One blocked send and ten estimated waits still count as eleven late sends for validity.
+        let q = &mut r.traffic_groups[0].stats.requests;
+        (q.late_sends, q.pdu_wait_upper_estimate) = (11, 10);
+        let o = judge(&mut r);
+        assert_eq!(o.name, "invalid");
+        assert_eq!((o.observed, o.limit), (Some(0.011), Some(0.01)));
     }
 
     #[test]

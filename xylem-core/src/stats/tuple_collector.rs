@@ -4702,11 +4702,14 @@ mod tests {
 
     #[test]
     fn late_sends_and_send_lags_are_counted_per_group_and_merged() {
+        use crate::stats::StatsRecorder;
+
         let mut first = TupleStatsCollector::default();
         first.record_sent(0, None, false); // closed loop: no lag
         first.record_sent(0, Some(Duration::from_micros(5)), true);
         first.record_sent(0, Some(LATE_SEND_THRESHOLD), false); // not above the threshold
         first.record_sent(0, Some(Duration::from_millis(3)), false);
+        first.record_pdu_wait_upper_estimate(0);
         let mut second = TupleStatsCollector::default();
         second.set_thread_id(1);
         second.record_sent(0, Some(Duration::from_millis(2)), false);
@@ -4718,11 +4721,14 @@ mod tests {
         let group0 = merged.request_counts(0);
         assert_eq!((group0.sent, group0.late_sends, group0.unsent_capped), (5, 2, false));
         assert_eq!(group0.unblocked_late_sends, 2);
+        assert_eq!((group0.pdu_wait_upper_estimate, group0.client_late_sends()), (1, 1));
+        assert_eq!(merged.request_counts(1).pdu_wait_upper_estimate, 0);
         assert_eq!(merged.send_lag(0).sample_count, 4);
         assert_eq!(merged.send_lag(0).max, Some(Duration::from_millis(3)));
         let global = merged.request_counts_global();
         assert_eq!((global.sent, global.late_sends, global.unsent), (6, 3, 4));
         assert_eq!(global.unblocked_late_sends, 2);
+        assert_eq!((global.pdu_wait_upper_estimate, global.client_late_sends()), (1, 1));
         assert!(global.unsent_capped);
         let lag = merged.send_lag_global();
         assert_eq!((lag.sample_count, lag.max), (5, Some(Duration::from_millis(7))));

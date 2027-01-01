@@ -184,8 +184,10 @@ requests; warmup requests are excluded:
   [`ShortBody`](protocols/http.md#verification-errors-and-run-verdict)), counts
   in `completed` and `errors` instead.
 - `late_sends` counts requests in `sent` whose send lag exceeded 100 µs.
-- `unblocked_late_sends`: late sends whose own write was never blocked, so the
-  sender itself was late.
+- `unblocked_late_sends` counts all late sends whose own write never blocked.
+- `pdu_wait_upper_estimate` counts those unblocked late sends accepted within
+  100 µs of the connection releasing its last open PDU after the intended
+  send time. This upper estimate can include other stalls and gaps between PDUs.
 - `one_way_sent` counts open-loop one-way messages, such as `stream` chunks,
   written in full during the measurement window. They add no `send_lag`
   samples.
@@ -235,6 +237,14 @@ requests; warmup requests are excluded:
   and reply waits are excluded.
 - `unsent_capped` means the walk stopped at its cap on a connection or shared
   schedule. Both `unsent` and `write_blocked_unsent` are then lower bounds.
+
+The console and HTML show the PDU wait estimate and the number of client
+late sends used for the [outcome](../reference/schema.md#run-outcome).
+That count is `unblocked_late_sends - pdu_wait_upper_estimate`, or
+`no_pdu_overlap + late_after_pdu_release` in the [worker split](#worker-threads).
+Those sends were more than 100 µs past both the intended send time and the
+last PDU release, if any. Send lag and total latency to the response still
+start at the intended send time.
 
 Older JSON omits `one_way_sent`, `one_way_blocked_late` and
 `write_blocked_unsent`. Missing counts read back as zero.
@@ -616,7 +626,7 @@ On a NIC that does not measure `rx_missed`, `nic_rx_drops` reads:
       PDU by the intended send time or had no open PDU to release.
     - `pdu_wait_upper_estimate` counts sends where that release came after
       the intended send time and the transport accepted the request within
-      100 µs of release. The estimate includes stalls and gaps between PDUs.
+      100 µs of release.
     - `late_after_pdu_release` counts sends where that release came after
       the intended send time and acceptance came more than 100 µs later.
 - `cap_blocked_sends` counts open-loop arrivals, including unsent ones, that

@@ -192,6 +192,9 @@ pub trait StatsRecorder: Send {
     /// intended time (`None` for a closed loop) and whether its write was blocked
     fn record_sent(&mut self, _group: usize, _id: usize, _lag: Option<Duration>, _blocked: bool) {}
 
+    /// Count an unblocked late send in [`RequestCounts::pdu_wait_upper_estimate`]
+    fn record_pdu_wait_upper_estimate(&mut self, _group: usize) {}
+
     /// Record an open-loop one-way write completed during measurement, with
     /// its lag behind the intended send time and whether the write blocked.
     /// Existing recorders ignore these writes.
@@ -370,6 +373,10 @@ impl StatsRecorder for TupleStatsCollector {
 
     fn record_sent(&mut self, group: usize, _id: usize, lag: Option<Duration>, blocked: bool) {
         TupleStatsCollector::record_sent(self, group, lag, blocked);
+    }
+
+    fn record_pdu_wait_upper_estimate(&mut self, group: usize) {
+        self.request_counts_mut(group).pdu_wait_upper_estimate += 1;
     }
 
     fn record_one_way_sent(&mut self, group: usize, _id: usize, lag: Duration, blocked: bool) {

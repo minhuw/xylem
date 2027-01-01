@@ -667,7 +667,7 @@
           "default": 0.02
         },
         "max_unblocked_late_ratio": {
-          "description": "Largest share of sends that went out late without blocking",
+          "description": "Largest allowed share of client late sends in a group (default 0.005).\nComputed as `(unblocked_late_sends - pdu_wait_upper_estimate) / sent`.",
           "type": "number",
           "format": "double",
           "default": 0.005

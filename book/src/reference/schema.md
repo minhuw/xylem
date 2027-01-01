@@ -546,6 +546,10 @@ Each load also records `warmup_start_unix_us` when the first worker starts warm-
 results are ready to write and `written_unix_us` when the load file is written.
 The time to the next warm-up includes writing the index and the start delay.
 
+For rate lists and searches alike, each `scan.loads[]` entry includes both
+`pdu_wait_upper_estimate` and `client_late_sends` (the load's
+`unblocked_late_sends` minus that estimate).
+
 With `accuracy`, the index records each load's `role`, `share` as a fraction
 of the proposed limit when applicable, and live `decisions`. Each decision's
 `at_secs` gives the length of the prefix checked. The p50 estimate and bounds
@@ -653,9 +657,8 @@ Other invalid outcomes also stop the search with status 3. These include
 `client idle time` and `client idle time not measured`. A fixed `rates`
 list continues after an invalid load.
 
-If any `confirm` load is `invalid`, `limit_confirmed` stays false even if
-Xylem later finds a `limit`. A cap-blocked send with a `good` or
-`undecided` outcome also rules out confirmation. Below `share = 1.0`,
+A cap-blocked send with a `good` or `undecided` outcome rules out
+confirmation. Below `share = 1.0`,
 any live overload, cap-blocked send or `over` or `failed` outcome does so,
 including at the first half-load and its repeats. Xylem excludes invalid
 loads from curve interpolation and from the comparison of half-load intervals.
@@ -848,7 +851,9 @@ skip = []
   `lost_connections`: a connection the peer ended after setup still makes
   the run invalid.
 - `validity.max_unsent_ratio` (number from 0 to 1, default 0.001)
-- `validity.max_late_send_ratio` (number from 0 to 1, default 0.01)
+- `validity.max_late_send_ratio` (number from 0 to 1, default 0.01 or 1%)
+  independently limits `late_sends / sent` using all late sends, including
+  those counted in `pdu_wait_upper_estimate`.
 - `validity.skip` (list of `"requests_sent"`, `"unsent"`, `"late_sends"`,
   `"kernel_split"`, `"verification"`, `"stalled_connections"`, default empty)
 
@@ -862,7 +867,10 @@ Other `[validity]` keys are rejected.
 - `min_idle_ratio` (default 0.05) and `max_cpu_wait_ratio` (default 0.01) bound time in empty polls and time waiting for a CPU.
 - `max_request_window_ratio` (default 0.02) limits the smallest bucket median as a share of the window.
 - `min_throughput_ratio` (default 0.97) sets the minimum share of offered requests answered in the window.
-- `max_unblocked_late_ratio` (default 0.005) limits the share of sends that were late without blocking.
+- `max_unblocked_late_ratio` (default 0.005 or 0.5%) applies to each open-loop
+  group. The outcome is `invalid` for `unblocked late sends` only if
+  `(unblocked_late_sends - pdu_wait_upper_estimate) / sent` strictly exceeds
+  the limit. See [request accounting](../guide/output-formats.md#request-accounting).
 
 ## Request Dump
 

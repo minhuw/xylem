@@ -414,6 +414,8 @@ fn run_scan(
             "drain_end_unix_us": drain_end,
             "sorted_unix_us": sorted,
             "written_unix_us": written,
+            "client_late_sends": result.global.requests.client_late_sends(),
+            "pdu_wait_upper_estimate": result.global.requests.pdu_wait_upper_estimate,
             "outcome": outcome.name, "next": reason}));
         if config.scan.as_ref().unwrap().accuracy.is_some() {
             let fields = scan_accuracy_fields(role, share, &look, &outcome, cap_blocked);
@@ -2335,7 +2337,6 @@ mod tests {
             let next = next_load(&mut cfg, 1, Some((rate, m)), false, &mut plan, Duration::ZERO);
             assert_eq!(next.map(|job| (job.0, job.4)), expected, "{role}: {outcome:?}");
             assert_eq!((look.over, look.below), (over, !over));
-            assert_eq!(plan.invalid_confirmation, role == "confirm");
             assert_eq!(plan.low, if role == "confirm" { 9_800.0 } else { 0.0 });
         }
     }
@@ -2929,6 +2930,8 @@ mod tests {
         let index = read(&file);
         assert_eq!(index["scan"]["ended"], "The load was invalid.");
         let row = &index["scan"]["loads"][0];
+        assert_eq!(row["client_late_sends"], 0);
+        assert_eq!(row["pdu_wait_upper_estimate"], 0);
         assert_eq!(row["accuracy_reached"], false);
         assert_eq!(row["decisions"][2]["at_secs"], 30.0);
         assert!(row["decisions"][2]["text"]
@@ -3145,6 +3148,8 @@ mod tests {
                 let index: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
                 assert_eq!(index["scan"]["loads"].as_array().unwrap().len(), 1);
+                assert_eq!(index["scan"]["loads"][0]["client_late_sends"], 0);
+                assert_eq!(index["scan"]["loads"][0]["pdu_wait_upper_estimate"], 0);
                 assert_eq!(index["scan"]["ended"], "The load reported a fault.");
             } else {
                 assert_eq!(load["outcome"]["name"], "invalid");

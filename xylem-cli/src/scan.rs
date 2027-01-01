@@ -305,7 +305,6 @@ pub struct Search {
     upwards: bool,
     search_steps: usize,
     pub limit_found: bool,
-    pub invalid_confirmation: bool,
     revoked: bool,
     pub retry: bool,
     pub affected: Option<bool>,
@@ -381,7 +380,7 @@ impl Search {
 
     /// Returns `(low, high, (high - low) / low)` only for a confirmed limit.
     pub fn confirmed_bracket(&self) -> Option<(f64, f64, f64)> {
-        if !self.limit_found || self.invalid_confirmation || self.revoked || self.retry {
+        if !self.limit_found || self.revoked || self.retry {
             return None;
         }
         narrow_gap(self.low, self.high).map(|gap| (self.low, self.high, gap))
@@ -456,7 +455,6 @@ impl Search {
         let kind = OutcomeKind::from_outcome(m.outcome);
         let action = self.action(kind, &m);
         let invalid = matches!(kind, OutcomeKind::Invalid(_));
-        self.invalid_confirmation |= self.role == "confirm" && invalid;
         self.retry = action == Action::Retry;
         if let Action::Stop(reason) = action {
             self.revoked = true;
@@ -926,14 +924,14 @@ mod tests {
             assert_eq!(probe(&mut p, 98.5, false, 9.0), Some(100.25));
             assert_eq!((p.role, p.share, p.limit_found), ("search", None, false));
             assert_eq!(probe(&mut p, 100.25, true, 1.0), Some(49.25));
-            assert_eq!((p.low, p.high, p.invalid_confirmation), (98.5, 100.25, invalid));
-            assert_eq!(p.limit_confirmed(), !invalid);
+            assert_eq!(p.confirmed_bracket(), Some((98.5, 100.25, 1.75 / 98.5)));
             assert_eq!(p.points, [(1.0, Some(9.0))]);
         }
     }
 
     fn checking_high() -> Search {
-        let mut p = Search { low: 100.0, ..Search::new(true) };
+        let mut p = Search { high: 104.0, ..Search::new(true) };
+        assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(102.0));
         let look = Look::default();
         let invalid = outcome("invalid", "backlog not measured");
         let m = Measurement {
@@ -1005,7 +1003,7 @@ mod tests {
                     assert_eq!(p.high, 100.0);
                 }
                 assert_eq!(p.low, 0.0);
-                assert!(!p.retry && !p.invalid_confirmation);
+                assert!(!p.retry);
             }
         }
         // A hidden worker cap still bounds a high, without confirming a
@@ -1100,13 +1098,13 @@ mod tests {
                 ..measured(&look, &result)
             };
             assert_eq!(p.advance(80.0, 7, m), Err(stop));
-            assert!(p.limit_found && !p.limit_confirmed() && !p.invalid_confirmation);
+            assert!(p.limit_found && !p.limit_confirmed());
             assert!(p.points.is_empty());
         }
     }
 
     #[test]
-    fn a_recovered_confirmation_stays_invalid_but_only_valid_halves_count() {
+    fn confirmation_recovers_on_retry_and_only_valid_halves_count() {
         let mut p = checking_high();
         p.check_carryover = true;
         let result = outcome("invalid", "window too short");
@@ -1120,12 +1118,12 @@ mod tests {
             ..measured(&look, &result)
         };
         assert_eq!(p.advance(102.0, 7, m), Ok(Some((102.0, "Invalid. Retry at full duration"))));
-        assert!(p.invalid_confirmation);
+        assert!(p.retry && !p.limit_confirmed());
         assert_eq!(probe(&mut p, 102.0, true, 1.0), Some(100.0));
         assert_eq!(probe(&mut p, 100.0, false, 1.0), Some(50.0));
         assert_eq!(p.advance(50.0, 7, m), Ok(Some((50.0, "Invalid. Retry at full duration"))));
         let mut next = probe(&mut p, 50.0, false, 1.0);
-        assert!(p.limit_found && p.invalid_confirmation && !p.limit_confirmed());
+        assert!(p.limit_confirmed());
         while let Some(rate) = next {
             next = probe(&mut p, rate, false, 1.0);
         }
@@ -1221,7 +1219,7 @@ mod tests {
                 };
                 assert!(p.limit_confirmed());
                 assert_eq!(p.advance(100.0 * share, 7, m), Ok(Some((50.0, "Over"))));
-                assert!(p.limit_found && !p.limit_confirmed() && !p.invalid_confirmation);
+                assert!(p.limit_found && !p.limit_confirmed());
             }
         }
     }
@@ -1327,7 +1325,7 @@ mod tests {
                 p.advance(100.0, 7, measured(&below, &invalid)),
                 Err("The confirmation was invalid.")
             );
-            assert!(p.invalid_confirmation && !p.limit_found && p.points.is_empty());
+            assert!(!p.limit_found && p.points.is_empty());
         }
     }
 
@@ -1429,44 +1427,34 @@ mod tests {
 
     #[test]
     fn confirmation_retreat_repeats_and_steepest_midpoints() {
-        for invalid in [false, true] {
-            let mut p = Search::new(true);
-            let mut scan = profile().scan.unwrap();
-            scan.check_carryover = true;
-            scan.search_from = Some(100.0);
-            let mut rate = p.start(&scan);
-            while p.role == "search" {
-                rate = probe(&mut p, rate, rate > 100.0, 1.0).unwrap();
-            }
-            assert_eq!((rate, p.share), (100.0, Some(1.0)));
-            let result = outcome(if invalid { "invalid" } else { "over" }, "window too short");
+        for (name, overload_last) in [("over", true), ("invalid", false)] {
+            let mut p = checking_high();
+            p.check_carryover = true;
+            let result = outcome(name, "window too short");
             let look = Look::default();
             let m = Measurement {
                 cap_blocked: true,
                 ..measured(&look, &result)
             };
-            assert_eq!(p.advance(rate, 7, m), Ok(Some((98.5, "Over (cap-blocked sends)"))));
+            assert_eq!(p.advance(102.0, 7, m), Ok(Some((100.0, "Over (cap-blocked sends)"))));
+            assert_eq!(p.observations.upper(100.0), (name == "over").then_some(102.0));
             assert_eq!((p.role, p.share), ("confirm", Some(1.0)));
-            let mut half = probe(&mut p, 98.5, false, 10.0).unwrap();
-            if invalid {
-                // The masked cap could not establish the closer upper.
-                half = probe(&mut p, half, true, 1.0).unwrap();
-            }
-            assert_eq!(half, 49.25);
-            let mut job = probe(&mut p, half, false, 1.0);
-            assert_eq!(p.confirmed_bracket(), (!invalid).then_some((98.5, 100.0, 1.5 / 98.5)));
+            assert_eq!(probe(&mut p, 100.0, true, 1.0), Some(98.5));
+            assert_eq!(probe(&mut p, 98.5, false, 10.0), Some(49.25));
+            let mut job = probe(&mut p, 49.25, false, 1.0);
+            assert_eq!(p.confirmed_bracket(), Some((98.5, 100.0, 1.5 / 98.5)));
+            assert_eq!(p.mixed_rates(), [100.0]);
             let mut order = vec![];
             while let Some(x) = job {
                 assert_eq!(p.cap(Duration::from_secs(60)), Duration::from_secs(30));
                 let share = p.share.unwrap();
                 order.push(share);
                 // The sixth midpoint consumes the last slot, even if it overloads.
-                let over = !invalid && order.len() == 13;
+                let over = overload_last && order.len() == 13;
                 job = probe(&mut p, x, over, if share == 0.5 { 2.0 } else { 1.0 });
             }
             assert_eq!(order.len(), 14);
-            assert!(!p.limit_confirmed());
-            assert_eq!((p.limit_found, p.invalid_confirmation), (true, invalid));
+            assert_eq!((p.limit_found, p.limit_confirmed()), (true, !overload_last));
             assert_eq!(p.affected, Some(true));
             assert_eq!(p.points.len(), 14);
             assert!(order.windows(2).any(|s| s == [0.1, 0.5]));

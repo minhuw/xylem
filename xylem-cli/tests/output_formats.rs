@@ -244,7 +244,7 @@ Requests:
   Timed out:     #
   Late resp.:    #
   Failed:        #
-  Late sends:    #
+  Late sends:    # (client late sends: 0, PDU wait upper estimate: 0)
   Unsent:        #
 
 Send lag (μs, late above 100):
@@ -297,7 +297,7 @@ Statistics:
     Timed out:   #
     Late resp.:  #
     Failed:      #
-    Late sends:  #
+    Late sends:  # (client late sends: 0, PDU wait upper estimate: 0)
     Unsent:      #
 
   Send lag (μs, late above 100):
@@ -555,6 +555,7 @@ const MASKED_JSON: &str = r#"{
       "failed": #,
       "late_sends": #,
       "unblocked_late_sends": 0,
+      "pdu_wait_upper_estimate": 0,
       "one_way_sent": 0,
       "one_way_blocked_late": 0,
       "unsent": #,
@@ -647,6 +648,7 @@ const MASKED_JSON: &str = r#"{
           "failed": #,
           "late_sends": #,
           "unblocked_late_sends": 0,
+          "pdu_wait_upper_estimate": 0,
           "one_way_sent": 0,
           "one_way_blocked_late": 0,
           "unsent": #,

@@ -645,6 +645,8 @@ fn request_rows(
             "Late Sends",
             format!("{} (send lag above {:.0} μs)", requests.late_sends, lag.late_threshold_us),
         ),
+        ("Client Late Sends", requests.client_late_sends().to_string()),
+        ("PDU Wait Upper Estimate", requests.pdu_wait_upper_estimate.to_string()),
         ("Unsent Requests", format!("{}{capped}", requests.unsent)),
         ("Mean Send Lag", micros_or_na(lag.mean_us)),
         ("p99 Send Lag", micros_or_na(lag.p99_us)),
@@ -842,6 +844,19 @@ mod optional_latency_display_tests {
             .split_once("</td>")
             .unwrap()
             .0
+    }
+
+    #[test]
+    fn late_sends_show_client_count_and_pdu_wait_estimate() {
+        let mut group = group(LatencyStats::default());
+        let requests = &mut group.stats.requests;
+        requests.late_sends = 10;
+        requests.unblocked_late_sends = 8;
+        requests.pdu_wait_upper_estimate = 3;
+        let html = generate_group_sections(&[group]);
+        assert!(cell(&html, "Late Sends").starts_with("10 ("));
+        assert_eq!(cell(&html, "Client Late Sends"), "5");
+        assert_eq!(cell(&html, "PDU Wait Upper Estimate"), "3");
     }
 
     #[test]

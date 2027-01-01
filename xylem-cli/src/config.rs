@@ -100,7 +100,8 @@ pub struct OutcomeConfig {
     /// Least share of offered requests the group must complete inside the window
     #[serde(default = "per_mille::<970>")]
     pub min_throughput_ratio: f64,
-    /// Largest share of sends that went out late without blocking
+    /// Largest allowed share of client late sends in a group (default 0.005).
+    /// Computed as `(unblocked_late_sends - pdu_wait_upper_estimate) / sent`.
     #[serde(default = "per_mille::<5>")]
     pub max_unblocked_late_ratio: f64,
 }

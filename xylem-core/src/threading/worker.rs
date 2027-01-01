@@ -352,6 +352,7 @@ impl ThreadSendLagTracker {
             .max(1) as usize;
     }
 
+    /// Returns true only when this send increments `pdu_wait_upper_estimate`.
     #[inline]
     fn record(
         &mut self,
@@ -359,9 +360,9 @@ impl ThreadSendLagTracker {
         sent_ns: Option<u64>,
         write_blocked: bool,
         last_pdu_release_ns: u64,
-    ) {
+    ) -> bool {
         let Some(lag) = lag else {
-            return;
+            return false;
         };
         let lag_ns = lag.as_nanos().min(u64::MAX as u128) as u64;
         if self.count == 0 || lag_ns > self.max_ns {
@@ -384,11 +385,13 @@ impl ThreadSendLagTracker {
                     counts.no_pdu_overlap += 1;
                 } else if sent_ns - last_pdu_release_ns <= LATE_SEND_THRESHOLD.as_nanos() as u64 {
                     counts.pdu_wait_upper_estimate += 1;
+                    return true;
                 } else {
                     counts.late_after_pdu_release += 1;
                 }
             }
         }
+        false
     }
 
     fn summary(&self) -> Option<crate::stats::WorkerSendLagSummary> {
@@ -2135,22 +2138,25 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.pool.take_sent(&mut self.sent);
         for sent in &self.sent {
             if sent.expects_response {
-                if sent.measured {
-                    self.stats.record_tx_bytes(sent.group_id, sent.connection_id, sent.bytes);
-                    self.stats.record_sent(
-                        sent.group_id,
-                        sent.connection_id,
-                        sent.lag,
-                        sent.write_blocked,
-                    );
-                    self.send_lag.record(
-                        sent.lag,
-                        sent.sent_ns,
-                        sent.write_blocked,
-                        sent.last_pdu_release_ns,
-                    );
-                    self.write_blocked_sends += u64::from(sent.write_blocked);
+                if !sent.measured {
+                    continue;
                 }
+                self.stats.record_tx_bytes(sent.group_id, sent.connection_id, sent.bytes);
+                self.stats.record_sent(
+                    sent.group_id,
+                    sent.connection_id,
+                    sent.lag,
+                    sent.write_blocked,
+                );
+                if self.send_lag.record(
+                    sent.lag,
+                    sent.sent_ns,
+                    sent.write_blocked,
+                    sent.last_pdu_release_ns,
+                ) {
+                    self.stats.record_pdu_wait_upper_estimate(sent.group_id);
+                }
+                self.write_blocked_sends += u64::from(sent.write_blocked);
                 continue;
             }
             if self.window_closed_ns.is_some() {
@@ -11017,6 +11023,8 @@ mod tests {
         let counts = worker.stats.request_counts_global();
         assert_eq!(late_total, counts.late_sends);
         let split = summary.unblocked_late;
+        assert_eq!(split.pdu_wait_upper_estimate, counts.pdu_wait_upper_estimate);
+        assert_eq!(split.no_pdu_overlap + split.late_after_pdu_release, counts.client_late_sends());
         assert_eq!(
             split.no_pdu_overlap + split.pdu_wait_upper_estimate + split.late_after_pdu_release,
             counts.unblocked_late_sends
@@ -11108,9 +11116,9 @@ mod tests {
         let lag = |us| Some(Duration::from_micros(us));
         tracker.record(None, None, false, 0);
         assert_eq!(tracker.summary(), None);
-        tracker.record(Some(LATE_SEND_THRESHOLD), at(100_000_000), false, 0);
+        assert!(!tracker.record(Some(LATE_SEND_THRESHOLD), at(100_000_000), false, 0));
         // Blocked late sends still count in the time buckets.
-        tracker.record(lag(250), at(200_000_000), true, 0);
+        assert!(!tracker.record(lag(250), at(200_000_000), true, 0));
         assert_eq!(tracker.unblocked_late, UnblockedLateSends::default());
         tracker.record(lag(250), at(300_000_000), false, 0);
         // Only releases in (intended_ns, sent_ns] overlap the send.
@@ -11118,11 +11126,11 @@ mod tests {
         tracker.record(lag(300), Some(sent_ns), false, sent_ns - 300_000);
         tracker.record(lag(300), Some(sent_ns), false, sent_ns + 1);
         assert_eq!(tracker.unblocked_late.no_pdu_overlap, 3);
-        tracker.record(lag(300), Some(sent_ns), false, sent_ns);
-        tracker.record(lag(300), Some(sent_ns), false, sent_ns - 100_000);
+        assert!(tracker.record(lag(300), Some(sent_ns), false, sent_ns));
+        assert!(tracker.record(lag(300), Some(sent_ns), false, sent_ns - 100_000));
         assert_eq!(tracker.unblocked_late.pdu_wait_upper_estimate, 2);
         let sent_ns = epoch_ns + 1_250_000_000;
-        tracker.record(lag(5_000), Some(sent_ns), false, sent_ns - 100_001);
+        assert!(!tracker.record(lag(5_000), Some(sent_ns), false, sent_ns - 100_001));
         tracker.set_measure_window_end(epoch_ns + 2_000_000_000);
         let summary = tracker.summary().unwrap();
         assert_eq!(summary.max, Duration::from_micros(5_000));

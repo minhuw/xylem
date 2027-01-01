@@ -66,7 +66,7 @@ The first match across all groups and threads gives the [outcome](./output-forma
    [`write_blocked_unsent`](./output-formats.md#request-accounting) includes arrivals due while a write held up the schedule through window end. `cap-blocked sends` take precedence in step 4.
    `observed` and `limit` give the ratio that failed and its limit. The [validity check](#validity) still counts all `unsent` requests.
    A group expecting replies also fails if it completed less than `min_throughput_ratio` (0.97) of its offered requests in the window.
-7. **invalid** — an open-loop group’s `unblocked_late_sends / sent` exceeds `max_unblocked_late_ratio` (0.005), or another validity check failed.
+7. **invalid** — an open-loop group’s `(unblocked_late_sends - pdu_wait_upper_estimate) / sent` exceeds `max_unblocked_late_ratio` (0.005), or another validity check failed. The [PDU wait estimate](./output-formats.md#request-accounting) stays in total latency and in the separate validity check on all late sends.
 8. **undecided** — the interval's upper end reaches `max_backlog_growth`. A longer run narrows the interval.
 9. **good** — none of the above.
 

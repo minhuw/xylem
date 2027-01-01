@@ -1568,7 +1568,15 @@ impl DetailedExperimentResults {
         line("  Timed out:", requests.timed_out.to_string());
         line("  Late resp.:", requests.late_responses.to_string());
         line("  Failed:", requests.failed.to_string());
-        line("  Late sends:", requests.late_sends.to_string());
+        line(
+            "  Late sends:",
+            format!(
+                "{} (client late sends: {}, PDU wait upper estimate: {})",
+                requests.late_sends,
+                requests.client_late_sends(),
+                requests.pdu_wait_upper_estimate
+            ),
+        );
         let capped = if requests.unsent_capped {
             " (lower bound)"
         } else {

@@ -116,6 +116,10 @@ pub struct RequestCounts {
     pub late_sends: u64,
     /// Late sends that never encountered a blocked write
     pub unblocked_late_sends: u64,
+    /// Subset of `unblocked_late_sends` due before the last PDU release and
+    /// accepted within [`LATE_SEND_THRESHOLD`] of it. Other delays may overlap.
+    #[serde(default)]
+    pub pdu_wait_upper_estimate: u64,
     /// Open-loop one-way writes completed in the measurement window.
     /// These count separately from `sent` and have no response to await.
     #[serde(default)]
@@ -150,6 +154,12 @@ impl RequestCounts {
         self.sent + self.one_way_sent + self.unsent
     }
 
+    /// Unblocked late sends with no PDU overlap or still late after release.
+    /// Older reports lack the PDU estimate and count all unblocked late sends.
+    pub fn client_late_sends(&self) -> u64 {
+        self.unblocked_late_sends - self.pdu_wait_upper_estimate
+    }
+
     /// Add another set of counts to these
     pub fn merge(&mut self, other: &Self) {
         self.sent += other.sent;
@@ -162,6 +172,7 @@ impl RequestCounts {
         self.failed += other.failed;
         self.late_sends += other.late_sends;
         self.unblocked_late_sends += other.unblocked_late_sends;
+        self.pdu_wait_upper_estimate += other.pdu_wait_upper_estimate;
         self.one_way_sent += other.one_way_sent;
         self.one_way_blocked_late += other.one_way_blocked_late;
         self.unsent += other.unsent;
@@ -272,6 +283,10 @@ mod tests {
     #[test]
     fn request_counts_round_trip_and_default_missing_backpressure_fields_to_zero() {
         let mut counts = RequestCounts {
+            sent: 5,
+            late_sends: 5,
+            unblocked_late_sends: 5,
+            pdu_wait_upper_estimate: 2,
             one_way_sent: 11,
             one_way_blocked_late: 3,
             unsent: 7,
@@ -284,6 +299,8 @@ mod tests {
         assert_eq!(json["one_way_blocked_late"], 3);
         assert_eq!(json["write_blocked_unsent"], 2);
         assert_eq!(serde_json::from_value::<RequestCounts>(json.clone()).unwrap(), counts);
+        json.as_object_mut().unwrap().remove("pdu_wait_upper_estimate");
+        counts.pdu_wait_upper_estimate = 0;
         json.as_object_mut().unwrap().remove("one_way_sent");
         json.as_object_mut().unwrap().remove("one_way_blocked_late");
         counts.one_way_sent = 0;
