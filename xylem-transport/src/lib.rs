@@ -852,6 +852,7 @@ pub trait TransportFactory: Send + Sync {
 // Module declarations
 // =============================================================================
 
+pub mod drive_gaps;
 // Connection-group code shared by the tcp, udp, and unix modules
 mod group;
 mod mux;

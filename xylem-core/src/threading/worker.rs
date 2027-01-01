@@ -33,7 +33,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xylem_common::{ConnectionRole, FastHashMap, Outbox, Parsed, Protocol, Rest};
 use xylem_transport::{
-    Closer, ConnectionGroup, NicCount, NicRxDrops, NtcpCounters, RdmaCounters, TransportFactory,
+    drive_gaps, Closer, ConnectionGroup, NicCount, NicRxDrops, NtcpCounters, RdmaCounters,
+    TransportFactory,
 };
 
 /// Set in a scan load's shared `deadline` once the controller stops the load;
@@ -1188,6 +1189,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
 
             let end_ns = self.scan_end_ns.min(self.next_bucket);
+            let send_start_ns = timing::time_ns();
             match self.send_requests_before(now_ns, end_ns) {
                 Ok(0) => {}
                 Ok(_) => self.last_io_ns = now_ns,
@@ -1202,6 +1204,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             // RECEIVE PHASE: Poll all connections for responses (single syscall)
             // Derive sleep duration from the ready heap (when next connection will be ready)
             let now_ns = timing::time_ns();
+            drive_gaps::send(now_ns.saturating_sub(send_start_ns));
 
             // Wake for local counter reads even when no arrival is due at B.
             let wake_ns = if baseline.is_none() {
@@ -1242,6 +1245,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             loop_result?;
             return self.stop_for_abort();
         };
+        drive_gaps::stop();
         // Brackets the load loop: read as soon as it ends, before the drain
         #[cfg(target_os = "linux")]
         let schedstat_end = read_thread_schedstat();
@@ -1309,6 +1313,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.pool.poll_tx_timestamps()?;
         self.read_nic_tx_end();
         self.read_nic_rx_drops_end();
+        drive_gaps::finish(self.thread_id);
         self.pool.give_up_deferred();
         self.record_deferred();
         self.check_setup_done()?;
@@ -2227,6 +2232,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             return;
         }
         self.pool.take_sent(&mut self.sent);
+        drive_gaps::sent(self.sent.len());
         for sent in &self.sent {
             if sent.expects_response {
                 if sent.timed_warmup
@@ -2387,12 +2393,15 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
 
         let mut driven_sends = false;
         let pass_ns = self.closed_loop.then_some(now_ns);
+        // Write retries inside the receive pass count as sending
+        let mut retry_ns = 0;
         let mut saw_live = false;
         let limit = if interleave {
             REPLIES_BETWEEN_SENDS
         } else {
             usize::MAX
         };
+        let receive_start_ns = (!self.ready_ids.is_empty()).then(timing::time_ns);
         'ready: for index in 0..self.ready_ids.len() {
             if interleave && index > 0 {
                 self.send_due(&mut driven_sends)?;
@@ -2421,7 +2430,10 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             // Queued bytes waited for the connection to become writable
             let state = if state.is_write_blocked() {
                 let one_way = state.has_unsent_one_way();
-                self.write_queued(connection_id, state.group_id())?;
+                let group_id = state.group_id();
+                let retry_start_ns = timing::time_ns();
+                self.write_queued(connection_id, group_id)?;
+                retry_ns += timing::time_ns().saturating_sub(retry_start_ns);
                 let Some(state) = self.pool.polled_state(connection_id, snapshot) else {
                     continue;
                 };
@@ -2529,13 +2541,24 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         if !saw_live {
             self.ready_ids.clear();
         }
+        let mut pieces_start_ns = None;
         if self.pool.has_owing() {
+            pieces_start_ns = Some(timing::time_ns());
             driven_sends |= self.send_pieces()?;
             self.last_io_ns = now_ns;
         }
         // Driven sends answer the peer at once, like the first send of a round
         self.finish_driven_writes(driven_sends)?;
-        self.expire_connects(timing::time_ns())?;
+        let done_ns = timing::time_ns();
+        let received_ns = pieces_start_ns.unwrap_or(done_ns);
+        if let Some(start_ns) = receive_start_ns {
+            drive_gaps::receive(received_ns.saturating_sub(start_ns).saturating_sub(retry_ns));
+        }
+        let send_ns = retry_ns + done_ns.saturating_sub(received_ns);
+        if send_ns > 0 {
+            drive_gaps::send(send_ns);
+        }
+        self.expire_connects(done_ns)?;
 
         Ok(())
     }
