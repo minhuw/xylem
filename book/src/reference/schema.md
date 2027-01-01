@@ -530,8 +530,9 @@ the whole group. See the [examples](../guide/configuration/workload.md#scan).
 
 Search uses the configured warm-up for the first load. For later loads it
 caps that warm-up at 2 seconds for `search` and 3 seconds for other roles.
-Both lists and searches keep the full `experiment.drain_timeout` and wait
-`pause` (default `"2s"`) between loads.
+Both lists and searches keep the full `experiment.drain_timeout`. Xylem
+drains requests and writes the load file and index before the next warm-up,
+with no added delay.
 
 #### Scan files
 
@@ -543,7 +544,7 @@ the scan with status 3. Program errors exit 1.
 Each load also records `warmup_start_unix_us` when the first worker starts warm-up,
 `drain_end_unix_us` when the last worker finishes draining, `sorted_unix_us` when
 results are ready to write and `written_unix_us` when the load file is written.
-The time to the next warm-up includes writing the index, the pause and the start delay.
+The time to the next warm-up includes writing the index and the start delay.
 
 With `accuracy`, the index records each load's `role`, `share` as a fraction
 of the proposed limit when applicable, and live `decisions`. Each decision's
@@ -553,6 +554,15 @@ of the proposed limit when applicable, and live `decisions`. Each decision's
 unmeasured, including when a block has no samples. An early decision leaves
 at least one more bucket before the window closes at a bucket edge, subject
 to the load's cap.
+
+With `search_from`, `scan.loads[]` records every attempt, including its
+`cap_blocked_sends` (sum of the workers' final counts) and `duration_secs`
+(chosen measurement window in seconds). `scan.rate_counts` groups all
+attempts by exact offered `rate` in ascending order, regardless of the
+bracket. Each row includes `rate` and counts for `good`, `over`, `invalid`,
+`failed`, `fault` and `undecided`, including zeros. Counts use the recorded
+outcome, so an `invalid` load that steers the search as capped counts as
+`invalid`.
 
 #### Adaptive search
 
@@ -588,8 +598,19 @@ The full hold supplies the 100% point. Xylem starts the curve at 50% of
 `low`, then measures 10%, 30%, 70%, 80%, 90% and 95% in seed-dependent order.
 When neighbouring p99s differ by a factor greater than 1.5, Xylem adds
 midpoints between their rates, largest ratio first, up to 14 distinct
-rates. With `check_carryover = true`, it repeats 50% just after 10% and
-at the end.
+rates. An overloaded point stays in the index but leaves a gap in the
+curve. When choosing midpoints, Xylem ignores the overloaded p99 and never
+compares points across the gap. With `check_carryover = true`, it repeats
+50% just after 10% and at the end.
+
+If a midpoint slot remains, Xylem uses one slot to repeat the first curve
+load that finishes `over` or `failed` strictly below the rate held for
+60 seconds. This happens at most once and must fit within `max_duration`.
+Xylem runs another load in between when possible. The `overload_repeat`
+uses the same rate and measured window with a fresh seed. Xylem excludes
+it from midpoint selection and the 50% carryover check. A `good` repeat
+cannot restore the revoked bracket. Because the first overload triggered
+the repeat, the pair cannot estimate overload frequency.
 
 #### P99 precision
 
@@ -679,9 +700,8 @@ and the last load's `next` give the same reason.
   rate unchanged or take it outside the range of positive finite rates.
 
 With `max_duration`, Xylem starts a load only if the remaining time covers
-its preceding pause, warm-up, full measurement cap and full drain timeout.
-The first load has no preceding pause. Even `max_duration = "600s"` can
-leave a partial curve. If the next load would exceed the budget, Xylem
+its warm-up, full measurement cap and full drain timeout. Even a 600-second
+budget can leave a partial curve. If the next load would exceed it, Xylem
 exits 0 with `The next load would exceed max_duration.` A full retry that
 would exceed the budget exits 3 instead. Before Xylem finds a limit, both
 `scan.limit` and `scan.limit_bracket` are `null`. A budget stop during the

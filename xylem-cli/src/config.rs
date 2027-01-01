@@ -79,14 +79,6 @@ pub struct ScanConfig {
     #[schemars(with = "Option<String>")]
     pub max_duration: Option<Duration>,
     pub accuracy: Option<f64>,
-    /// Time without load after a load's results are written
-    #[serde(with = "xylem_core::duration", default = "default_pause")]
-    #[schemars(with = "String")]
-    pub pause: Duration,
-}
-
-fn default_pause() -> Duration {
-    Duration::from_secs(2)
 }
 
 /// Run outcome limits, all fractions from 0 to 1. Requires records, 10 to 10,000 buckets and validity checks.

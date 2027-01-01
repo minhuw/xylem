@@ -1260,11 +1260,6 @@
           ],
           "default": null
         },
-        "pause": {
-          "description": "Time without load after a load's results are written",
-          "type": "string",
-          "default": "2s"
-        },
         "peak_hint": {
           "description": "Estimated peak aggregate rate in requests per second for the search",
           "type": [

@@ -231,7 +231,6 @@ type = "fixed-rate"
 rate = 1000.0
 [scan]
 rates = [1000, 10000, 1000]
-pause = "2s"
 [stats]
 include_records = true
 bucket_duration = "1s"
@@ -241,7 +240,8 @@ max_backlog_growth = 0.01
 
 Xylem connects and inserts once. Each rate replaces the group's total rate.
 Each load warms up, measures for `experiment.duration`, then drains outstanding
-requests. Then Xylem writes the results and sends nothing for the whole pause.
+requests. Xylem writes the results and index before the next warm-up,
+with no added delay.
 See the [scan reference](../../reference/schema.md#scan) for limits and files.
 
 The two loads at 1000 requests per second get different
@@ -315,11 +315,21 @@ if none qualify.
 
 The full confirmation supplies the 100% point. Xylem starts the curve at
 50%, then measures 10%, 30%, 70%, 80%, 90% and 95% in seed-dependent order.
-Where neighbouring p99s differ by more than a factor of 1.5 it adds
-midpoints, steepest first, up to 14 distinct rates.
+Where neighbouring p99s differ by more than a factor of 1.5, Xylem adds
+midpoints, steepest first, up to 14 distinct rates. An overloaded point
+leaves a gap. Xylem reports the attempt but skips both adjacent intervals
+without comparing the points across the gap.
 
-Each load below 100% on the curve runs for at most 30 seconds, including
-midpoints and half-load repeats. At 10, 20 and 30 seconds, Xylem checks one
+If a curve load below the limit finishes `over` or `failed` and a midpoint
+slot remains, Xylem spends one slot on the first such load. It repeats the
+same rate and measured window once with a fresh seed. This `overload_repeat`
+must fit within `max_duration`. Even a `good` repeat leaves the
+bracket revoked. `scan.limit` keeps the original limit and `scan.rate_counts`
+counts every attempt by rate and outcome. Because an overload triggered
+the repeat, the pair cannot tell you how often that rate overloads.
+
+For `curve` loads (including midpoints) and half-load `repeat` loads, Xylem
+measures for at most 30 seconds. At 10, 20 and 30 seconds, it checks one
 nominal 99% [p99 interval](../../reference/schema.md#p99-precision) over all
 completed one-second blocks. With `accuracy = 0.05`, it signals a stop as
 soon as both bounds lie within ±5% of the estimate. If the check still

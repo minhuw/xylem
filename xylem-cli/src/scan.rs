@@ -97,6 +97,7 @@ pub struct Measurement<'a> {
     pub outcome: &'a Outcome,
     pub timed_out: u64,
     pub cap_blocked: bool,
+    pub duration: Duration,
     pub shortened: bool,
 }
 
@@ -213,7 +214,7 @@ impl Look {
             let duration = config.experiment.duration.unwrap();
             let total = (duration.as_nanos() / width.as_nanos()) as usize;
             [total / 8, total / 4, total / 2, total].contains(&k)
-        } else if plan.retry {
+        } else if plan.retry || plan.role == "overload_repeat" {
             cap
         } else if navigation {
             cap_blocked || k >= 3
@@ -264,6 +265,7 @@ impl Look {
 }
 
 const MAX_SEARCH_STEPS: usize = 30;
+const MAX_CURVE_POINTS: usize = 14;
 
 fn narrow_gap(low: f64, high: f64) -> Option<f64> {
     let gap = (high - low) / low;
@@ -309,6 +311,8 @@ pub struct Search {
     pub affected: Option<bool>,
     order: Vec<f64>,
     points: Vec<(f64, Option<f64>)>,
+    pending_repeat: Option<(f64, f64)>, // offered rate and share
+    overload_duration: Option<Duration>,
     halves: Vec<Option<[f64; 3]>>,
     observations: Observations,
 }
@@ -358,7 +362,9 @@ impl Search {
 
     pub fn full_duration(&self, duration: Duration) -> Duration {
         // Only adaptive curve points and repeats have a share below 100%.
-        if self.share.is_some_and(|s| s < 1.0) {
+        if self.role == "overload_repeat" {
+            self.overload_duration.unwrap()
+        } else if self.share.is_some_and(|s| s < 1.0) {
             Duration::from_secs(30)
         } else {
             duration
@@ -463,7 +469,20 @@ impl Search {
             action == Action::Capped && matches!(kind, OutcomeKind::Good | OutcomeKind::Undecided);
         let next = if self.limit_found {
             self.revoked |= action.is_over();
-            self.curve(if invalid { None } else { m.look.p99 })
+            if self.role != "overload_repeat" {
+                self.record_curve(if invalid { None } else { m.look.p99 }, action.is_over());
+            }
+            // Leave a regular load in between, without splitting the 10% → 50% pair.
+            let due = self.pending_repeat.is_some() && self.order.last() != Some(&0.5);
+            if self.overload_duration.is_none()
+                && self.points.len() < MAX_CURVE_POINTS
+                && rate < self.low
+                && matches!(kind, OutcomeKind::Over | OutcomeKind::Failed)
+            {
+                self.pending_repeat = Some((rate, self.share.unwrap()));
+                self.overload_duration = Some(m.duration);
+            }
+            self.curve(due)
         } else {
             self.observe(rate, kind, action, m.look);
             Some(if let Some((low, high, p99)) = self.observations.bracket() {
@@ -557,27 +576,41 @@ impl Search {
         self.low / 2.0
     }
 
-    fn curve(&mut self, q: Option<[f64; 3]>) -> Option<f64> {
+    fn record_curve(&mut self, q: Option<[f64; 3]>, over: bool) {
         let share = self.share.unwrap();
         if self.check_carryover && share == 0.5 {
             self.halves.push(q);
             self.affected = self.half_load_effect();
-            if self.halves.len() == 3 {
-                return None;
+        }
+        if self.role == "curve" {
+            let p99 = if over { None } else { q.map(|v| v[0]) };
+            self.points.push((share, p99));
+        } else if over {
+            // A later half-load can also rule out the original interpolation point.
+            if let Some((_, p99)) = self.points.iter_mut().find(|p| p.0 == share) {
+                *p99 = None;
             }
         }
-        if self.role != "repeat" {
-            self.points.push((share, q.map(|v| v[0])));
+    }
+
+    fn curve(&mut self, repeat_due: bool) -> Option<f64> {
+        if !repeat_due {
+            let final_half = self.check_carryover && self.halves.len() < 3;
+            let next = self.order.pop().or_else(|| self.middle()).or(final_half.then_some(0.5));
+            if let Some(share) = next {
+                self.role = if share == 0.5 { "repeat" } else { "curve" };
+                self.share = Some(share);
+                return Some(self.low * share);
+            }
         }
-        let next = self.order.pop().or_else(|| self.middle());
-        let share = next.or(self.check_carryover.then_some(0.5))?;
-        self.role = if share == 0.5 { "repeat" } else { "curve" };
+        let (rate, share) = self.pending_repeat.take()?;
+        self.role = "overload_repeat";
         self.share = Some(share);
-        Some(self.low * share)
+        Some(rate)
     }
 
     fn middle(&mut self) -> Option<f64> {
-        if self.points.len() >= 14 {
+        if self.points.len() + usize::from(self.overload_duration.is_some()) >= MAX_CURVE_POINTS {
             return None;
         }
         self.points.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -680,6 +713,7 @@ mod tests {
             outcome,
             timed_out: 0,
             cap_blocked: false,
+            duration: Duration::from_secs(30),
             shortened: false,
         }
     }
@@ -692,7 +726,9 @@ mod tests {
             ..Look::default()
         };
         let result = outcome(if over { "over" } else { "good" }, "");
-        plan.advance(rate, 7, measured(&look, &result)).unwrap().map(|(rate, _)| rate)
+        let mut m = measured(&look, &result);
+        m.duration = plan.cap(Duration::from_secs(60));
+        plan.advance(rate, 7, m).unwrap().map(|(rate, _)| rate)
     }
 
     fn profile() -> crate::config::ProfileConfig {
@@ -1191,6 +1227,61 @@ mod tests {
     }
 
     #[test]
+    fn first_curve_overload_repeats_once_at_the_finished_window() {
+        let blocks = vec![Block::from([(0, 100)]); 30];
+        for (name, seconds) in [("over", 11), ("failed", 21), ("over", 30)] {
+            let mut p = Search::new(true);
+            let mut rate = p.start(&profile().scan.unwrap());
+            while !p.limit_found {
+                rate = probe(&mut p, rate, rate > 100.0, 10.0).unwrap();
+            }
+            let (look, _) = live(&p, &blocks, 1.0, false);
+            let result = outcome(name, "");
+            let duration = Duration::from_secs(seconds);
+            let m = Measurement {
+                duration,
+                shortened: seconds < 30,
+                ..measured(&look, &result)
+            };
+            let (between, _) = p.advance(rate, 7, m).unwrap().unwrap();
+            assert_ne!(between, rate);
+            assert_eq!(probe(&mut p, between, false, 1.0), Some(rate));
+            assert_eq!((p.role, p.share), ("overload_repeat", Some(0.5)));
+            assert_eq!(p.full_duration(Duration::from_secs(60)), duration);
+            assert_eq!(live(&p, &blocks, 0.0, false).1, [seconds as f64]);
+            let mut next = probe(&mut p, rate, false, 100.0);
+            assert!(!p.limit_confirmed());
+            while let Some(r) = next {
+                assert_eq!(p.role, "curve");
+                next = probe(&mut p, r, r == 30.0 || r == 70.0, 1.0);
+            }
+            assert!(p.points.contains(&(0.5, None)));
+            assert_eq!(p.points.len(), 13);
+        }
+    }
+
+    #[test]
+    fn overload_repeat_is_separate_from_all_three_carryover_loads() {
+        for first in 0..3 {
+            let mut p = Search { low: 100.0, ..Search::new(true) };
+            p.check_carryover = true;
+            let mut next = Some(p.start_curve(7, Some(1.0)));
+            let mut order = vec![];
+            while let Some(rate) = next {
+                order.push((rate, p.role));
+                let diagnostic = p.role == "overload_repeat";
+                let over = rate == 50.0 && !diagnostic && p.halves.len() == first;
+                next = probe(&mut p, rate, over, if diagnostic { 100.0 } else { 1.0 });
+            }
+            assert_eq!(order.len(), 10);
+            assert!(order.contains(&(50.0, "overload_repeat")));
+            assert!(order.windows(2).any(|w| w == [(10.0, "curve"), (50.0, "repeat")]));
+            assert_eq!((p.halves.len(), p.affected), (3, Some(false)));
+            assert!(p.points.contains(&(0.5, None)));
+        }
+    }
+
+    #[test]
     fn undecided_high_retries_above_the_same_low() {
         for capped in [false, true] {
             let mut p = checking_high();
@@ -1369,8 +1460,12 @@ mod tests {
                 assert_eq!(p.cap(Duration::from_secs(60)), Duration::from_secs(30));
                 let share = p.share.unwrap();
                 order.push(share);
-                job = probe(&mut p, x, false, if share == 0.5 { 2.0 } else { 1.0 });
+                // The sixth midpoint consumes the last slot, even if it overloads.
+                let over = !invalid && order.len() == 13;
+                job = probe(&mut p, x, over, if share == 0.5 { 2.0 } else { 1.0 });
             }
+            assert_eq!(order.len(), 14);
+            assert!(!p.limit_confirmed());
             assert_eq!((p.limit_found, p.invalid_confirmation), (true, invalid));
             assert_eq!(p.affected, Some(true));
             assert_eq!(p.points.len(), 14);

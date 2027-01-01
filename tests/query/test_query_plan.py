@@ -138,7 +138,7 @@ def valid_plan_cases(base_dir: Path) -> list[tuple[str, dict[str, Any], list[str
             "endpoint": None, "peers": peer,
             "options": {
                 "experiment": {"duration": "10s"}, "stats": {"bucket_duration": "1s", "include_records": True},
-                "outcome": {"max_backlog_growth": 0.01}, "scan": {"rates": [10000.0, 20000.0], "pause": "2s"},
+                "outcome": {"max_backlog_growth": 0.01}, "scan": {"rates": [10000.0, 20000.0]},
                 "traffic_groups": [{"name": "scan", "protocol": "redis", "connections_per_thread": 8, "traffic_policy": {"type": "poisson", "rate": 10000.0}, "protocol_config": REDIS_CFG}],
             },
         }, []),
@@ -148,7 +148,7 @@ def valid_plan_cases(base_dir: Path) -> list[tuple[str, dict[str, Any], list[str
             "options": {
                 "experiment": {"duration": "60s"}, "stats": {"bucket_duration": "1s", "include_records": True},
                 "outcome": {"max_backlog_growth": 0.01, "min_idle_ratio": 0.05},
-                "scan": {"search_from": 50000.0, "peak_hint": 75000.0, "check_carryover": True, "accuracy": 0.05, "max_duration": "600s", "pause": "2s"},
+                "scan": {"search_from": 50000.0, "peak_hint": 75000.0, "check_carryover": True, "accuracy": 0.05, "max_duration": "600s"},
                 "traffic_groups": [{"name": "search", "protocol": "redis", "connections_per_thread": 16, "traffic_policy": {"type": "poisson", "rate": 50000.0}, "protocol_config": REDIS_CFG}],
             },
         }, []),

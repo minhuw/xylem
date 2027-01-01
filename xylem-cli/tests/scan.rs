@@ -25,7 +25,7 @@ fn profile() -> Value {
 }
 
 // Admit one 15s probe plus warmup and drain. Even the earliest live stop
-// leaves too little time for the pause and another probe.
+// leaves too little time for another probe.
 fn first_probe(v: &mut Value, rate: u64, accuracy: f64) {
     v["experiment"]["duration"] = json!("60s");
     v["stats"]["bucket_duration"] = json!("1s");
@@ -33,11 +33,10 @@ fn first_probe(v: &mut Value, rate: u64, accuracy: f64) {
 }
 
 #[test]
-fn scan_profile_restrictions_and_default_pause() {
+fn scan_profile_restrictions() {
     let parse = |v| serde_json::from_value::<ProfileConfig>(v).unwrap();
     let mut config = parse(profile());
     config.validate().unwrap();
-    assert_eq!(config.scan.unwrap().pause, Duration::from_secs(2));
     let group = profile()["traffic_groups"][0].clone();
     for (key, value) in [
         ("/traffic_groups", json!([group, group])),
@@ -213,9 +212,6 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
     config["traffic_groups"][0]["target"] = json!(addr.to_string());
     config["output"]["file"] = json!(dir.path().join("echo.run.json"));
     let listed = config["scan"]["rates"].is_array();
-    if listed {
-        config["scan"]["pause"] = json!("50ms");
-    }
     std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
     let output = common::cli_output(Command::new(env!("CARGO_BIN_EXE_xylem")).arg("-P").arg(path));
     let counts = common::join_server(server, addr, 2).unwrap();
@@ -253,9 +249,11 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
         assert!(phases.is_sorted(), "{phases:?}");
         if i > 0 {
             let written = index["loads"][i - 1]["written_unix_us"].as_u64().unwrap();
-            assert!(phases[0] >= written + 50_000);
+            assert!(phases[0] >= written);
         }
         assert_eq!(entry["outcome"], r["outcome"]["name"]);
+        assert_eq!(entry.get("duration_secs").is_some(), !listed);
+        assert_eq!(entry.get("cap_blocked_sends").is_some(), !listed);
         assert!(r["verdict"].is_string());
         for conn in r["traffic_groups"][0]["connection_addrs"].as_array().unwrap() {
             bytes += conn["bytes_sent"].as_u64().unwrap();
@@ -272,6 +270,7 @@ fn scan(mut config: Value, mode: &'static str, status: i32) -> (Value, Vec<Value
     if listed {
         assert!(index.get("limit_bracket").is_none(), "{index}");
         assert!(index.get("curve_complete").is_none(), "{index}");
+        assert!(index.get("rate_counts").is_none(), "{index}");
     } else {
         let next = dir.path().join(format!("echo.run.load-{:02}.json", results.len() + 1));
         assert!(!next.try_exists().unwrap(), "{index}");
@@ -299,7 +298,7 @@ fn each_window_accounts_for_its_own_requests() {
         if i > 0 {
             let prev = index["loads"][i - 1]["end_unix_us"].as_u64().unwrap();
             let start = index["loads"][i]["start_unix_us"].as_u64().unwrap();
-            assert!(start >= prev + 150_000); // pause and warm-up
+            assert!(start >= prev + 100_000); // warm-up
         }
         let sent = req["sent"].as_u64().unwrap();
         // The striped schedule starts at warmup. Only slots in [100, 500) ms

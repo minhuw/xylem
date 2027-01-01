@@ -85,7 +85,7 @@ fn cli_requests(
             json!({"name": "auto-seeded scan", "duration": "200ms", "warmup": "100ms"});
         profile_value["traffic_groups"][0]["traffic_policy"] =
             json!({"type": "fixed-rate", "rate": 500});
-        profile_value["scan"] = json!({"rates": [500, 1000, 500], "pause": "10ms"});
+        profile_value["scan"] = json!({"rates": [500, 1000, 500]});
         profile_value["stats"] = json!({"include_records": true, "bucket_duration": "20ms"});
         profile_value["outcome"] = json!({"max_backlog_growth": 0.01});
         profile_value["output"]["file"] = json!(path);
