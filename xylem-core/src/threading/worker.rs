@@ -20,8 +20,8 @@ use crate::threading::failure::{
     FailedConnection, FailureSource, LostConnections, ParseFailureReport, WorkerFailure,
 };
 use crate::threading::{
-    IdleHoldBarrier, IdleHoldGuard, MeasurementHook, PreloadTicket, PreloadWait, RunAbort,
-    StartTicket,
+    DrainTicket, IdleHoldBarrier, IdleHoldGuard, MeasurementHook, PreloadTicket, PreloadWait,
+    RunAbort, StartTicket,
 };
 use crate::timing;
 use crate::traffic_group::OnError;
@@ -213,7 +213,7 @@ pub struct NicRxDropsWindow {
 /// - An error if the whole reading is missing at an edge, a counter went
 ///   down (a reset, or a read that failed as zeros), or `rx_nombuf` rose.
 /// - An `rx_missed` that rose is an error in a standalone run. A scan
-///   reports the count with its load and continues.
+///   reports the count with its load, whose verdict judges it.
 /// - An `rx_missed` unmeasured at both edges is reported with its reason. So
 ///   is one read from the optional sysfs file at only one edge.
 /// - A device `rx_missed` measured at only one edge is an error, as are two
@@ -548,6 +548,9 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     /// Successful replies accounted for outside the measured requests, by group.
     verification_baseline: BTreeMap<usize, u64>,
     warmup_preparation: Option<PreloadTicket>,
+    /// This worker's part in the load's drain, until it settled; `None` if
+    /// it runs without a start gate (see [`Self::finish_drain`])
+    draining: Option<DrainTicket>,
     /// Whether this pass precedes measurement, including waits at the gate.
     in_warmup: bool,
     /// Optional quiescent hold after the last response is drained, before closing
@@ -716,6 +719,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             warmup_responses: 0,
             verification_baseline: BTreeMap::new(),
             warmup_preparation: None,
+            draining: None,
             in_warmup: false,
             idle_hold: Duration::ZERO,
             idle_hold_barrier: None,
@@ -959,6 +963,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             abort.set();
             self.pool.log_counters();
         }
+        // Still held if the run ended early. Released after the abort, so a
+        // port's owner stops instead of reading the end of a failed load.
+        self.draining = None;
         result
     }
 
@@ -970,6 +977,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             self.continuous_load() || !self.warmup.is_zero() || self.start_hook().is_some();
         let window =
             self.warmup_preparation.take().unwrap_or_else(|| start.window_ticket(required));
+        self.draining = Some(start.drain_ticket());
         if !required && !preload {
             self.read_nic_tx_start();
             self.read_nic_rx_drops_start();
@@ -1331,6 +1339,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         // for milliseconds
         self.pool.settle()?;
         self.pool.poll_tx_timestamps()?;
+        if !self.finish_drain()? {
+            return self.stop_for_abort();
+        }
         self.read_nic_tx_end();
         self.read_nic_rx_drops_end();
         self.pool.give_up_deferred();
@@ -1589,9 +1600,37 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.nic_tx_start = self.pool.nic_tx_packets();
     }
 
+    /// End this worker's part in the load's drain. One that reads NIC counters
+    /// then polls its transport, and sends no request, until every worker of
+    /// the load has settled: a port's counters include the other queues'
+    /// frames. Returns `false` if another thread failed meanwhile.
+    ///
+    /// A worker run without a start gate has no peers to wait for.
+    fn finish_drain(&mut self) -> Result<bool> {
+        let Some(gate) = self.draining.take().map(DrainTicket::finish) else {
+            return Ok(true);
+        };
+        if self.nic_tx_start.is_none() && self.nic_rx_start.is_none() {
+            return Ok(true);
+        }
+        let mut polled = false;
+        while gate.lock().draining > 0 && !self.aborted() {
+            self.pool.poll(START_BARRIER_POLL, &mut self.ready_ids)?;
+            polled = true;
+        }
+        if self.aborted() {
+            return Ok(false);
+        }
+        if polled {
+            self.pool.settle()?;
+        }
+        Ok(true)
+    }
+
     /// Read the NIC port's TX counter again once the window's responses are
-    /// drained and acknowledged and their TX timestamps drained, and give both
-    /// readings to the ntcp window
+    /// drained and acknowledged on every worker (see [`Self::finish_drain`])
+    /// and their TX timestamps drained, and give both readings to the ntcp
+    /// window
     fn read_nic_tx_end(&mut self) {
         let (Some(start), Some((start_counters, end_counters))) =
             (self.nic_tx_start.take(), &mut self.ntcp_window)
@@ -1626,11 +1665,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         }
     }
 
-    /// Read the NIC's receive drops again with its TX counter, once the
-    /// window's responses are drained and acknowledged, and fail the run if they rose in the
+    /// Read the NIC's receive drops again with its TX counter (see
+    /// [`Self::read_nic_tx_end`]), and fail the run if they rose in the
     /// window (see [`nic_rx_drops_verdict`]): the client lost frames the
     /// server sent, whose retransmits would make the server look slow. A
-    /// scan reports an `rx_missed` that rose alone and continues.
+    /// scan reports an `rx_missed` that rose alone with its load, whose
+    /// verdict judges it.
     ///
     /// The run fails once the connections closed, as a completed run would
     /// close them, and whether or not validity checks are enabled.
@@ -1649,8 +1689,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
                     NicCount::Measured(missed) => tracing::warn!(
                         thread_id = self.thread_id,
                         "The client NIC dropped {missed} received frames (rx_missed) on {scope} \
-                         during the NIC counter interval. The scan continues and reports the \
-                         count with this load"
+                         during the NIC counter interval. The load's verdict judges them"
                     ),
                     NicCount::Unmeasured(reason) => tracing::info!(
                         thread_id = self.thread_id,
@@ -10837,6 +10876,97 @@ mod tests {
                     assert_eq!(settled, [load, load + 1], "scanning: {scanning}");
                 }
             }
+        }
+    }
+
+    fn missed<const N: u64>(_: &FakeIo) -> Option<NicRxDrops> {
+        Some(NicRxDrops {
+            rx_missed: NicCount::Measured(N),
+            rx_missed_source: None,
+            rx_nombuf: 0,
+        })
+    }
+
+    /// Called with the transports of worker 0 and worker 1
+    type BeforeDrain = fn(&SharedIo, &SharedIo);
+
+    /// Run a scan's load without traffic on two workers, of which worker 0
+    /// reads the port's counters. Once it settled and polls on, worker 1
+    /// calls `before_drain` with both transports, then drains. Returns each
+    /// worker's receive drops and the port's transport.
+    fn run_with_late_drain(
+        before_drain: BeforeDrain,
+    ) -> (Result<Vec<Option<NicRxDropsWindow>>>, SharedIo) {
+        let port = FakeFactory::default().0;
+        {
+            let mut io = port.lock().unwrap();
+            (io.ntcp, io.nic_tx_port) = (true, Some(3));
+            io.nic_rx_drops = Some(("DPDK port 3".to_string(), missed::<0>));
+        }
+        let owner = Arc::clone(&port);
+        let runtime = crate::threading::ThreadingRuntime::new(2);
+        let result = runtime.run_workers_with_start(move |id, start| {
+            let (port, other) = (Arc::clone(&owner), FakeFactory::default().0);
+            let factory = FakeFactory(Arc::clone(if id == 0 { &port } else { &other }));
+            let mut worker =
+                fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+            worker.config.duration = Duration::ZERO;
+            // Only worker 1's load calls the end of its hook, before its drain
+            worker.scanning = id == 0;
+            let hook = MeasurementHook::new(
+                1,
+                || Ok(()),
+                move || {
+                    wait_for(&port, "settle", |io| !io.settled.is_empty()).unwrap();
+                    let polls = port.lock().unwrap().poll_times.len();
+                    wait_for(&port, "await its peer", |io| io.poll_times.len() > polls + 1)
+                        .unwrap();
+                    before_drain(&port, &other);
+                },
+            );
+            worker.set_measurement_hook(Some(Arc::new(hook)));
+            worker.run_with_start(start)?;
+            Ok(worker.nic_rx_drops_window().cloned())
+        });
+        (result, port)
+    }
+
+    /// A port's owner without traffic reports the frames that the port drops
+    /// while another worker has yet to settle, and reads each counter once at
+    /// either edge
+    #[test]
+    fn port_counters_are_read_once_every_worker_settled() {
+        let (result, port) = run_with_late_drain(|port, _| {
+            port.lock().unwrap().nic_rx_drops = Some(("DPDK port 3".to_string(), missed::<5>));
+        });
+        let drops = result.unwrap();
+        assert_eq!(drops[0].as_ref().unwrap().rx_missed, NicCount::Measured(5));
+        assert_eq!(drops[1], None);
+        let io = port.lock().unwrap();
+        for reads in [&io.nic_tx_reads, &io.nic_rx_reads] {
+            // The owner settled again after it polled
+            let settled: Vec<_> = reads.iter().map(|read| read.settled).collect();
+            assert_eq!(settled, [0, 2]);
+        }
+    }
+
+    /// A worker that fails or panics before it settled ends the wait of the
+    /// port's owner, and the run's error is its own
+    #[test]
+    fn a_failure_in_the_drain_ends_the_port_owners_wait() {
+        let cases: [(BeforeDrain, &str); 2] = [
+            (
+                |_, other| {
+                    other.lock().unwrap().tx_error =
+                        Some(|| xylem_transport::Error::Io(std::io::Error::other("boom")));
+                },
+                "I/O error: boom",
+            ),
+            (|_, _| panic!("boom"), "Error: Thread panicked: "),
+        ];
+        for (fail, message) in cases {
+            let error = run_with_late_drain(fail).0.unwrap_err().to_string();
+            assert!(error.starts_with(message), "{error}");
         }
     }
 

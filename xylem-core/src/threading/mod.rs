@@ -95,6 +95,8 @@ struct GateState {
     /// Window participants that have yet to finish warmup, including those
     /// with zero warmup or still waiting to run.
     warming_up: usize,
+    /// Workers of the load that have yet to drain; see [`DrainTicket`]
+    draining: usize,
 }
 
 impl StartGate {
@@ -110,6 +112,7 @@ impl StartGate {
                 measure_ns: None,
                 window_required: false,
                 warming_up: count,
+                draining: 0,
             }),
             released: Condvar::new(),
             abort,
@@ -179,6 +182,14 @@ impl StartTicket {
             gate: Arc::clone(&self.window),
             arrived: false,
         }
+    }
+
+    /// Count a worker in the load's drain. Like [`Self::window_ticket`], take
+    /// it before arriving at the start gate. Separate from that ticket, which
+    /// a thread that runs no worker can hold too.
+    fn drain_ticket(&self) -> DrainTicket {
+        self.window.lock().draining += 1;
+        DrainTicket(Arc::clone(&self.window))
     }
 
     /// Wait until every thread has arrived; returns the shared start time, a
@@ -319,6 +330,23 @@ impl Drop for PreloadTicket {
         if !self.arrived {
             self.gate.lock().abandoned = true;
         }
+    }
+}
+
+/// A worker's part in its load's drain, which ends when this is dropped: once
+/// the worker settled, or when it fails, unwinds or stops early
+struct DrainTicket(Arc<StartGate>);
+
+impl DrainTicket {
+    /// End this worker's part; the gate tells how many are left
+    fn finish(self) -> Arc<StartGate> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl Drop for DrainTicket {
+    fn drop(&mut self) {
+        self.0.lock().draining -= 1;
     }
 }
 

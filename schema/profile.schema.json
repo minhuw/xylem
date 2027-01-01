@@ -1490,7 +1490,7 @@
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "Run the checks (default true). With false, only \"lost_connections\"\nruns: a connection the peer ended after setup still makes the run\ninvalid.",
+          "description": "Run the checks (default true). With false, only \"lost_connections\"\nand \"nic_rx_missed\" run: a connection the peer ended after setup, or\na received frame the client's NIC dropped, still makes the run\ninvalid.",
           "type": "boolean",
           "default": true
         },

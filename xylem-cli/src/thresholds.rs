@@ -13,6 +13,7 @@ use crate::config::{ProfileConfig, ProtocolConfig};
 use crate::output::{
     BacklogGrowth, BreakdownPartStats, ConnectionAddr, DetailedExperimentResults, GlobalStats,
     GroupStats, LatencyBreakdownStats, LatencyStats, Outcome, SendLagStats, VerificationStats,
+    WorkerThread,
 };
 use anyhow::{bail, Result};
 use schemars::JsonSchema;
@@ -135,6 +136,10 @@ pub enum ValidityCheck {
     /// transport gave up); fails on any. It cannot be skipped.
     #[schemars(skip)]
     LostConnections,
+    /// Received frames the client's NIC dropped (`rx_missed`), over every
+    /// worker that measured them; fails on any. It cannot be skipped.
+    #[schemars(skip)]
+    NicRxMissed,
 }
 
 impl ValidityCheck {
@@ -148,6 +153,7 @@ impl ValidityCheck {
             ValidityCheck::Verification => "verification",
             ValidityCheck::StalledConnections => "stalled_connections",
             ValidityCheck::LostConnections => "lost_connections",
+            ValidityCheck::NicRxMissed => "nic_rx_missed",
         }
     }
 }
@@ -188,7 +194,8 @@ impl ValidityResult {
             (
                 ValidityCheck::RequestsSent
                 | ValidityCheck::StalledConnections
-                | ValidityCheck::LostConnections,
+                | ValidityCheck::LostConnections
+                | ValidityCheck::NicRxMissed,
                 Some(value),
             ) => format!("{value:.0}"),
             (_, Some(value)) => percent(value),
@@ -201,9 +208,9 @@ impl ValidityResult {
         match self.check {
             ValidityCheck::KernelSplit => format!("> {}", percent(self.limit)),
             ValidityCheck::RequestsSent => format!("> {:.0}", self.limit),
-            ValidityCheck::StalledConnections | ValidityCheck::LostConnections => {
-                format!("{:.0}", self.limit)
-            }
+            ValidityCheck::StalledConnections
+            | ValidityCheck::LostConnections
+            | ValidityCheck::NicRxMissed => format!("{:.0}", self.limit),
             _ => percent(self.limit),
         }
     }
@@ -222,7 +229,8 @@ impl ValidityResult {
 #[serde(deny_unknown_fields)]
 pub struct ValidityConfig {
     /// Run the checks (default true). With false, only "lost_connections"
-    /// runs: a connection the peer ended after setup still makes the run
+    /// and "nic_rx_missed" run: a connection the peer ended after setup, or
+    /// a received frame the client's NIC dropped, still makes the run
     /// invalid.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -283,9 +291,16 @@ impl ValidityConfig {
                  measured fewer connections than configured"
             ));
         }
+        if self.skip.contains(&ValidityCheck::NicRxMissed) {
+            errors.push(anyhow::anyhow!(
+                "validity.skip cannot skip \"nic_rx_missed\": frames the client's NIC dropped can \
+                 cause the backlog and latency measured"
+            ));
+        }
     }
 
-    /// The checks to run, with their limits; "lost_connections" always runs
+    /// The checks to run, with their limits; "lost_connections" always runs,
+    /// as does "nic_rx_missed", which is not listed here
     fn checks(&self) -> Vec<(ValidityCheck, f64)> {
         if !self.enabled {
             return vec![(ValidityCheck::LostConnections, 0.0)];
@@ -939,7 +954,8 @@ fn record_timeout_default(
     }
 }
 
-/// Run the validity checks on every traffic group they apply to
+/// Run the validity checks on the client's NIC, whatever the configuration,
+/// and on every traffic group they apply to
 ///
 /// Warns about every group with kernel, hardware or NIC timestamps that split
 /// some, but not all, of its completed requests' round trips, and about
@@ -953,7 +969,7 @@ fn check_validity(
 ) -> Vec<ValidityResult> {
     let checks = validity.checks();
     let check_requests_sent = checks.iter().any(|&(check, _)| check == ValidityCheck::RequestsSent);
-    let mut outcomes = Vec::new();
+    let mut outcomes = Vec::from_iter(check_nic_rx_missed_validity(&results.worker_threads));
     for (id, group) in groups.iter().enumerate() {
         let group_result = results.traffic_groups.iter().find(|g| g.id == id);
         let stats = group_result.map(|g| &g.stats);
@@ -1016,6 +1032,27 @@ fn check_validity(
         }
     }
     outcomes
+}
+
+/// Evaluate the validity check on the client NIC's receive drops: it fails
+/// when any worker measured an `rx_missed` above 0, and passes silently
+/// otherwise, also when `rx_missed` is null because the NIC does not measure it
+fn check_nic_rx_missed_validity(workers: &[WorkerThread]) -> Option<ValidityResult> {
+    let drops = workers.iter().filter_map(|worker| worker.nic_rx_drops.as_ref());
+    let missed: u64 = drops.filter_map(|drops| drops.rx_missed).sum();
+    if missed == 0 {
+        return None;
+    }
+    let reason = format!("the client NIC dropped {missed} received frames (rx_missed)");
+    tracing::error!("Invalid run: {reason}");
+    Some(ValidityResult {
+        check: ValidityCheck::NicRxMissed,
+        group: None,
+        observed: Some(missed as f64),
+        limit: 0.0,
+        ok: false,
+        reason: Some(reason),
+    })
 }
 
 /// Evaluate the stalled-connection validity check for one traffic group: it
@@ -1279,7 +1316,8 @@ fn check_group_validity(
         | ValidityCheck::KernelSplit
         | ValidityCheck::Verification
         | ValidityCheck::StalledConnections
-        | ValidityCheck::LostConnections => {
+        | ValidityCheck::LostConnections
+        | ValidityCheck::NicRxMissed => {
             unreachable!("check_validity checks these elsewhere")
         }
     };
@@ -1312,7 +1350,8 @@ fn check_group_validity(
         | ValidityCheck::KernelSplit
         | ValidityCheck::Verification
         | ValidityCheck::StalledConnections
-        | ValidityCheck::LostConnections => {
+        | ValidityCheck::LostConnections
+        | ValidityCheck::NicRxMissed => {
             unreachable!("check_validity checks these elsewhere")
         }
     };
@@ -1469,6 +1508,14 @@ impl crate::config::OutcomeConfig {
                 return hit("invalid", "CPU wait", wait, self.max_cpu_wait_ratio);
             }
         }
+        let failed_check = |v: &ValidityResult| {
+            result("invalid", v.reason.as_deref().unwrap(), v.observed, Some(v.limit))
+        };
+        // Frames the client lost can cause backlog, so they rule out a verdict
+        // of overload, not only a good load.
+        if let Some(v) = r.validity.iter().find(|v| v.check == ValidityCheck::NicRxMissed) {
+            return failed_check(v);
+        }
         let low = backlog.iter().map(|b| b.low).fold(f64::NEG_INFINITY, f64::max);
         if low > self.max_backlog_growth {
             return hit("over", "backlog growth, lower end", low, self.max_backlog_growth);
@@ -1528,7 +1575,7 @@ impl crate::config::OutcomeConfig {
             return hit("invalid", "unblocked late sends", late, self.max_unblocked_late_ratio);
         }
         if let Some(v) = r.validity.iter().find(|v| !v.ok) {
-            return result("invalid", v.reason.as_deref().unwrap(), v.observed, Some(v.limit));
+            return failed_check(v);
         }
         let high = backlog.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max);
         if high >= self.max_backlog_growth {
@@ -1860,6 +1907,63 @@ file = "unused"
         r.traffic_groups[0].stats.total_requests = 970;
         let invalid = r.validity.iter().find(|v| !v.ok).unwrap();
         assert_eq!(judge(&limits, &r).reason, *invalid.reason.as_ref().unwrap());
+    }
+
+    #[test]
+    fn client_nic_drops_invalidate_the_run_and_the_load_before_overload() {
+        let window = |rx_missed: Option<u64>| {
+            Some(crate::output::NicRxDropsWindow {
+                scope: "DPDK port 0".into(),
+                rx_missed,
+                rx_missed_source: None,
+                rx_missed_unmeasured: rx_missed.is_none().then(|| "no q-counter".into()),
+                rx_nombuf: 0,
+            })
+        };
+        let growing = std::array::from_fn(|k| k as u64);
+        for (backlog, cap, without) in [
+            ([0; 10], 0, ("good", "no issues detected")),
+            ([0; 10], 1, ("over", "cap-blocked sends")),
+            (growing, 0, ("over", "backlog growth, lower end")),
+        ] {
+            let (c, stats, mut r) =
+                measured_backlog([1000; 10], backlog, SamplingPolicy::Unlimited);
+            r.worker_threads[0].cap_blocked_sends = cap;
+            let judge = |r: &mut DetailedExperimentResults| {
+                let verdict = evaluate(r, &c);
+                (verdict, c.outcome.as_ref().unwrap().classify(r, &c, &stats, &[0, 0]))
+            };
+            // Zero, unmeasured and unreported drops leave the load as it was.
+            for drops in [window(Some(0)), window(None), None] {
+                r.worker_threads[0].nic_rx_drops = drops;
+                let (verdict, o) = judge(&mut r);
+                assert_eq!(
+                    (verdict, (o.name.as_str(), o.reason.as_str())),
+                    (Verdict::Pass, without)
+                );
+                assert!(r.validity.iter().all(|v| v.check != ValidityCheck::NicRxMissed));
+            }
+
+            // Any worker's drops count, next to one that could not measure them.
+            r.worker_threads[0].nic_rx_drops = window(None);
+            r.worker_threads[1].nic_rx_drops = window(Some(3));
+            let (verdict, o) = judge(&mut r);
+            assert_eq!((verdict, o.name.as_str()), (Verdict::InvalidRun, "invalid"), "{without:?}");
+            assert_eq!(o.reason, "the client NIC dropped 3 received frames (rx_missed)");
+            assert_eq!((o.observed, o.limit), (Some(3.0), Some(0.0)));
+            let failed: Vec<_> = r.validity.iter().filter(|v| !v.ok).collect();
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert_eq!(
+                (failed[0].key(), failed[0].observed_text(), failed[0].limit_text()),
+                ("nic_rx_missed".into(), "3".into(), "0".into())
+            );
+
+            // A fault still says more than the drops.
+            r.global.requests.errors = 1;
+            let (verdict, o) = judge(&mut r);
+            assert_eq!((verdict, o.name.as_str()), (Verdict::InvalidRun, "fault"));
+            assert_eq!(o.reason, "error replies");
+        }
     }
 
     #[test]
@@ -3627,6 +3731,7 @@ skip = ["kernel_split"]
                 "skip = [\"lost_connections\"]",
                 "validity.skip cannot skip \"lost_connections\"",
             ),
+            ("skip = [\"nic_rx_missed\"]", "validity.skip cannot skip \"nic_rx_missed\""),
             ("max_unsent = 0.1", "unknown field `max_unsent`"),
         ] {
             let error = format!("{:#}", profile(&format!("[validity]\n{validity}")).unwrap_err());

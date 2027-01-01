@@ -759,8 +759,7 @@ pub struct NtcpConnectionGroup<P: NtcpBackend> {
     /// A push since the last drive left work for a drive (`more_work`), or a
     /// close did, which the network's next deadline does not cover
     push_work: bool,
-    /// A push since the last drive sent a full burst ([`PUSH_FRAMES`]), so
-    /// no connection pushes again before the next drive has received
+    /// Defer pushes on every connection until the next drive polls RX
     push_full: bool,
     /// The last drive left a frame waiting for backend room
     tx_blocked: bool,
@@ -1110,12 +1109,8 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         })
     }
 
-    /// Send what the writes of one send left on `conn`, as Linux's tcp_push
-    /// at the end of sendmsg, but at most one burst of [`PUSH_FRAMES`]
-    ///
-    /// After a full burst the rest, and what any connection writes next,
-    /// waits for a drive, which receives too: one round of sends could
-    /// otherwise push many bursts while arrivals overflow the device's ring.
+    /// Push once at the end of a send. After a full burst, leave further
+    /// sends to the next drive so the RX ring gets serviced too.
     ///
     /// Never drives: a drive between the sends of one round would end the
     /// autocorking holds of the round's earlier sends. What the pushes leave
@@ -1132,7 +1127,9 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             Err(e) => return Err(self.network_error("ntcp push", e)),
         };
         self.push_work |= report.more_work;
-        // `more` alone misses a burst that was full and left nothing
+        // `more` misses an exactly full burst with no work left. With TSO,
+        // `transmitted` counts wire segments and the budget counts aggregates,
+        // so a single push can cross the threshold in fewer submissions.
         self.push_full = report.more || report.transmitted >= PUSH_FRAMES;
         Ok(())
     }
