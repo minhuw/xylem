@@ -6,8 +6,9 @@
 //! and `close_all` advance the stack. `send` writes into it and then pushes
 //! the connection's output ([`Network::push`]), as Linux's sendmsg ends in
 //! tcp_push, so `flush` has nothing to transmit. What a push leaves (output
-//! autocorking held, frames waiting for backend room) goes out in the next
-//! `poll`'s first drive, before it can sleep. When the stack has nothing
+//! autocorking held, frames waiting for backend room, all that is written
+//! after a push of a full burst) goes out from the next `poll`'s first
+//! drive on, before it can sleep. When the stack has nothing
 //! left to do, `poll` blocks on the backend's file descriptor, or keeps
 //! driving a backend that has none (DPDK, AF_XDP).
 //!
@@ -54,7 +55,7 @@ use ntcp_native::{
     FastPathGraduateRejectReason, FastPathRxFallbackReason, FastPathTxFallbackReason,
     IcmpOutputCounters, Network, NetworkConfig, ReadOutcome, RxReadTimestamps, SharedNeighbors,
     State, TimestampClock, TimestampEvent, TxTimestampEvent, TxTimestampOutcome,
-    TxTimestampRequest, TxTimestampSource, TxTimestampStage, WorkBudget, WriteOptions,
+    TxTimestampRequest, TxTimestampSource, TxTimestampStage, WorkBudget, WriteOptions, PUSH_FRAMES,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -758,6 +759,9 @@ pub struct NtcpConnectionGroup<P: NtcpBackend> {
     /// A push since the last drive left work for a drive (`more_work`), or a
     /// close did, which the network's next deadline does not cover
     push_work: bool,
+    /// A push since the last drive sent a full burst ([`PUSH_FRAMES`]), so
+    /// no connection pushes again before the next drive has received
+    push_full: bool,
     /// The last drive left a frame waiting for backend room
     tx_blocked: bool,
     /// The last tick passed to ntcp, which rejects time going backwards
@@ -846,6 +850,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             nic_tx_reader: None,
             rx_desc: None,
             push_work: false,
+            push_full: false,
             tx_blocked: false,
             last_tick: now,
             clock: now_ticks,
@@ -1089,8 +1094,9 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         if sent > 0 {
             self.push(conn)?;
             if stamped {
-                // The push scheduled the bytes unless the peer's window or
-                // autocorking held them back: their stamps are then ready
+                // The push scheduled the bytes unless the peer's window,
+                // autocorking or an earlier full push held them back: their
+                // stamps are then ready
                 self.drain_stamps();
             }
         }
@@ -1105,25 +1111,30 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     }
 
     /// Send what the writes of one send left on `conn`, as Linux's tcp_push
-    /// at the end of sendmsg: push until the connection has nothing more to
-    /// send now or the backend pushes back
+    /// at the end of sendmsg, but at most one burst of [`PUSH_FRAMES`]
+    ///
+    /// After a full burst the rest, and what any connection writes next,
+    /// waits for a drive, which receives too: one round of sends could
+    /// otherwise push many bursts while arrivals overflow the device's ring.
     ///
     /// Never drives: a drive between the sends of one round would end the
     /// autocorking holds of the round's earlier sends. What the pushes leave
     /// for a drive `wait` honours; the deadlines they arm it asks the network
     /// for before it sleeps.
     fn push(&mut self, conn: ConnId) -> Result<()> {
-        loop {
-            let now = self.now();
-            let report = match self.network.push(conn, now) {
-                Ok(report) => report,
-                Err(e) => return Err(self.network_error("ntcp push", e)),
-            };
-            self.push_work |= report.more_work;
-            if !report.more || report.tx_blocked {
-                return Ok(());
-            }
+        if self.push_full {
+            self.push_work = true;
+            return Ok(());
         }
+        let now = self.now();
+        let report = match self.network.push(conn, now) {
+            Ok(report) => report,
+            Err(e) => return Err(self.network_error("ntcp push", e)),
+        };
+        self.push_work |= report.more_work;
+        // `more` alone misses a burst that was full and left nothing
+        self.push_full = report.more || report.transmitted >= PUSH_FRAMES;
+        Ok(())
     }
 
     /// Open a connection to `target`; its SYN leaves in the next push or drive
@@ -1217,6 +1228,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         // The drive sent what the pushes left; a drive that ran out of
         // budget reports more work, which the caller drives again
         self.push_work = false;
+        self.push_full = false;
         self.tx_blocked = report.tx_blocked;
         Ok(report)
     }
@@ -4798,6 +4810,66 @@ mod tests {
         assert_eq!(info(&group), 0);
         assert!(!group.push_work);
         assert_eq!(recv_exact(&mut group, id, 6), b"onetwo");
+        group.close_all().unwrap();
+    }
+
+    #[test]
+    fn a_full_push_defers_every_push_until_a_drive() {
+        let (a, b) = link();
+        let _server = EchoServer::start(b, true, ServerClose::OnEof);
+        // Small frames, so that the link and the peer's window take a full
+        // burst, and a slow start that no delay ends early
+        let mut config = NetworkConfig::new(CLIENT.parse().unwrap(), 576, 0);
+        config.tcp.max_connections = 2;
+        config.tcp.connection.cubic_hystart = false;
+        let mut group = NtcpConnectionGroup::new(config, a).unwrap();
+        let bulk = group.add_connection(&server_addr()).unwrap();
+        let small = group.add_connection(&server_addr()).unwrap();
+        let info = |group: &NtcpConnectionGroup<Wire>, id| {
+            group.network().transport_info(group.slots.handle(id).unwrap()).unwrap()
+        };
+        let sent =
+            |group: &NtcpConnectionGroup<Wire>| group.network().stack_counters().out_segments;
+
+        // A send of more than one burst, and one of exactly one
+        for frames in [PUSH_FRAMES + 10, PUSH_FRAMES] {
+            let len = frames * info(&group, bulk).mss as usize;
+            let mut data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            // Slow start adds one segment per ACK, and a round may bring only
+            // one: the bound leaves room for three times as many as needed
+            for _ in 0..200 {
+                if info(&group, bulk).cwnd as usize >= len {
+                    break;
+                }
+                group.send(bulk, &data).unwrap();
+                assert_eq!(recv_exact(&mut group, bulk, len), data);
+            }
+            assert!(info(&group, bulk).cwnd as usize >= len, "cwnd too small for a full burst");
+
+            // No idle time passes that would close the congestion window
+            group.clock = || 0;
+            let before = sent(&group);
+            assert_eq!(group.try_send(bulk, &data).unwrap().accepted, len);
+            assert_eq!(sent(&group) - before, PUSH_FRAMES as u64);
+            // Neither connection sends more, and a wait would not sleep on it
+            assert_eq!(group.try_send(small, b"ping").unwrap().accepted, 4);
+            assert_eq!(group.try_send(bulk, b"tail").unwrap().accepted, 4);
+            assert_eq!(sent(&group) - before, PUSH_FRAMES as u64);
+            assert_eq!(info(&group, small).notsent_bytes, 4);
+            assert!(group.push_work);
+
+            // The drive sends what waited, and small sends leave at once again
+            let _ = group.drive().unwrap();
+            assert_eq!(info(&group, small).notsent_bytes, 0);
+            let before = sent(&group);
+            group.send(small, b"pong").unwrap();
+            assert_eq!(sent(&group) - before, 1);
+
+            group.clock = now_ticks;
+            data.extend_from_slice(b"tail");
+            assert_eq!(recv_exact(&mut group, bulk, data.len()), data);
+            assert_eq!(recv_exact(&mut group, small, 8), b"pingpong");
+        }
         group.close_all().unwrap();
     }
 
