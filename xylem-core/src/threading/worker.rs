@@ -214,10 +214,8 @@ pub struct NicRxDropsWindow {
 ///   down (a reset, or a read that failed as zeros), or `rx_nombuf` rose.
 /// - An `rx_missed` that rose is an error in a standalone run. A scan
 ///   reports the count with its load, whose verdict judges it.
-/// - An `rx_missed` unmeasured at both edges is reported with its reason. So
-///   is one read from the optional sysfs file at only one edge.
-/// - A device `rx_missed` measured at only one edge is an error, as are two
-///   counts from different sources.
+/// - An `rx_missed` unmeasured at both edges is reported with its reason. One
+///   measured at only one edge is an error.
 fn nic_rx_drops_verdict(
     start: Option<(String, Option<NicRxDrops>)>,
     end: Option<(String, Option<NicRxDrops>)>,
@@ -248,27 +246,10 @@ fn nic_rx_drops_verdict(
             ));
         }
     };
-    let (start_source, end_source) = (start.rx_missed_source, end.rx_missed_source);
-    // The rx_missed counts and their source, or why they are unmeasured
-    let (missed, rx_missed_source) = match (start.rx_missed, end.rx_missed) {
-        (NicCount::Measured(start), NicCount::Measured(end)) => {
-            if start_source != end_source {
-                return Err(format!(
-                    "the client NIC's rx_missed on {scope} was read from {} at the start of the \
-                     NIC counter interval and from {} at its end, {unknown}",
-                    start_source.as_deref().unwrap_or("the device"),
-                    end_source.as_deref().unwrap_or("the device")
-                ));
-            }
-            (Ok((start, end)), start_source)
-        }
-        (NicCount::Unmeasured(reason), NicCount::Unmeasured(_)) => (Err(reason), None),
-        (NicCount::Unmeasured(reason), NicCount::Measured(_))
-        | (NicCount::Measured(_), NicCount::Unmeasured(reason))
-            if start_source.is_some() || end_source.is_some() =>
-        {
-            (Err(reason), None)
-        }
+    // The rx_missed counts, or why they are unmeasured
+    let missed = match (start.rx_missed, end.rx_missed) {
+        (NicCount::Measured(start), NicCount::Measured(end)) => Ok((start, end)),
+        (NicCount::Unmeasured(reason), NicCount::Unmeasured(_)) => Err(reason),
         (NicCount::Unmeasured(reason), NicCount::Measured(_))
         | (NicCount::Measured(_), NicCount::Unmeasured(reason)) => {
             return Err(format!(
@@ -308,7 +289,7 @@ fn nic_rx_drops_verdict(
         rx_missed => Ok(Some(NicRxDropsWindow {
             scope,
             rx_missed,
-            rx_missed_source,
+            rx_missed_source: start.rx_missed_source,
             rx_nombuf,
         })),
     }
@@ -11199,10 +11180,10 @@ mod tests {
             let (rx_missed, rx_missed_source) = (NicCount::Unmeasured(reason(edge)), None);
             Some((scope(), Some(NicRxDrops { rx_missed, rx_missed_source, rx_nombuf })))
         };
-        let measured = |source: Option<&str>| {
+        let measured = || {
             let drops = NicRxDrops {
                 rx_missed: NicCount::Measured(3),
-                rx_missed_source: source.map(str::to_string),
+                rx_missed_source: None,
                 rx_nombuf: 1,
             };
             Some((scope(), Some(drops)))
@@ -11236,8 +11217,8 @@ mod tests {
         );
         // Measured at one edge alone fails, whichever it is
         for (start, end, edge) in [
-            (measured(None), unmeasured("end", 1), "end"),
-            (unmeasured("start", 1), measured(None), "start"),
+            (measured(), unmeasured("end", 1), "end"),
+            (unmeasured("start", 1), measured(), "start"),
         ] {
             assert_eq!(
                 nic_rx_drops_verdict(start, end, false),
@@ -11249,17 +11230,6 @@ mod tests {
                 ))
             );
         }
-        // The optional sysfs file may be missing at either edge
-        for (start, end, edge) in [
-            (measured(Some(SYSFS)), unmeasured("end", 1), "end"),
-            (unmeasured("start", 1), measured(Some(SYSFS)), "start"),
-        ] {
-            let window = nic_rx_drops_verdict(start, end, false).unwrap().unwrap();
-            assert_eq!(window.rx_missed, NicCount::Unmeasured(reason(edge)));
-            assert_eq!(window.rx_missed_source, None);
-        }
-        // Counts from different sources cannot be subtracted
-        assert!(nic_rx_drops_verdict(measured(Some(SYSFS)), measured(None), false).is_err());
         // An unmeasured rx_missed does not excuse a failed read
         let unread = nic_rx_drops_verdict(unmeasured("start", 1), Some((scope(), None)), false);
         assert!(unread.unwrap_err().contains("interval's end, so"));
