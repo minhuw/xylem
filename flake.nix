@@ -149,6 +149,8 @@
                   inherit stdenv zlib;
                   machine = march;
                 }).overrideAttrs (old: {
+                  outputs = old.outputs ++ [ "bin" ];
+                  propagatedBuildOutputs = [ ];
                   passthru = old.passthru // {
                     stackbenchDpdk = old.passthru.stackbenchDpdk // { machine = march; };
                   };
