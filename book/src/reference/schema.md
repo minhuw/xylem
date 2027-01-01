@@ -584,18 +584,29 @@ to the actual offered rate.
 - Xylem halves the rate if it starts too high or doubles it as needed to
   bracket the limit, then bisects at the arithmetic midpoint. Tentative
   probe results guide these steps.
-- Unless the upper rate already has a finished `over` or `failed` outcome,
-  Xylem rechecks it (`role = "confirm"`, `share = null`) at 15, 30 and
-  60 seconds as needed.
+- Before the first full hold, Xylem rechecks the upper rate (`role = "confirm"`,
+  `share = null`) at 15, 30 and 60 seconds as needed unless that rate already
+  has a finished `over` or `failed` outcome.
 - At the proposed limit (`role = "confirm"`, `share = 1.0`), Xylem measures
   for the full 60 seconds unless it detects overload. Holding requires a live
   upper bound below the growth limit and a finished `good` outcome.
-- If the proposed limit overloads or stays undecided, Xylem goes straight
-  to a full confirmation 1.5% lower, midway between `rate * 0.97` and `rate`.
+- If the proposed limit overloads or stays undecided before the first full
+  hold, Xylem goes straight to a full confirmation 1.5% lower, midway between
+  `rate * 0.97` and `rate`.
 
-Across all recorded loads, `low` is the highest rate to hold for the full
-60 seconds at `share = 1.0`. `high` is the nearest rate strictly above `low`
-with a valid overload. Search ends as soon as `(high - low) / low <= 0.03`.
+Before stopping a `confirm` load at 15 or 30 seconds, Xylem uses approximate
+live histograms to estimate the smallest of the pooled per-second latency
+medians, taking the upper middle sample for even counts. If the estimate
+exceeds `outcome.max_request_window_ratio` times
+the window, Xylem continues the same load to the next check, up to 60 seconds.
+The finished outcome determines validity.
+
+`low` is the highest rate that held for the full 60 seconds during the
+search. A full upper check or retry also qualifies if the live upper bound
+is below the growth limit and the finished outcome is `good`. Xylem searches
+above `low` without reconfirming it. `high` is the nearest valid overload
+strictly above `low`. A cap-blocked `invalid` load can guide the search but
+cannot establish `high`. Search ends as soon as `(high - low) / low <= 0.03`.
 Xylem never rechecks `high` or reopens the search during the curve.
 
 The full hold supplies the 100% point. Xylem starts the curve at 50% of

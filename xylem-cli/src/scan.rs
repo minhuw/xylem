@@ -79,6 +79,26 @@ fn intervals(blocks: &[Block]) -> Option<[[f64; 3]; 2]> {
     }))
 }
 
+// Estimate the finished window check with the upper edge of each live p50 bin
+// (microseconds). Rounding can make us continue a borderline confirmation.
+fn window_too_short(blocks: &[Block], max_median_us: f64) -> bool {
+    let mut shortest = i32::MAX;
+    let mut sampled = 0;
+    for block in blocks {
+        // Use the upper middle sample on ties, as sample_percentiles does.
+        let mut index = block.values().sum::<u64>() / 2;
+        for (&bin, &count) in block {
+            if index < count {
+                shortest = shortest.min(bin);
+                sampled += 1;
+                break;
+            }
+            index -= count;
+        }
+    }
+    sampled >= 3 && 1.01_f64.powi(shortest) > max_median_us
+}
+
 #[derive(Default)]
 pub struct Look {
     pub p50: Option<[f64; 3]>,
@@ -229,16 +249,35 @@ impl Look {
         let at = width.as_secs_f64() * k as f64;
         // The proposed limit has just one precision check, at the full window.
         let precise = !probe && (!confirm || cap) && self.precision(blocks, scan.accuracy.unwrap());
+        let outcome = config.outcome.as_ref().unwrap();
+        let mut record = |mut text: String, stop: bool| {
+            // An early stop normally adds one bucket, which the finished
+            // latency check excludes from the medians but counts in the duration.
+            let extend = stop
+                && !listed
+                && confirm
+                && !cap
+                && window_too_short(
+                    blocks,
+                    (at + width.as_secs_f64()) * 1e6 * outcome.max_request_window_ratio,
+                );
+            if extend {
+                text.push_str(" Window may be too short. Continue measuring.");
+            }
+            self.decisions.push(serde_json::json!({"at_secs": at, "text": text}));
+            stop && !extend
+        };
         if !listed && cap_blocked {
             // A blocked send is separate evidence from the growth interval.
+            self.over = false;
             self.below = false;
             self.reached = false;
-            self.decisions.push(serde_json::json!({
-                "at_secs": at, "text": "Cap-blocked send observed. Awaiting the finished outcome."
-            }));
-            return true;
+            return record(
+                "Cap-blocked send observed. Awaiting the finished outcome.".into(),
+                true,
+            );
         }
-        let limit = config.outcome.as_ref().unwrap().max_backlog_growth;
+        let limit = outcome.max_backlog_growth;
         let (s, h) = growth(bins, true);
         self.over = s - h > limit;
         self.below = s + h < limit;
@@ -254,8 +293,7 @@ impl Look {
             _ => "Continue measuring",
         };
         let text = format!("{text}. Growth interval [{:.5}, {:.5}].", s - h, s + h);
-        self.decisions.push(serde_json::json!({"at_secs": at, "text": text}));
-        let stop = self.over || holds || self.reached || cap;
+        let stop = record(text, self.over || holds || self.reached || cap);
         // Keep the deciding prefix's intervals even on a growth-only stop.
         if stop && (probe || confirm && !cap) {
             self.update_intervals(blocks);
@@ -482,7 +520,7 @@ impl Search {
             }
             self.curve(due)
         } else {
-            self.observe(rate, kind, action, m.look);
+            self.observe(rate, kind, action, m);
             Some(if let Some((low, high, p99)) = self.observations.bracket() {
                 self.low = low;
                 self.high = high;
@@ -496,17 +534,17 @@ impl Search {
 
     // A masked cap or live overload can guide navigation even when the
     // finished outcome cannot supply either endpoint.
-    fn observe(&mut self, rate: f64, kind: OutcomeKind, action: Action, look: &Look) {
+    fn observe(&mut self, rate: f64, kind: OutcomeKind, action: Action, m: Measurement<'_>) {
         let seen = &mut self.observations;
         match kind {
             OutcomeKind::Over | OutcomeKind::Failed => seen.over.push(rate),
-            OutcomeKind::Good if action == Action::Held && look.below => {
+            OutcomeKind::Good if action == Action::Held && m.look.below => {
                 seen.held.push(rate);
-                if self.role == "confirm"
-                    && self.share == Some(1.0)
+                // An upper check or a retry can also run the full search window.
+                if m.duration == Duration::from_secs(60)
                     && seen.full.is_none_or(|(low, _)| rate > low)
                 {
-                    seen.full = Some((rate, look.p99.map(|v| v[0])));
+                    seen.full = Some((rate, m.look.p99.map(|v| v[0])));
                 }
             }
             _ => {}
@@ -521,7 +559,8 @@ impl Search {
                 return Err("The search exceeded the step limit.");
             }
         }
-        if self.share == Some(1.0) && action != Action::Held {
+        let floor = self.observations.full.map(|(low, _)| low);
+        if floor.is_none() && self.share == Some(1.0) && action != Action::Held {
             if over {
                 self.high = rate;
             }
@@ -529,34 +568,57 @@ impl Search {
             self.low = Self::midpoint(Self::step(rate, 0.97)?, rate)?;
             return Ok(self.low);
         }
-        if action == Action::Undecided {
+        if floor.is_none() && action == Action::Undecided {
             return Self::step(rate, 1.03);
         }
-        if self.role == "confirm" && !over {
-            // A hold without a qualifying upper still needs an overload.
+        if self.role == "confirm" && (!over || floor.is_some()) {
             self.role = "search";
             self.share = None;
             self.upwards = true;
-            self.high = self.observations.upper(rate).unwrap_or_default();
+            if floor.is_none() {
+                self.high = self.observations.upper(rate).unwrap_or_default();
+            }
+        }
+        match floor {
+            Some(low) if rate <= low => {
+                // A masked upper can guide a probe but cannot close the bracket.
+                self.low = low;
+                let tentative = if self.high > low { self.high } else { 0.0 };
+                self.high = self.observations.upper(low).unwrap_or(tentative);
+            }
+            _ if action == Action::Held => self.low = rate,
+            Some(low) if self.low >= rate => {
+                // The provisional low failed confirmation. Keep the proven floor.
+                self.low = low;
+                self.high = rate;
+            }
+            _ => self.high = rate,
         }
         let hint = self.peak_hint.take();
-        *(if over { &mut self.high } else { &mut self.low }) = rate;
         if self.high == 0.0 {
             if let Some(peak) = hint {
                 return Self::step(peak, 1.02);
             }
-            return Self::step(rate, if self.upwards { 1.1 } else { 2.0 });
+            return Self::step(self.low, if self.upwards { 1.1 } else { 2.0 });
         }
         if narrow_gap(self.low, self.high).is_none() {
             self.role = "search";
             return Self::midpoint(self.low, self.high);
         }
-        let check_high = self.role == "search" && !self.observations.over.contains(&self.high);
+        let check_high = floor.is_none()
+            && self.role == "search"
+            && !self.observations.over.contains(&self.high);
         self.role = "confirm";
         if check_high {
             return Ok(self.high);
         }
         self.share = Some(1.0);
+        if floor == Some(self.low) {
+            // A valid upper this close would already have closed the bracket.
+            // Try the midpoint once. If it holds, seek a new upper from there.
+            self.high = Self::midpoint(self.low, self.high)?;
+            return Ok(self.high);
+        }
         Ok(self.low)
     }
 
@@ -815,6 +877,43 @@ mod tests {
     }
 
     #[test]
+    fn confirmations_extend_cap_and_growth_stops_until_the_window_is_long_enough() {
+        let slow = 390_000_f64.log(1.01).ceil() as i32;
+        let mut blocks = vec![Block::from([(0, 50), (slow, 50)]); 60];
+        blocks[0].clear();
+        for share in [None, Some(1.0)] {
+            let p = Search {
+                role: "confirm",
+                share,
+                ..Search::default()
+            };
+            for blocked in [true, false] {
+                let (look, times) = live(&p, &blocks, 1.0, blocked);
+                assert_eq!(times, [15.0, 30.0]);
+                assert!(look.decisions[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Window may be too short"));
+                assert_eq!(look.over, !blocked);
+            }
+        }
+    }
+
+    #[test]
+    fn confirmation_uses_the_smallest_bucket_median_and_counts_the_extra_second() {
+        let p = checking_high();
+        let slow = 1_300_000_f64.log(1.01).ceil() as i32;
+        let mut blocks = vec![Block::from([(slow, 100)]); 60];
+        assert_eq!(live(&p, &blocks, 1.0, false).1, [15.0, 30.0, 60.0]);
+        // Just one fast bucket fits 2% of 16s but not 15s. It is still
+        // included because the following bucket is the one that drains.
+        blocks[14] = Block::from([(310_000_f64.log(1.01).ceil() as i32, 1)]);
+        assert_eq!(live(&p, &blocks, 1.0, false).1, [15.0]);
+        blocks.fill(Block::new());
+        assert_eq!(live(&p, &blocks, 1.0, true).1, [15.0]);
+    }
+
+    #[test]
     fn listed_rates_wait_for_complete_blocks_and_ignore_the_live_cap() {
         let mut cfg = profile();
         cfg.experiment.duration = Some(Duration::from_secs(96));
@@ -942,6 +1041,65 @@ mod tests {
         assert_eq!(p.advance(102.0, 7, m), Ok(Some((102.0, "Over (cap-blocked sends)"))));
         assert_eq!((p.role, p.share), ("confirm", None));
         p
+    }
+
+    #[test]
+    fn masked_highs_never_reconfirm_a_full_hold() {
+        let low = 366847.80165000004;
+        let high = 375185.25168750004;
+        let look = Look::default();
+        let invalid = outcome("invalid", "window too short");
+        let capped = |seconds| Measurement {
+            cap_blocked: true,
+            duration: Duration::from_secs(seconds),
+            shortened: seconds < 60,
+            ..measured(&look, &invalid)
+        };
+        let why = "Over (cap-blocked sends)";
+        for seconds in [16, 60] {
+            // Linux memcached loads 9–11, including a high still invalid at full duration.
+            let mut p = Search { low, ..Search::new(true) };
+            assert_eq!(p.advance(high, 7, capped(15)), Ok(Some((high, why))));
+            assert_eq!((p.role, p.share), ("confirm", None));
+            assert_eq!(p.advance(high, 7, capped(seconds)), Ok(Some((low, why))));
+            assert_eq!((p.role, p.share), ("confirm", Some(1.0)));
+            let mid = low + (high - low) / 2.0;
+            assert_eq!(probe(&mut p, low, false, 9.0), Some(mid));
+            assert_eq!((p.role, p.share), ("confirm", Some(1.0)));
+            let closer = low + (mid - low) / 2.0;
+            assert_eq!(p.advance(mid, 7, capped(60)), Ok(Some((closer, why))));
+            let undecided = outcome("undecided", "");
+            let m = Measurement {
+                duration: Duration::from_secs(60),
+                ..measured(&look, &undecided)
+            };
+            let upper = low + (closer - low) / 2.0;
+            assert_eq!(p.advance(closer, 7, m), Ok(Some((upper, "Undecided"))));
+            assert!(p.observations.over.is_empty() && !p.limit_found);
+            assert_eq!(probe(&mut p, upper, true, 1.0), Some(low / 2.0));
+            assert_eq!(p.confirmed_bracket(), Some((low, upper, (upper - low) / low)));
+            assert_eq!(p.points, [(1.0, Some(9.0))]);
+        }
+    }
+
+    #[test]
+    fn a_full_upper_check_or_search_retry_can_supply_the_hold() {
+        let look = Look::default();
+        let invalid = outcome("invalid", "backlog not measured");
+        for cap_blocked in [true, false] {
+            let mut p = Search { low: 100.0, ..Search::new(true) };
+            assert_eq!(probe(&mut p, 104.0, true, 1.0), Some(102.0));
+            let m = Measurement {
+                cap_blocked,
+                duration: Duration::from_secs(15),
+                shortened: true,
+                ..measured(&look, &invalid)
+            };
+            assert_eq!(p.advance(102.0, 7, m).unwrap().unwrap().0, 102.0);
+            assert_eq!((p.share, p.retry), (None, !cap_blocked));
+            assert_eq!(probe(&mut p, 102.0, false, 9.0), Some(51.0));
+            assert_eq!(p.confirmed_bracket(), Some((102.0, 104.0, 2.0 / 102.0)));
+        }
     }
 
     #[test]
@@ -1378,7 +1536,11 @@ mod tests {
             assert_eq!((rate, p.role, p.share), (98.4375, "confirm", Some(1.0)));
             let look = Look { below: true, ..Look::default() };
             let result = outcome(if held { "good" } else { "undecided" }, "");
-            let next = p.advance(rate, 7, measured(&look, &result));
+            let m = Measurement {
+                duration: Duration::from_secs(60),
+                ..measured(&look, &result)
+            };
+            let next = p.advance(rate, 7, m);
             if held {
                 assert_eq!(next, Ok(Some((rate / 2.0, "Held"))));
                 assert!(p.limit_confirmed());
