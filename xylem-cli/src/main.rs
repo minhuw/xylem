@@ -222,6 +222,7 @@ type ScanWorker<'a> = (
     &'a SamplingPolicy,
     Option<Duration>,
     &'a config::ProtocolConfig,
+    bool,
 );
 type Next = (StartTicket, PolicyConfig, Option<u64>, Option<Duration>, Duration);
 enum Event {
@@ -329,10 +330,7 @@ fn run_scan(
                 continue;
             }
             let b = (k - 1) / (end / blocks.len());
-            for h in bucket.histogram.iter_recorded() {
-                let us = h.value_iterated_to().max(1) as f64 / 1000.0;
-                *blocks[b].entry(us.log(1.01).ceil() as i32).or_default() += h.count_at_value();
-            }
+            look.record_bucket(&mut blocks, b, &bucket);
             let seconds = width.as_secs_f64();
             bins[k - 1].0 = k as f64 * seconds;
             bins[k - 1].1 += bucket.backlog as f64 / rate;
@@ -447,18 +445,33 @@ fn scan_accuracy_fields(
     outcome: &output::Outcome,
     cap_blocked: bool,
 ) -> serde_json::Value {
-    json!({
-        "role": role,
-        "share": share,
-        "p50_us": look.p50.map(|p| p[0]),
-        "p50_low_us": look.p50.map(|p| p[1]),
-        "p50_high_us": look.p50.map(|p| p[2]),
-        "p99_us": look.p99.map(|p| p[0]),
-        "p99_low_us": look.p99.map(|p| p[1]),
-        "p99_high_us": look.p99.map(|p| p[2]),
-        "accuracy_reached": look.reached && outcome.name == "good" && !cap_blocked,
-        "decisions": look.decisions,
-    })
+    let latency = |p50: Option<[f64; 3]>, p99: Option<[f64; 3]>| {
+        json!({
+            "p50_us": p50.map(|p| p[0]),
+            "p50_low_us": p50.map(|p| p[1]),
+            "p50_high_us": p50.map(|p| p[2]),
+            "p99_us": p99.map(|p| p[0]),
+            "p99_low_us": p99.map(|p| p[1]),
+            "p99_high_us": p99.map(|p| p[2]),
+        })
+    };
+    let mut fields = latency(look.p50, look.p99);
+    fields["role"] = role.into();
+    fields["share"] = share.into();
+    fields["accuracy_reached"] = (look.reached && outcome.name == "good" && !cap_blocked).into();
+    fields["decisions"] = json!(look.decisions);
+    if !look.operations.is_empty() {
+        fields["operations"] = look
+            .operations
+            .iter()
+            .map(|op| {
+                let mut entry = latency(op.p50, op.p99);
+                entry["name"] = op.name.into();
+                entry
+            })
+            .collect();
+    }
+    fields
 }
 
 fn rate_counts(loads: &[serde_json::Value]) -> Vec<serde_json::Value> {
@@ -1016,7 +1029,14 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
 
         let groups = groups_for_thread.as_slice();
         let scan = reports.as_ref().map(|tx| {
-            (tx, groups, &global_sampling_policy, cap, &config_for_worker.protocol_configs[0])
+            (
+                tx,
+                groups,
+                &global_sampling_policy,
+                cap,
+                &config_for_worker.protocol_configs[0],
+                config_for_worker.scan.as_ref().unwrap().latency_per_operation,
+            )
         });
         let start =
             (start, prepared, worker_thread, expects_reply, track_backlog, continuous, scan);
@@ -1087,10 +1107,16 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             loop {
                 if let Some(duration) = cap {
                     let d = ticket.deadline();
-                    let tx = scan.unwrap().0.clone();
+                    let (tx, .., latency_per_operation) = scan.unwrap();
+                    let tx = tx.clone();
                     let publish = move |k, b| tx.send(Event::Bucket(k, d.clone(), b)).is_ok();
                     let width = worker.stats().bucket_duration();
-                    worker.stream_buckets(width, duration, Box::new(publish));
+                    worker.stream_buckets(
+                        width,
+                        duration,
+                        latency_per_operation,
+                        Box::new(publish),
+                    )?;
                 }
                 let run = worker.run_with_start(ticket);
                 accounts.lock().unwrap_or_else(PoisonError::into_inner).push(ThreadAccount {
@@ -1127,7 +1153,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 thread.set_nic_interval(continuous);
                 thread.window_run_ns = worker.window_schedstat().map(|s| s.run_ns);
                 thread.window_wait_ns = worker.window_schedstat().map(|s| s.wait_ns);
-                let Some((reports, groups, global, _, protocol_config)) = scan else {
+                let Some((reports, groups, global, _, protocol_config, _)) = scan else {
                     thread.close_linger_timeouts = worker.close_linger_timeouts();
                     return Ok(Some(((worker.into_stats(), (report, expects_reply)), thread)));
                 };
@@ -2084,6 +2110,94 @@ mod tests {
     }
 
     #[test]
+    fn listed_scan_writes_pooled_and_per_operation_latency_intervals() {
+        use xylem_core::stats::{LatencyBreakdown, ReceivedAt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scan.json");
+        let mut cfg = search_profile(&file, "xylem-echo", 256);
+        cfg.experiment.duration = Some(Duration::from_secs(96));
+        let scan = cfg.scan.as_mut().unwrap();
+        scan.search_from = None;
+        scan.rates = Some(vec![1.0]);
+        scan.latency_per_operation = true;
+        let mut plan = Search::new(false);
+        let (rate, ..) = next_load(&mut cfg, 0, None, false, &mut plan, Duration::ZERO).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let deadline = Arc::new(AtomicU64::default());
+        let mut stats = TupleStatsCollector::with_start_time(
+            SamplingPolicy::Unlimited,
+            cfg.stats.bucket_duration,
+            0,
+        );
+        // Each two-second block has one read and one write. The first look is at 12s.
+        for k in 1..=13 {
+            let mut bucket = ScanBucket::new(&["read", "write"]);
+            let ns = [10_000, 100_000][k % 2];
+            bucket.histograms[k % 2].record(ns).unwrap();
+            tx.send(Event::Bucket(k, deadline.clone(), bucket)).unwrap();
+            let latency = Duration::from_nanos(ns);
+            let split = LatencyBreakdown::user_space(latency);
+            let at = ReceivedAt {
+                ns: (k as u64 - 1) * 1_000_000_000,
+                drained: false,
+            };
+            stats.record_sent(0, None, false);
+            stats.record_response_at(0, 0, 8, latency, &split, at);
+            stats.record_backlog_sample(0, 0);
+        }
+        stats.end_measurement(13_000_000_000);
+        let thread = output::WorkerThread::new(0, xylem_core::threading::MemoryPolicy::none());
+        let result = ((stats, Default::default()), thread);
+        let report = (result, false, RunAbort::default(), mpsc::channel().0, None, None);
+        tx.send(Event::Done(Box::new(report))).unwrap();
+        drop(tx);
+        run_scan(&mut cfg, rate, plan, 1, &Mutex::default(), rx).unwrap();
+        let index = read(&file);
+        let row = &index["scan"]["loads"][0];
+        assert_eq!(row["accuracy_reached"], true);
+        assert!(row["p99_us"].as_f64().unwrap() > 9.0 * row["p50_us"].as_f64().unwrap());
+        for (i, name, us) in [(0, "read", 10.0), (1, "write", 100.0)] {
+            let op = &row["operations"][i];
+            assert_eq!(op["name"], name);
+            for q in ["p50", "p99"] {
+                let value = &op[format!("{q}_us")];
+                assert!((value.as_f64().unwrap() / us - 1.0).abs() < 0.02);
+                assert_eq!(&op[format!("{q}_low_us")], value);
+                assert_eq!(&op[format!("{q}_high_us")], value);
+            }
+        }
+    }
+
+    #[test]
+    fn curve_waits_until_both_operations_are_precise_on_the_same_prefix() {
+        let mut cfg = search_profile(Path::new("unused.json"), "xylem-echo", 256);
+        cfg.scan.as_mut().unwrap().latency_per_operation = true;
+        let mut plan = Search::new(false);
+        plan.share = Some(0.5);
+        let mut look = Look::default();
+        let bins: Vec<_> = (1..=20).map(|k| (k as f64, 0.0)).collect();
+        let mut blocks = vec![Block::new(); 20];
+        for b in 0..20 {
+            let mut bucket = ScanBucket::new(&["read", "write"]);
+            bucket.histograms[0].record_n(1_000_000, 1000).unwrap();
+            let tail = if b == 5 { 40 } else { 0 };
+            bucket.histograms[1].record_n(1_000, 1000 - tail).unwrap();
+            bucket.histograms[1].record_n(10_000, tail).unwrap();
+            look.record_bucket(&mut blocks, b, &bucket);
+        }
+        assert!(!look.decide(&bins[..10], &blocks[..10], &cfg, &plan, false, false));
+        assert!(!look.reached);
+        for [q, lo, hi] in [look.p99.unwrap(), look.operations[0].p99.unwrap()] {
+            assert_eq!([lo, hi], [q, q]);
+        }
+        let [q, _, hi] = look.operations[1].p99.unwrap();
+        assert!(hi > 1.05 * q);
+        assert!(look.decide(&bins, &blocks, &cfg, &plan, false, false));
+        assert!(look.reached);
+    }
+
+    #[test]
     fn scan_index_accuracy_requires_a_reached_look_and_good_outcome() {
         for (name, reached, expected) in [
             ("good", true, true),
@@ -2532,7 +2646,7 @@ mod tests {
                     let at = ReceivedAt { ns: (k - 1) * tick, drained: false };
                     stats.record_sent(0, None, false);
                     stats.record_response_at(0, 0, 8, latency, &split, at);
-                    bucket.histogram.record(ns).unwrap();
+                    bucket.histograms[0].record(ns).unwrap();
                 }
                 stats.record_backlog_sample(0, 0);
                 tx.send(Event::Bucket(k as usize, deadline.clone(), bucket)).unwrap();
@@ -2704,7 +2818,7 @@ mod tests {
                     bucket.backlog += 1;
                 }
                 if !at.drained {
-                    buckets[(ns / tick) as usize].histogram.record(delay).unwrap();
+                    buckets[(ns / tick) as usize].histograms[0].record(delay).unwrap();
                 }
             }
             for bucket in &buckets {
@@ -2923,7 +3037,7 @@ mod tests {
             stats.record_response_at(0, 0, 8, latency, &split, at);
             stats.record_backlog_sample(0, 0);
             let mut bucket = ScanBucket::default();
-            bucket.histogram.record(ns).unwrap();
+            bucket.histograms[0].record(ns).unwrap();
             tx.send(Event::Bucket(k as usize, deadline.clone(), bucket)).unwrap();
         }
         stats.end_measurement(30_000_000_000);
@@ -2986,10 +3100,10 @@ mod tests {
                 stats.record_sent(0, None, false);
                 if !stall_all && (wid == 0 || i < 36 || first) {
                     stats.record_response_at(0, i / 3, 8, lat, &split, at);
-                    bucket.histogram.record(100_000).unwrap();
+                    bucket.histograms[0].record(100_000).unwrap();
                 }
             }
-            stats.record_receipts(0, bucket.histogram.len());
+            stats.record_receipts(0, bucket.histograms[0].len());
             bucket.backlog = stats.sample_backlog(0);
             bucket
         };

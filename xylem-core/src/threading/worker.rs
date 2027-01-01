@@ -43,7 +43,9 @@ pub const SCAN_STOP: u64 = 1 << 63;
 /// One completed bucket of a scan. HDR with two significant digits uses
 /// integer indexing and at most 7424 counters for the full nanosecond range.
 pub struct ScanBucket {
-    pub histogram: hdrhistogram::Histogram<u64>,
+    /// One pooled histogram when `operations` is empty, otherwise one per operation in order.
+    pub histograms: Vec<hdrhistogram::Histogram<u64>>,
+    pub operations: &'static [&'static str],
     pub backlog: u64,
     /// A pending-cap wait overlapped measurement by this boundary, even if it began in warmup.
     pub cap_blocked: bool,
@@ -51,9 +53,18 @@ pub struct ScanBucket {
 
 impl Default for ScanBucket {
     fn default() -> Self {
-        let histogram = hdrhistogram::Histogram::new_with_max(u64::MAX, 2).unwrap();
+        Self::new(&[])
+    }
+}
+
+impl ScanBucket {
+    pub fn new(operations: &'static [&'static str]) -> Self {
+        let histograms = (0..operations.len().max(1))
+            .map(|_| hdrhistogram::Histogram::new_with_max(u64::MAX, 2).unwrap())
+            .collect();
         Self {
-            histogram,
+            histograms,
+            operations,
             backlog: 0,
             cap_blocked: false,
         }
@@ -1317,11 +1328,31 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
         self.backlog_width = Some(width.as_nanos() as u64);
     }
 
-    pub fn stream_buckets(&mut self, width: Duration, cap: Duration, publish: Publish) {
+    pub fn stream_buckets(
+        &mut self,
+        width: Duration,
+        cap: Duration,
+        latency_per_operation: bool,
+        publish: Publish,
+    ) -> Result<()> {
+        let operations = if latency_per_operation {
+            let protocol = self.protocols.at(0);
+            let operations = protocol.operations();
+            if operations.is_empty() {
+                return Err(crate::Error::Config(format!(
+                    "[scan] latency_per_operation requires operation tags, but {} declares none",
+                    protocol.name()
+                )));
+            }
+            operations
+        } else {
+            &[]
+        };
         self.enable_backlog_sampling(width);
         self.config.duration = cap;
         self.publish = Some(publish);
-        self.live = Some(ScanBucket::default());
+        self.live = Some(ScanBucket::new(operations));
+        Ok(())
     }
 
     /// Advance scan or backlog bucket boundaries completed by `now_ns`.
@@ -1374,7 +1405,9 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
             if let Some(send) = &self.publish {
                 let epoch = self.send_lag.measure_start_ns;
-                let mut bucket = std::mem::take(self.live.as_mut().unwrap());
+                let live = self.live.as_mut().unwrap();
+                let next = ScanBucket::new(live.operations);
+                let mut bucket = std::mem::replace(live, next);
                 bucket.backlog = scan_backlog;
                 let active = |id| !self.protocols[&id].is_done();
                 bucket.cap_blocked |= self.cap_blocked_sends > 0
@@ -2717,7 +2750,12 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             }
             if let Some(bucket) = self.live.as_mut().filter(|_| response.error.is_none()) {
                 let ns = response.latency.as_nanos() as u64;
-                bucket.histogram.record(ns).unwrap();
+                let index = if bucket.operations.is_empty() {
+                    0
+                } else {
+                    usize::from(response.operation.expect("missing scan operation tag"))
+                };
+                bucket.histograms[index].record(ns).unwrap();
             }
             match response.error {
                 // An error reply's latency stays out of the latency
@@ -3868,11 +3906,14 @@ mod backpressure_matrix {
         } else {
             worker.scanning = true;
             let deadline = worker.deadline.clone();
-            worker.stream_buckets(
-                width,
-                duration,
-                Box::new(move |k, b| publish(k, deadline.clone(), b)),
-            );
+            worker
+                .stream_buckets(
+                    width,
+                    duration,
+                    false,
+                    Box::new(move |k, b| publish(k, deadline.clone(), b)),
+                )
+                .unwrap();
         }
         let start = timing::time_ns();
         worker.run_at(start).unwrap();
@@ -4578,11 +4619,12 @@ mod tests {
                     worker.stream_buckets(
                         width,
                         cap,
+                        false,
                         Box::new(move |k, _| {
                             let _ = tx.send((k, d.clone()));
                             true
                         }),
-                    );
+                    )?;
                     worker.run_with_start(start)?;
                     Ok((
                         worker.stats.experiment_start_ns(),
@@ -4607,10 +4649,10 @@ mod tests {
         let buckets = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = buckets.clone();
         let publish = move |k, bucket: ScanBucket| {
-            sink.lock().unwrap().push((k, bucket.histogram.len()));
+            sink.lock().unwrap().push((k, bucket.histograms[0].len()));
             true
         };
-        worker.stream_buckets(width, 5 * width, Box::new(publish));
+        worker.stream_buckets(width, 5 * width, false, Box::new(publish)).unwrap();
         let start = timing::time_ns();
         worker.send_lag.start(start, Some(5 * width));
         worker.next_bucket = start + width.as_nanos() as u64;
@@ -4656,11 +4698,14 @@ mod tests {
             worker.scanning = true;
             worker.set_warmup(6 * width);
             let (tx, rx) = std::sync::mpsc::channel();
-            worker.stream_buckets(
-                width,
-                4 * width,
-                Box::new(move |_, bucket| tx.send(bucket.cap_blocked).is_ok()),
-            );
+            worker
+                .stream_buckets(
+                    width,
+                    4 * width,
+                    false,
+                    Box::new(move |_, bucket| tx.send(bucket.cap_blocked).is_ok()),
+                )
+                .unwrap();
             worker.run().unwrap();
             let evidence = rx.try_iter().collect::<Vec<_>>();
             assert_eq!(evidence, [true, !recover, !recover, !recover], "group={group}");

@@ -1253,6 +1253,11 @@
           "type": "boolean",
           "default": false
         },
+        "latency_per_operation": {
+          "description": "Apply the latency accuracy target to each operation. Requires scan.accuracy\nand a protocol that tags operations.",
+          "type": "boolean",
+          "default": false
+        },
         "max_duration": {
           "type": [
             "string",

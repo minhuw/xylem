@@ -79,6 +79,10 @@ pub struct ScanConfig {
     #[schemars(with = "Option<String>")]
     pub max_duration: Option<Duration>,
     pub accuracy: Option<f64>,
+    /// Apply the latency accuracy target to each operation. Requires scan.accuracy
+    /// and a protocol that tags operations.
+    #[serde(default)]
+    pub latency_per_operation: bool,
 }
 
 /// Run outcome limits, all fractions from 0 to 1. Requires records, 10 to 10,000 buckets and validity checks.
@@ -451,6 +455,8 @@ impl ProfileConfig {
                 if !(0.0 < a && a < 1.0) || group.timestamps.is_kernel() {
                     bail!("[scan] accuracy must be between 0 and 1, with user or nic timestamps");
                 }
+            } else if scan.latency_per_operation {
+                bail!("[scan] latency_per_operation requires accuracy");
             }
             let duration = self.experiment.duration;
             let bucket = self.stats.bucket_duration;

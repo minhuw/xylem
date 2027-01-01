@@ -3,6 +3,7 @@ use crate::output::Outcome;
 use crate::thresholds::T95;
 use std::collections::BTreeMap;
 use std::time::Duration;
+use xylem_core::threading::worker::ScanBucket;
 
 pub type Block = BTreeMap<i32, u64>;
 const T99: [f64; 14] = [
@@ -100,9 +101,18 @@ fn window_too_short(blocks: &[Block], max_median_us: f64) -> bool {
 }
 
 #[derive(Default)]
+pub struct Operation {
+    pub name: &'static str,
+    blocks: Vec<Block>,
+    pub p50: Option<[f64; 3]>,
+    pub p99: Option<[f64; 3]>,
+}
+
+#[derive(Default)]
 pub struct Look {
     pub p50: Option<[f64; 3]>,
     pub p99: Option<[f64; 3]>,
+    pub operations: Vec<Operation>,
     pub over: bool,
     pub below: bool,
     pub reached: bool,
@@ -201,16 +211,46 @@ impl Look {
         self.live_action(role).reason()
     }
 
+    pub fn record_bucket(&mut self, blocks: &mut [Block], b: usize, bucket: &ScanBucket) {
+        if self.operations.is_empty() {
+            for &name in bucket.operations {
+                self.operations.push(Operation {
+                    name,
+                    blocks: vec![Block::new(); blocks.len()],
+                    ..Operation::default()
+                });
+            }
+        }
+        for (i, histogram) in bucket.histograms.iter().enumerate() {
+            let mut operation = self.operations.get_mut(i);
+            for h in histogram.iter_recorded() {
+                let us = h.value_iterated_to().max(1) as f64 / 1000.0;
+                let bin = us.log(1.01).ceil() as i32;
+                *blocks[b].entry(bin).or_default() += h.count_at_value();
+                if let Some(op) = &mut operation {
+                    *op.blocks[b].entry(bin).or_default() += h.count_at_value();
+                }
+            }
+        }
+    }
+
     fn update_intervals(&mut self, blocks: &[Block]) {
-        let pair = intervals(blocks);
-        self.p50 = pair.map(|[p50, _]| p50);
-        self.p99 = pair.map(|[_, p99]| p99);
+        let bands = |blocks: &[Block]| intervals(blocks).map_or([None; 2], |pair| pair.map(Some));
+        [self.p50, self.p99] = bands(blocks);
+        // A faster worker can already have filled blocks beyond this prefix.
+        for op in &mut self.operations {
+            [op.p50, op.p99] = bands(&op.blocks[..blocks.len()]);
+        }
     }
 
     fn precision(&mut self, blocks: &[Block], accuracy: f64) -> bool {
         self.update_intervals(blocks);
-        self.p99
-            .is_some_and(|[q, l, u]| l >= (1.0 - accuracy) * q && u <= (1.0 + accuracy) * q)
+        let precise = |[q, l, u]: [f64; 3]| l >= (1.0 - accuracy) * q && u <= (1.0 + accuracy) * q;
+        if self.operations.is_empty() {
+            self.p99.is_some_and(precise)
+        } else {
+            self.operations.iter().all(|op| op.p99.is_some_and(precise))
+        }
     }
 
     pub fn decide(
