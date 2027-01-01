@@ -50,11 +50,12 @@ use super::{
     check_port_segmentation, check_queue_segmentation, stack_config, NtcpBackend,
     NtcpConnectionGroup, NIC_RX_TIMESTAMP_RANGES, NIC_TX_TIMESTAMP_SPARE, UNITS_PER_SECOND,
 };
+use crate::drive_gaps::hooks as drive_gaps;
 use crate::{Error, NicCount, NicRxDrops, Result, TransportFactory};
 use ntcp_io::{ClockDescriptor, DeviceCounters, PacketIo};
 use ntcp_io_dpdk::{Eal, Flow, HostedQueue, Port, PortConfig, QueueHandle};
 use ntcp_native::{EthernetNextHop, Link, NetworkConfig, SharedNeighborLimits, SharedNeighbors};
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::RawFd;
@@ -92,12 +93,77 @@ struct PortFacts {
     heap_free: u64,
 }
 
+/// DPDK's `rte_rx_callback_fn`: port, queue, packets, their number, the most
+/// the poll took, and the callback's parameter; returns the number to keep
+type RxCallback = extern "C" fn(u16, u16, *mut *mut c_void, u16, u16, *mut c_void) -> u16;
+
+/// The RX descriptors a port's driver says a queue can have (`port_memory.c`)
+#[repr(C)]
+#[derive(Debug, Default)]
+struct RxDescLimits {
+    nb_min: u16,
+    nb_max: u16,
+    nb_align: u16,
+}
+
 unsafe extern "C" {
     fn xylem_mlx5_tx_packets(port: u16, packets: *mut u64) -> libc::c_int;
     fn xylem_mlx5_port_name(port: u16, name: *mut c_char, size: usize) -> libc::c_int;
     fn xylem_dpdk_port_facts(devargs: *const c_char, facts: *mut PortFacts) -> libc::c_int;
     fn xylem_dpdk_rx_scatter(port: u16, queues: u16) -> libc::c_int;
     fn xylem_dpdk_rx_desc(port: u16, queue: u16, rx_desc: *mut u16) -> libc::c_int;
+    fn xylem_dpdk_on_rx_poll(port: u16, queue: u16, polled: RxCallback) -> libc::c_int;
+    fn xylem_dpdk_rx_desc_lim(port: u16, limits: *mut RxDescLimits) -> libc::c_int;
+}
+
+/// Stamps the end of a receive poll for `drive_gaps`, and keeps every packet
+extern "C" fn rx_polled(
+    _port: u16,
+    queue: u16,
+    _packets: *mut *mut c_void,
+    frames: u16,
+    max: u16,
+    _param: *mut c_void,
+) -> u16 {
+    drive_gaps::polled(queue, frames, max);
+    frames
+}
+
+/// Have DPDK call [`rx_polled`] on every receive poll of `queue`
+fn stamp_rx_polls(queue: &HostedQueue) -> Result<()> {
+    // SAFETY: HostedQueue keeps this ethdev started and its queue set up, and
+    // rx_polled has the type of an rte_rx_callback_fn and lives forever
+    match unsafe { xylem_dpdk_on_rx_poll(queue.port_id(), queue.queue(), rx_polled) } {
+        0 => Ok(()),
+        rc => Err(io_error(
+            &format!("add a receive callback to DPDK queue {}", queue.queue()),
+            io::Error::from_raw_os_error(-rc),
+        )),
+    }
+}
+
+/// Log the RX descriptor limits that the driver of `queue`'s port reports
+fn log_rx_desc_limits(queue: &HostedQueue) -> Result<()> {
+    let port = queue.port_id();
+    let mut limits = RxDescLimits::default();
+    // SAFETY: HostedQueue keeps this ethdev started, and limits is writable
+    // for the call
+    match unsafe { xylem_dpdk_rx_desc_lim(port, &mut limits) } {
+        0 => {}
+        rc => {
+            return Err(io_error(
+                &format!("read the RX descriptor limits of DPDK port {port}"),
+                io::Error::from_raw_os_error(-rc),
+            ))
+        }
+    }
+    let RxDescLimits { nb_min, nb_max, nb_align } = limits;
+    tracing::info!(
+        "drive_gaps port={port} rx_desc_lim.nb_min={nb_min} rx_desc_lim.nb_max={nb_max} \
+         rx_desc_lim.nb_align={nb_align} (rte_eth_dev_info_get; ethdev's defaults, for what the \
+         driver does not set, are 0, 65535 and 1)"
+    );
+    Ok(())
 }
 
 /// The facts of the one probed port that `devargs` names
@@ -471,6 +537,9 @@ fn port_rx_drops_sample(
 impl NtcpBackend for HostedQueue {
     // rte_eth_stats' rx_nombuf and imissed count the whole port
     const RX_COUNTERS_PER_PORT: bool = true;
+
+    // create_group has each queue call rx_polled
+    const RX_POLLS_STAMPED: bool = true;
 
     fn wait_fd(&self) -> Option<RawFd> {
         None
@@ -910,6 +979,10 @@ impl TransportFactory for NtcpDpdkFactory {
                 Error::Config(format!("DPDK queue {} already has a group", self.member))
             })?;
         let queue = handle.attach().map_err(|e| io_error("attach a DPDK queue", e))?;
+        stamp_rx_polls(&queue)?;
+        if queue.queue() == 0 {
+            log_rx_desc_limits(&queue)?;
+        }
         // Set by the attach, from the pool and the rings the PMD granted
         let budget = queue.rx_frame_budget().ok_or_else(|| {
             Error::Config(format!("DPDK queue {} reports no frame budget", self.member))
