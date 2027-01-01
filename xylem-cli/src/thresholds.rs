@@ -1469,15 +1469,6 @@ impl crate::config::OutcomeConfig {
                 return hit("invalid", "CPU wait", wait, self.max_cpu_wait_ratio);
             }
         }
-        for measured in &series {
-            let Some((Some(span), _)) = *measured else {
-                return result("invalid", "backlog not measured", None, None);
-            };
-            let limit = self.max_request_window_ratio;
-            if span > limit {
-                return hit("invalid", "window too short", span, limit);
-            }
-        }
         let low = backlog.iter().map(|b| b.low).fold(f64::NEG_INFINITY, f64::max);
         if low > self.max_backlog_growth {
             return hit("over", "backlog growth, lower end", low, self.max_backlog_growth);
@@ -1487,6 +1478,15 @@ impl crate::config::OutcomeConfig {
             let cap: u64 = workers.map(|w| w.cap_blocked_sends).sum();
             if cap > 0 {
                 return hit("over", "cap-blocked sends", cap as f64, 0.0);
+            }
+        }
+        for measured in &series {
+            let Some((Some(span), _)) = *measured else {
+                return result("invalid", "backlog not measured", None, None);
+            };
+            let limit = self.max_request_window_ratio;
+            if span > limit {
+                return hit("invalid", "window too short", span, limit);
             }
         }
         if req.timed_out > 0 {
@@ -1813,10 +1813,8 @@ file = "unused"
         limits.min_idle_ratio = Some(0.1);
         assert_eq!(judge(&limits, &r).reason, "client idle time not measured");
         limits.min_idle_ratio = Some(0.0);
-        assert_eq!(judge(&limits, &r).reason, "window too short");
+        assert_eq!(judge(&limits, &r).reason, "backlog growth, lower end");
         limits.min_idle_ratio = None;
-        assert_eq!(judge(&limits, &r).reason, "window too short");
-        limits.max_request_window_ratio = 0.2;
         // 1 more open request per 500 ms = 2/s, or 1% of 200/s.
         let over = judge(&limits, &r);
         assert_eq!(over.name, "over");
@@ -1832,6 +1830,8 @@ file = "unused"
         }
         r.global.requests.timed_out = 1;
         r.worker_threads[0].cap_blocked_sends = 0;
+        assert_eq!(judge(&limits, &r).reason, "window too short");
+        limits.max_request_window_ratio = 0.2;
         assert_eq!(judge(&limits, &r).reason, "timed out requests");
         r.global.requests.timed_out = 0;
         assert_eq!(judge(&limits, &r).reason, "unblocked late sends");

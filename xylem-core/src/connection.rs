@@ -187,6 +187,8 @@ pub struct Completion<ReqId> {
     /// Whether the request was a warmup (or setup) request, whose stats are
     /// not collected
     pub is_warmup: bool,
+    /// Whether the request was scheduled before the measurement window.
+    pub timed_warmup: bool,
     /// Bytes the response took: those the protocol consumed, plus those it
     /// absorbed before it ([`Parsed::Absorbed`])
     pub bytes_consumed: usize,
@@ -416,6 +418,8 @@ pub struct SentRequest {
     pub last_pdu_release_ns: u64,
     /// Whether it is a measurement request: no warmup or setup request
     pub measured: bool,
+    /// Whether a two-way request was scheduled before the measurement window.
+    pub timed_warmup: bool,
     /// Whether a server response is expected (false for one-way writes)
     pub expects_response: bool,
     /// Whether this request hit transport write backpressure (`WouldBlock` or a
@@ -577,6 +581,7 @@ struct PendingRequest {
     /// Time from the intended send time to the send; zero without a schedule
     send_lag: Duration,
     is_warmup: bool,
+    timed_warmup: bool,
     /// Connection setup request; implies `is_warmup`
     is_setup: bool,
     /// Kernel TX timestamp of the send, once reported
@@ -819,9 +824,9 @@ pub struct ConnectionState<ReqId: Eq + Hash + Clone> {
     cap_blocked: bool,
     /// On a connection schedule, arrivals before this release waited on the cap.
     blocked_until_ns: u64,
-    /// Lower bound for attributing writes across a timed warmup.
+    /// Lower bound for measured arrivals and write waits.
     measure_start_ns: u64,
-    /// The one timed-warmup write that held this schedule into measurement.
+    /// The last timed-warmup write that held this schedule into measurement.
     /// Empty until its last byte goes out. A later pick may still be overdue.
     warmup_write_wait: std::ops::Range<u64>,
 }
@@ -1395,12 +1400,13 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         let receipt = progress.receipt;
         while let Some(request) = self.requests.take_accepted(self.sent_bytes) {
             self.requests_sent += 1;
+            let timed_warmup = request.is_warmup
+                && !request.is_setup
+                && request.intended_ns.is_some_and(|t| t < self.measure_start_ns);
             // Only the last queued request can hold the schedule below cap.
             // End its wait on acceptance, even if driven bytes remain queued.
-            if request.is_warmup
+            if timed_warmup
                 && request.write_blocked
-                && !request.is_setup
-                && request.intended_ns.is_some_and(|t| t < self.measure_start_ns)
                 && self.requests.queued_mut().next_back().is_none()
             {
                 if let Some(since) = self.schedule_blocked_since_ns.take() {
@@ -1433,6 +1439,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                     lag.unwrap_or_default(),
                     tx,
                     request.is_warmup,
+                    timed_warmup,
                     request.is_setup,
                     request.connect_start_ts,
                     request.operation,
@@ -1446,6 +1453,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 sent_ns,
                 last_pdu_release_ns: self.last_pdu_release_ns,
                 measured: !request.is_warmup && !request.is_setup,
+                timed_warmup: timed_warmup && request.expects_response,
                 expects_response: request.expects_response,
                 write_blocked: request.write_blocked,
             });
@@ -1464,7 +1472,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         tx: Option<TxRange>,
         is_warmup: bool,
     ) {
-        self.record_request(req_id, send_ts, send_lag, tx, is_warmup, false, None, None);
+        self.record_request(req_id, send_ts, send_lag, tx, is_warmup, false, false, None, None);
     }
 
     /// Record a sent request, marking connection setup requests
@@ -1476,6 +1484,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
         send_lag: Duration,
         tx: Option<TxRange>,
         is_warmup: bool,
+        timed_warmup: bool,
         is_setup: bool,
         connect_start_ts: Option<Timestamp>,
         operation: Option<u8>,
@@ -1504,6 +1513,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                 send_ts,
                 send_lag,
                 is_warmup: is_warmup || is_setup,
+                timed_warmup,
                 is_setup,
                 tx_kernel_ts: None,
                 tx_seq,
@@ -1749,6 +1759,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
                     id: req_id,
                     latency: Duration::ZERO,
                     is_warmup: false,
+                    timed_warmup: false,
                     bytes_consumed: std::mem::take(&mut self.absorbed_bytes),
                     error,
                     miss: false,
@@ -1818,6 +1829,7 @@ impl<ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionState<ReqId> {
             id: req_id,
             latency,
             is_warmup: pending.is_warmup,
+            timed_warmup: pending.timed_warmup,
             bytes_consumed: std::mem::take(&mut self.absorbed_bytes),
             error,
             miss,
@@ -2093,6 +2105,8 @@ pub struct ConnectionPool<G: ConnectionGroup, ReqId: Eq + Hash + Clone> {
     /// Arrival processes of the group-dispatched traffic groups, one per
     /// group, with their idle connections
     dispatchers: Vec<GroupDispatcher>,
+    /// Continuous schedules keep their warmup prefix until cutoff.
+    unsent_start_ns: Option<u64>,
     /// Reused buffer for TX timestamps drained from the group
     tx_timestamps: Vec<TxTimestampInfo>,
     /// Whether the group carries datagrams, which are parsed one at a time
@@ -2338,6 +2352,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             connection_ids,
             ready_heap,
             dispatchers,
+            unsent_start_ns: None,
             tx_timestamps: Vec::new(),
             next_deadline_ns: None,
             staged: Vec::new(),
@@ -4022,6 +4037,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         seed: Option<u64>,
     ) -> Result<()> {
         self.group.reset_calibration_report();
+        self.unsent_start_ns = None;
         for state in self.connection_states.values_mut() {
             state.bytes = ConnectionBytes::default();
             state.requests_sent = 0;
@@ -4057,6 +4073,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     /// `start_ns` (`try_schedule_connection_with_time`): a thread that gets
     /// there late then still owes every request since `start_ns`.
     pub fn anchor_schedules(&mut self, start_ns: u64) {
+        self.unsent_start_ns = None;
         self.leave_steady();
         self.ready_heap.clear();
         for dispatcher in &mut self.dispatchers {
@@ -4071,6 +4088,14 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             state.schedule_blocked_since_ns = None;
             state.measure_start_ns = 0;
             state.warmup_write_wait = 0..0;
+        }
+    }
+
+    /// Set the boundary before timed warmup without changing any live schedule.
+    pub(crate) fn set_measurement_start(&mut self, start_ns: u64) {
+        self.unsent_start_ns = Some(start_ns);
+        for state in self.connection_states.values_mut() {
+            state.measure_start_ns = start_ns;
         }
     }
 
@@ -4105,9 +4130,8 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         }
     }
 
-    /// Whether a scheduled arrival in this scan prefix is waiting on the cap
-    /// or waited before a slot opened. A scan has one traffic group, so only
-    /// per-connection dispatch needs to check individual schedules.
+    /// A cap wait can extend into the scan prefix even when the oldest
+    /// arrival is still from warmup. A release at or before its start doesn't count.
     pub(crate) fn has_scan_cap_wait(
         &self,
         window: std::ops::Range<u64>,
@@ -4115,16 +4139,17 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
     ) -> bool {
         if self.dispatchers.is_empty() {
             return self.connection_states.values().any(|state| {
-                let until = state.cap_blocked_until(window.end);
+                let until = state.cap_blocked_until(window.end).min(window.end);
                 until > window.start
-                    && state.intended_send_time().is_some_and(|t| {
-                        t < until && window.contains(&t) && active(state.group_id())
-                    })
+                    && state
+                        .intended_send_time()
+                        .is_some_and(|t| t < until && active(state.group_id()))
             });
         }
         self.dispatchers.iter().any(|dispatcher| {
             dispatcher.intended_send_time().is_some_and(|t| {
-                window.contains(&t)
+                let t = t.max(window.start);
+                t < window.end
                     && (dispatcher.is_cap_blocked() || dispatcher.is_arrival_cap_blocked(t))
                     && active(dispatcher.group_id())
             })
@@ -4209,8 +4234,8 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         unfinished
     }
 
-    /// Count each connection's intended sends from its next intended time up
-    /// to `end_ns`, walking at most `cap` per connection
+    /// Count each connection's remaining measured arrivals before `end_ns`,
+    /// stopping at `cap` measured arrivals per connection.
     ///
     /// Returns `(group_id, connection_id, count, capped)` for every connection
     /// with a nonzero count, including closed ones. A group dispatcher's
@@ -4233,6 +4258,7 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         // Several dispatchers may belong to one group. A shared schedule
         // waits on writes only from the time its last usable member blocked.
         let mut members = vec![(usize::MAX, WriteWaits::default()); self.dispatchers.len()];
+        let start_ns = self.unsent_start_ns.take();
         let mut unsent = Vec::new();
         for state in self.connection_states.values_mut() {
             let until = state.cap_blocked_until(end_ns);
@@ -4250,6 +4276,9 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             }
             let mut waits = WriteWaits::default();
             waits.include_member(warmup, since);
+            if let Some(start_ns) = start_ns {
+                state.policy.finish_warmup(start_ns);
+            }
             let (count, capped, cap_blocked, write_blocked) =
                 waits.count(&mut *state.policy, end_ns, cap, until);
             if count > 0 {
@@ -4264,6 +4293,9 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
             }
         }
         for (dispatcher, (connection_id, waits)) in self.dispatchers.iter_mut().zip(members) {
+            if let Some(start_ns) = start_ns {
+                dispatcher.finish_warmup(start_ns);
+            }
             let (count, capped, cap_blocked, write_blocked) =
                 dispatcher.count_intended_by_cause(end_ns, cap, waits);
             if count > 0 {
@@ -4833,6 +4865,7 @@ mod tests {
                 id: 7,
                 latency: Duration::ZERO,
                 is_warmup: true,
+                timed_warmup: false,
                 bytes_consumed: 1,
                 error: None,
                 miss: false,
@@ -5586,6 +5619,7 @@ mod tests {
             sent_ns: None,
             last_pdu_release_ns: 0,
             measured: false,
+            timed_warmup: false,
             expects_response: true,
             write_blocked: false,
         };
@@ -5692,6 +5726,7 @@ mod tests {
             sent_ns: None,
             last_pdu_release_ns: 0,
             measured: true,
+            timed_warmup: false,
             expects_response: true,
             write_blocked: true,
         };

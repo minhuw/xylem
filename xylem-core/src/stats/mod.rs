@@ -166,10 +166,14 @@ pub trait StatsRecorder: Send {
         false
     }
 
-    /// Mark the start of the measurement loop (a `timing::time_ns` value),
-    /// which every thread shares, before anything is recorded. Collectors
-    /// take it as the epoch of their time buckets.
+    /// Mark the shared start of measurement (a `timing::time_ns` value) as
+    /// the epoch of the time buckets.
     fn start_measurement(&mut self, _start_ns: u64) {}
+
+    /// Start open-loop throughput at the scheduled epoch even if the first send is late.
+    fn start_open_loop_measurement(&mut self, start_ns: u64) {
+        self.start_measurement(start_ns);
+    }
 
     /// Mark the end of the measurement loop (a `timing::time_ns` value).
     /// Responses drained after it still count toward latency, not throughput.
@@ -240,11 +244,24 @@ pub trait StatsRecorder: Send {
         self.record_unsent(group_id, connection_id, count, capped);
     }
 
-    /// Count matched measurement replies at receipt, before any wait for TX timestamps.
+    /// Count an accepted two-way timed warmup request toward backlog only.
+    fn record_warmup_sent(&mut self, _group_id: usize) {}
+
+    /// Count an in-window reply to a warmup request toward throughput and RX bytes only.
+    fn record_warmup_response(
+        &mut self,
+        group_id: usize,
+        connection_id: usize,
+        _operation: Option<u8>,
+        bytes: usize,
+    ) {
+        self.record_rx_bytes(group_id, connection_id, bytes);
+    }
+
+    /// Count matched replies, including warmup, before any wait for TX timestamps.
     fn record_receipts(&mut self, _group_id: usize, _count: u64) {}
 
-    /// Capture the current measured two-way backlog for `group_id` at a
-    /// finished bucket boundary and return it.
+    /// Capture and return the two-way backlog at a finished bucket boundary.
     fn sample_backlog(&mut self, _group_id: usize) -> u64 {
         0
     }
@@ -353,6 +370,10 @@ impl StatsRecorder for TupleStatsCollector {
         TupleStatsCollector::start_measurement(self, start_ns);
     }
 
+    fn start_open_loop_measurement(&mut self, start_ns: u64) {
+        TupleStatsCollector::start_open_loop_measurement(self, start_ns);
+    }
+
     fn end_measurement(&mut self, end_ns: u64) {
         TupleStatsCollector::end_measurement(self, end_ns);
     }
@@ -418,6 +439,20 @@ impl StatsRecorder for TupleStatsCollector {
         counts.unsent += count;
         counts.write_blocked_unsent += write_blocked;
         counts.unsent_capped |= capped;
+    }
+
+    fn record_warmup_sent(&mut self, group_id: usize) {
+        TupleStatsCollector::record_warmup_sent(self, group_id);
+    }
+
+    fn record_warmup_response(
+        &mut self,
+        group: usize,
+        connection: usize,
+        operation: Option<u8>,
+        bytes: usize,
+    ) {
+        TupleStatsCollector::record_warmup_response(self, group, connection, operation, bytes);
     }
 
     fn record_receipts(&mut self, group_id: usize, count: u64) {

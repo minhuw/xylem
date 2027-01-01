@@ -774,11 +774,9 @@ fn tdigest_with_pending(digest: &TDigest, pending: &[f64]) -> TDigest {
 /// a [`StatsEntry`]
 #[derive(Clone)]
 pub struct OperationEntry {
-    /// Requests completed, successful or by an error reply, in the
-    /// measurement window or the drain
+    /// Measured requests completed in the window or the drain, including errors
     pub completed: u64,
-    /// Of those, the requests completed inside the measurement window, which
-    /// throughput counts
+    /// In-window completions, including replies to timed warmup requests
     pub request_count: u64,
     /// Latencies of its successful responses
     pub latency: LatencyStorage,
@@ -994,8 +992,7 @@ pub struct TimeSeriesPoint {
 pub struct OperationStats {
     /// The operation's name
     pub name: &'static str,
-    /// Requests completed, successful or by an error reply, in the
-    /// measurement window or the drain
+    /// Measured requests completed in the window or the drain, including errors
     pub completed: u64,
     /// Latencies of its successful responses, as the group's are kept, and
     /// its throughput: `total_requests` counts its requests completed inside
@@ -1045,10 +1042,10 @@ impl ActualLoadLoop {
 /// Where a connection's entry sits in a time bucket: (group, thread, connection)
 type ConnectionKey = (usize, usize, usize);
 
-/// Per-group bucket-boundary backlog state: matched measured responses at
-/// receipt (in-window) and outstanding counts captured at each boundary.
+/// Measured sends come from `RequestCounts`. Receipts cover both phases.
 #[derive(Default)]
 struct GroupBacklog {
+    warmup_sent: u64,
     received: u64,
     samples: Vec<u64>,
 }
@@ -1158,8 +1155,7 @@ pub struct TupleStatsCollector {
     bucket_duration_ns: u64,
     /// Experiment start time in nanoseconds
     experiment_start_ns: u64,
-    /// Time of the first recorded event: the first measured request's send.
-    /// Warmup requests are not recorded, so they fall before this.
+    /// Scheduled open-loop start or the first measured event in other modes.
     first_record_ns: Option<u64>,
     /// End of the measurement loop, set by [`StatsRecorder::end_measurement`].
     ///
@@ -1890,6 +1886,31 @@ impl TupleStatsCollector {
         global.record_error_reply(operation, drained);
     }
 
+    pub(super) fn record_warmup_sent(&mut self, group_id: usize) {
+        self.backlog.entry(group_id).or_default().warmup_sent += 1;
+    }
+
+    pub(super) fn record_warmup_response(
+        &mut self,
+        group_id: usize,
+        connection_id: usize,
+        operation: Option<u8>,
+        bytes: usize,
+    ) {
+        if self.measurement_end_ns.is_some() {
+            return;
+        }
+        let (entry, global) =
+            self.recording_entries_at(group_id, connection_id, None, operation, None);
+        for entry in [entry, global] {
+            entry.record_rx_bytes(bytes);
+            entry.request_count += 1;
+            if let Some(index) = operation {
+                entry.operations[usize::from(index)].request_count += 1;
+            }
+        }
+    }
+
     pub(super) fn record_receipts(&mut self, group_id: usize, count: u64) {
         self.backlog.entry(group_id).or_default().received += count;
     }
@@ -1897,7 +1918,7 @@ impl TupleStatsCollector {
     pub(super) fn sample_backlog(&mut self, group_id: usize) -> u64 {
         let sent = self.request_counts(group_id).sent;
         let entry = self.backlog.entry(group_id).or_default();
-        let outstanding = sent - entry.received;
+        let outstanding = sent + entry.warmup_sent - entry.received;
         entry.samples.push(outstanding);
         outstanding
     }
@@ -1907,8 +1928,8 @@ impl TupleStatsCollector {
         self.backlog.entry(group_id).or_default().samples.push(backlog);
     }
 
-    /// Per-group bucket-boundary backlog samples (`sent - received`), where
-    /// index `i` was captured at `experiment_start_ns + (i + 1) * bucket_duration`.
+    /// Outstanding two-way requests, including timed warmup requests in an open
+    /// loop. Index `i` was captured at `experiment_start_ns + (i + 1) * bucket_duration`.
     pub fn backlog_series(&self, group_id: usize) -> &[u64] {
         self.backlog.get(&group_id).map_or(&[], |group| group.samples.as_slice())
     }
@@ -2680,8 +2701,9 @@ impl TupleStatsCollector {
                     merged.backlog.insert(id, group);
                     continue;
                 };
-                // Only boundaries measured by every worker of this group are complete.
+                existing.warmup_sent += group.warmup_sent;
                 existing.received += group.received;
+                // Only boundaries measured by every worker of this group are complete.
                 existing.samples.truncate(group.samples.len());
                 for (total, sample) in existing.samples.iter_mut().zip(group.samples) {
                     *total += sample;
@@ -2723,6 +2745,12 @@ impl TupleStatsCollector {
         if self.first_record_ns.is_none() {
             self.experiment_start_ns = start_ns;
         }
+    }
+
+    /// Start open-loop throughput at the scheduled bucket epoch.
+    pub fn start_open_loop_measurement(&mut self, start_ns: u64) {
+        self.start_measurement(start_ns);
+        self.first_record_ns = Some(start_ns);
     }
 
     /// Record the end of the measurement loop; a merge keeps the latest end.
@@ -2786,9 +2814,8 @@ impl TupleStatsCollector {
         self.measurement_epoch.map(|(_, us)| us)
     }
 
-    /// The measurement window in nanoseconds: from the first recorded event
-    /// (the first measured send, after any warmup) to the end of the
-    /// measurement loop. `None` until both are known.
+    /// The measurement window starts at the scheduled open-loop epoch or the
+    /// first measured event in other modes. `None` until both ends are known.
     pub fn measurement_window_ns(&self) -> Option<(u64, u64)> {
         let (start, end) = (self.first_record_ns?, self.measurement_end_ns?);
         Some((start, end.max(start)))

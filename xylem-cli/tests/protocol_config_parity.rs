@@ -178,10 +178,6 @@ fn real_cli_repeated_rate_uses_each_scan_ordinal_and_the_reported_seed() {
         let seed = result["experiment"]["seed"].as_u64().unwrap();
         assert_eq!(*master.get_or_insert(seed), seed);
         let protocol = protocol_seed(seed, 0, 0);
-        if k == 0 {
-            let mut warmup = RedisProtocol::from_config(&config, Some(protocol)).unwrap();
-            assert_eq!(requests[0], warmup.next_request(0).data);
-        }
         let seed = derive_seed(protocol, &format!("measurement/scan/{k}"));
         let mut expected = RedisProtocol::from_config(&config, Some(seed)).unwrap();
         // The single connection counts every send, including the warm-up prefix.
@@ -190,7 +186,7 @@ fn real_cli_repeated_rate_uses_each_scan_ordinal_and_the_reported_seed() {
         let measured = result["global"]["requests"]["sent"].as_u64().unwrap() as usize;
         assert!(measured > 0 && sent > measured);
         end += sent;
-        for request in &requests[end - measured..end] {
+        for request in &requests[end - sent..end] {
             assert_eq!(*request, expected.next_request(0).data, "scan ordinal {k}");
         }
     }

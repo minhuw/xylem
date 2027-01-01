@@ -726,11 +726,12 @@ pub struct WorkerThread {
     /// during the measurement window
     #[serde(default)]
     pub max_pending_depth: usize,
-    /// The client NIC's receive drops over the measurement window, for a
-    /// thread that reads them (DPDK's queue 0 thread, every AF_XDP thread);
-    /// omitted for the others
+    /// Client NIC receive drops for DPDK's queue 0 thread and each AF_XDP thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nic_rx_drops: Option<NicRxDropsWindow>,
+    /// Interval for `nic_rx_drops` and `ntcp_counters.dpdk_port_tx_packets` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nic_counter_interval: Option<String>,
     /// Time this thread ran on a CPU over its measurement window, in ns
     /// (`/proc/thread-self/schedstat` field 1); Linux only
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -757,15 +758,25 @@ impl WorkerThread {
             write_blocked_sends: 0,
             max_pending_depth: 0,
             nic_rx_drops: None,
+            nic_counter_interval: None,
             window_run_ns: None,
             window_wait_ns: None,
         }
     }
+
+    pub fn set_nic_interval(&mut self, continuous_load: bool) {
+        let tx = self.ntcp_counters.as_ref().and_then(|c| c.dpdk_port_tx_packets);
+        let interval = if continuous_load {
+            "after setup/preload through drain, including any timed warmup"
+        } else {
+            "after any timed warmup through drain"
+        };
+        self.nic_counter_interval =
+            (self.nic_rx_drops.is_some() || tx.is_some()).then(|| interval.into());
+    }
 }
 
-/// The client NIC's receive drops over one worker thread's measurement
-/// window: how far each counter rose, which a run that passed their check
-/// leaves at 0
+/// Increases in the client NIC's receive drop counters, zero on a passing run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NicRxDropsWindow {
     /// What the counters count over ("DPDK port 0", "AF_XDP ifindex 3
@@ -2163,10 +2174,16 @@ mod ntcp_window_tests {
         };
         let mut worker = WorkerThread::new(3, xylem_core::threading::MemoryPolicy::none());
         worker.ntcp_counters = Some(NtcpWindow::from((start(), end)));
+        worker.set_nic_interval(true);
         let report = worker.ntcp_counters.as_ref().unwrap();
         assert!(report.fast_path_supported_start && report.fast_path_supported_end);
         assert!(report.fast_path_active_start && !report.fast_path_active_end);
-        let json = &serde_json::to_value(&worker).unwrap()["ntcp_counters"];
+        let json = serde_json::to_value(&worker).unwrap();
+        assert_eq!(
+            json["nic_counter_interval"],
+            "after setup/preload through drain, including any timed warmup"
+        );
+        let json = &json["ntcp_counters"];
         assert_eq!(json["active_flows_start"], 3);
         assert_eq!(json["active_flows_end"], 0);
         assert_eq!(json["sync_pending_flows_start"], 2);
@@ -2377,6 +2394,7 @@ mod nic_rx_drops_tests {
             };
             NicRxDropsWindow::from(&window)
         });
+        thread.set_nic_interval(false);
         let json = serde_json::to_value(&thread).unwrap();
         let back: WorkerThread = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(back, thread);
@@ -2385,8 +2403,10 @@ mod nic_rx_drops_tests {
 
     #[test]
     fn a_measured_rx_missed_has_its_count_and_no_reason() {
+        let json = thread_json(Some(NicCount::Measured(0)));
+        assert_eq!(json["nic_counter_interval"], "after any timed warmup through drain");
         assert_eq!(
-            thread_json(Some(NicCount::Measured(0)))["nic_rx_drops"],
+            json["nic_rx_drops"],
             serde_json::json!({ "scope": "DPDK port 0", "rx_missed": 0, "rx_nombuf": 0 })
         );
     }
@@ -2408,7 +2428,9 @@ mod nic_rx_drops_tests {
 
     #[test]
     fn a_thread_that_reads_no_nic_drops_omits_them() {
-        assert!(thread_json(None).get("nic_rx_drops").is_none());
+        let json = thread_json(None);
+        assert!(json.get("nic_rx_drops").is_none());
+        assert!(json.get("nic_counter_interval").is_none());
     }
 }
 

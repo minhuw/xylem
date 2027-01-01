@@ -613,6 +613,11 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
     }
 
     let duration = config.experiment.duration;
+    // All workers must cross the warmup boundary the same way.
+    let continuous = config.traffic_groups.iter().zip(&config.protocol_configs).all(|(g, p)| {
+        !matches!(g.traffic_policy, PolicyConfig::ClosedLoop)
+            && !matches!(p, config::ProtocolConfig::Stream(s) if s.bytes.is_some())
+    });
 
     // Extract thread assignment from traffic groups
     let thread_assignment =
@@ -1013,7 +1018,8 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
         let scan = reports.as_ref().map(|tx| {
             (tx, groups, &global_sampling_policy, cap, &config_for_worker.protocol_configs[0])
         });
-        let start = (start, prepared, worker_thread, expects_reply, track_backlog, scan);
+        let start =
+            (start, prepared, worker_thread, expects_reply, track_backlog, continuous, scan);
 
         // Helper function to wire the request dumper, request timeouts, error
         // handling, reconnect limits, busy polling and the setup timeout into
@@ -1037,6 +1043,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 Option<PreloadTicket>,
                 output::WorkerThread,
                 Vec<bool>,
+                bool,
                 bool,
                 Option<ScanWorker>,
             ),
@@ -1066,10 +1073,12 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
             worker.set_measurement_hook(measurement_hook);
             worker.set_unbounded_duration(experiment.duration.is_none());
 
-            let (mut ticket, prepared, mut thread, expects_reply, track_backlog, scan) = start;
+            let (mut ticket, prepared, mut thread, expects_reply, backlog, continuous, scan) =
+                start;
+            worker.set_continuous_load(continuous);
             worker.set_warmup_preparation(prepared);
             worker.scanning = scan.is_some();
-            if track_backlog {
+            if backlog {
                 worker.enable_backlog_sampling(worker.stats().bucket_duration());
             }
             let abort = ticket.run_abort();
@@ -1115,6 +1124,7 @@ fn run_experiment(profile: PathBuf, set: Vec<String>) -> anyhow::Result<Verdict>
                 thread.write_blocked_sends = worker.write_blocked_sends();
                 thread.max_pending_depth = worker.max_pending_depth();
                 thread.nic_rx_drops = worker.nic_rx_drops_window().map(Into::into);
+                thread.set_nic_interval(continuous);
                 thread.window_run_ns = worker.window_schedstat().map(|s| s.run_ns);
                 thread.window_wait_ns = worker.window_schedstat().map(|s| s.wait_ns);
                 let Some((reports, groups, global, _, protocol_config)) = scan else {
@@ -2548,9 +2558,10 @@ mod tests {
         let loads = scan["loads"].as_array().unwrap();
         assert_eq!(loads.len(), rows.len());
         let counts = scan["rate_counts"].as_array().unwrap();
-        assert!(counts.iter().all(|c| c["over"] == 0));
-        let invalid: u64 = counts.iter().map(|c| c["invalid"].as_u64().unwrap()).sum();
-        assert_eq!(invalid, rows.len() as u64);
+        let capped = rows.iter().filter(|row| row.2 == Probe::Capped).count();
+        let total = |name: &str| counts.iter().map(|c| c[name].as_u64().unwrap()).sum::<u64>();
+        assert_eq!(total("over"), capped as u64);
+        assert_eq!(total("invalid"), (rows.len() - capped) as u64);
         if let Some((_, reason, verdict)) = budget {
             assert_eq!(scan["ended"], reason);
             assert_eq!(status, verdict);
@@ -2578,9 +2589,10 @@ mod tests {
             let row = &loads[i];
             assert_eq!(row["role"], "search");
             assert_eq!(row["rate"], rate);
-            assert_eq!(row["outcome"], "invalid");
+            let capped = probe == Probe::Capped;
+            assert_eq!(row["outcome"], if capped { "over" } else { "invalid" });
             assert_eq!(row["duration_secs"], seconds as f64);
-            assert_eq!(row["cap_blocked_sends"], u64::from(probe == Probe::Capped));
+            assert_eq!(row["cap_blocked_sends"], u64::from(capped));
             let last = row["decisions"].as_array().unwrap().last().unwrap();
             assert_eq!(
                 last["at_secs"],
@@ -2594,17 +2606,17 @@ mod tests {
             assert_eq!(load["experiment"]["duration_secs"], seconds as f64);
             assert_eq!(load["experiment"]["measured_duration_secs"], seconds as f64);
             assert_eq!(load["traffic_groups"][0]["policy"], format!("fixed-rate({rate})"));
-            assert_eq!(load["outcome"]["name"], "invalid");
-            let reason = if probe == Probe::Short {
-                "window too short"
-            } else {
-                "backlog not measured"
+            assert_eq!(load["outcome"]["name"], row["outcome"]);
+            let reason = match probe {
+                Probe::Short => "window too short",
+                Probe::Capped => "cap-blocked sends",
+                _ => "backlog not measured",
             };
             assert_eq!(load["outcome"]["reason"], reason);
             let requests = &load["global"]["requests"];
             let worker = &load["worker_threads"][0];
             assert_eq!(requests["timed_out"], u64::from(probe == Probe::TimedOut));
-            assert_eq!(worker["cap_blocked_sends"], u64::from(probe == Probe::Capped));
+            assert_eq!(worker["cap_blocked_sends"], u64::from(capped));
         }
         assert!(jobs.try_recv().is_err());
     }
@@ -2864,13 +2876,9 @@ mod tests {
             let growth = &load["outcome"]["backlog_growth"][0];
             assert_eq!(growth["low"].as_f64().unwrap() > 0.001, over);
             assert_eq!(load["verdict"], "pass");
-            // At 10k and 5k, even the first median exceeds 2% of the 15s probe.
-            // Live growth still rules these rates out.
-            if i < 2 {
-                assert_eq!(row["outcome"], "invalid");
-                assert_eq!(load["outcome"]["reason"], "window too short");
-            } else {
-                assert_eq!(row["outcome"], if over { "over" } else { "good" });
+            assert_eq!(row["outcome"], if over { "over" } else { "good" });
+            if over {
+                assert_eq!(load["outcome"]["reason"], "backlog growth, lower end");
             }
             assert_eq!(load["outcome"]["name"], row["outcome"]);
             if let Some(next) = loads.get(i + 1) {
@@ -3012,7 +3020,7 @@ mod tests {
         let index = read(&file);
         let loads = &index["scan"]["loads"];
         for (i, expected_growth) in [(0, 1.0 / 76.0), (1, 1.0)] {
-            assert_eq!(loads[i]["outcome"], if i == 0 { "over" } else { "invalid" });
+            assert_eq!(loads[i]["outcome"], "over");
             let text = loads[i]["decisions"][0]["text"].as_str().unwrap();
             assert!(text.starts_with("Backlog growth above limit."), "{text}");
             assert!(
@@ -3021,12 +3029,7 @@ mod tests {
             );
             let load = read(&dir.path().join(loads[i]["file"].as_str().unwrap()));
             assert_eq!(load["experiment"]["warmup_secs"], 5.0);
-            let reason = if i == 0 {
-                "backlog growth, lower end"
-            } else {
-                "backlog not measured"
-            };
-            assert_eq!(load["outcome"]["reason"], reason);
+            assert_eq!(load["outcome"]["reason"], "backlog growth, lower end");
             let g = load["outcome"]["backlog_growth"][0]["growth"].as_f64().unwrap();
             let measured = load["experiment"]["measured_duration_secs"].as_f64().unwrap();
             assert!((g - expected_growth * measured / 28.0).abs() < 1e-12, "load {i}: {g}");
