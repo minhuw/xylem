@@ -198,25 +198,30 @@ impl PreloadBarrier {
 pub struct NicRxDropsWindow {
     /// What the counters count over (`"DPDK port 0"`)
     pub scope: String,
-    /// How far `rx_missed` rose in the window, or why the NIC does not
-    /// measure it
+    /// How far `rx_missed` rose in the window, or why it is not measured
     pub rx_missed: NicCount,
+    /// The sysfs file `rx_missed` was read from, if one was used
+    pub rx_missed_source: Option<String>,
     /// How far `rx_nombuf` rose in the window
     pub rx_nombuf: u64,
 }
 
-/// What the NIC receive drops read at the window's start and at its end
-/// (see [`ConnectionGroup::nic_rx_drops`]) say of the window: `Ok(None)`
-/// for a group whose NIC counts none, `Ok(Some(window))` if they did not
-/// rise, and the run's error if they rose or cannot show that they did not
+/// The window's receive drops, from the NIC readings at its start and end
+/// (see [`ConnectionGroup::nic_rx_drops`])
 ///
-/// A failed read fails, and so do counters that went down, which a read
-/// that failed as zeros or a reset leaves. An `rx_missed` the NIC measures
-/// at neither edge leaves `rx_nombuf` to check; one it measures at only
-/// one edge fails.
+/// - `Ok(None)` if the group's NIC counts none.
+/// - An error if the whole reading is missing at an edge, a counter went
+///   down (a reset, or a read that failed as zeros), or `rx_nombuf` rose.
+/// - An `rx_missed` that rose is an error in a standalone run. A scan
+///   reports the count with its load and continues.
+/// - An `rx_missed` unmeasured at both edges is reported with its reason. So
+///   is one read from the optional sysfs file at only one edge.
+/// - A device `rx_missed` measured at only one edge is an error, as are two
+///   counts from different sources.
 fn nic_rx_drops_verdict(
     start: Option<(String, Option<NicRxDrops>)>,
     end: Option<(String, Option<NicRxDrops>)>,
+    scanning: bool,
 ) -> std::result::Result<Option<NicRxDropsWindow>, String> {
     let unknown = "so the run cannot show that the instrument lost no received frames";
     let (scope, start, end) = match (start, end) {
@@ -243,10 +248,27 @@ fn nic_rx_drops_verdict(
             ));
         }
     };
-    // The window's rx_missed counts, or why the NIC measures neither
-    let missed = match (start.rx_missed, end.rx_missed) {
-        (NicCount::Measured(start), NicCount::Measured(end)) => Ok((start, end)),
-        (NicCount::Unmeasured(reason), NicCount::Unmeasured(_)) => Err(reason),
+    let (start_source, end_source) = (start.rx_missed_source, end.rx_missed_source);
+    // The rx_missed counts and their source, or why they are unmeasured
+    let (missed, rx_missed_source) = match (start.rx_missed, end.rx_missed) {
+        (NicCount::Measured(start), NicCount::Measured(end)) => {
+            if start_source != end_source {
+                return Err(format!(
+                    "the client NIC's rx_missed on {scope} was read from {} at the start of the \
+                     NIC counter interval and from {} at its end, {unknown}",
+                    start_source.as_deref().unwrap_or("the device"),
+                    end_source.as_deref().unwrap_or("the device")
+                ));
+            }
+            (Ok((start, end)), start_source)
+        }
+        (NicCount::Unmeasured(reason), NicCount::Unmeasured(_)) => (Err(reason), None),
+        (NicCount::Unmeasured(reason), NicCount::Measured(_))
+        | (NicCount::Measured(_), NicCount::Unmeasured(reason))
+            if start_source.is_some() || end_source.is_some() =>
+        {
+            (Err(reason), None)
+        }
         (NicCount::Unmeasured(reason), NicCount::Measured(_))
         | (NicCount::Measured(_), NicCount::Unmeasured(reason)) => {
             return Err(format!(
@@ -267,25 +289,28 @@ fn nic_rx_drops_verdict(
             start.rx_nombuf, end.rx_nombuf
         ));
     }
-    let nombuf = end.rx_nombuf - start.rx_nombuf;
+    let rx_nombuf = end.rx_nombuf - start.rx_nombuf;
     let rx_missed = match missed {
         Ok((start, end)) => NicCount::Measured(end - start),
         Err(reason) => NicCount::Unmeasured(reason),
     };
     match rx_missed {
-        NicCount::Measured(0) | NicCount::Unmeasured(_) if nombuf == 0 => {
-            Ok(Some(NicRxDropsWindow { scope, rx_missed, rx_nombuf: nombuf }))
-        }
-        NicCount::Measured(missed) => Err(format!(
+        NicCount::Measured(missed) if rx_nombuf > 0 || (missed > 0 && !scanning) => Err(format!(
             "client NIC dropped {missed} received frames (rx_missed) and found no receive buffer \
-             {nombuf} times (rx_nombuf) during the NIC counter interval on {scope}: the \
+             {rx_nombuf} times (rx_nombuf) during the NIC counter interval on {scope}: the \
              instrument, not the server, lost them"
         )),
-        NicCount::Unmeasured(_) => Err(format!(
-            "client NIC found no receive buffer {nombuf} times (rx_nombuf) during the \
+        NicCount::Unmeasured(_) if rx_nombuf > 0 => Err(format!(
+            "client NIC found no receive buffer {rx_nombuf} times (rx_nombuf) during the \
              NIC counter interval on {scope}, whose rx_missed is not measured: the instrument, \
              not the server, lost frames"
         )),
+        rx_missed => Ok(Some(NicRxDropsWindow {
+            scope,
+            rx_missed,
+            rx_missed_source,
+            rx_nombuf,
+        })),
     }
 }
 
@@ -498,11 +523,10 @@ pub struct Worker<G: ConnectionGroup, P: Protocol, S: StatsRecorder = TupleStats
     /// Whether this thread warned that its NIC does not measure `rx_missed`
     /// (see [`Self::read_nic_rx_drops_start`])
     nic_rx_unmeasured_warned: bool,
-    /// The NIC's receive drops over the window, once its end read found
-    /// they did not rise
+    /// The NIC's receive drops over the window, from [`nic_rx_drops_verdict`]
     nic_rx_window: Option<NicRxDropsWindow>,
-    /// The run's error if the NIC's receive drops rose in the window, or
-    /// cannot show that they did not; returned once the connections closed
+    /// The error from [`nic_rx_drops_verdict`], returned once the
+    /// connections closed
     nic_rx_failure: Option<crate::Error>,
     /// How long after the last I/O polls do not wait, in nanoseconds; `None`
     /// (the default) lets every poll wait (see [`Self::set_busy_poll`])
@@ -1605,21 +1629,28 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
     /// Read the NIC's receive drops again with its TX counter, once the
     /// window's responses are drained and acknowledged, and fail the run if they rose in the
     /// window (see [`nic_rx_drops_verdict`]): the client lost frames the
-    /// server sent, whose retransmits would make the server look slow
+    /// server sent, whose retransmits would make the server look slow. A
+    /// scan reports an `rx_missed` that rose alone and continues.
     ///
     /// The run fails once the connections closed, as a completed run would
     /// close them, and whether or not validity checks are enabled.
     fn read_nic_rx_drops_end(&mut self) {
         let end = self.pool.nic_rx_drops();
-        match nic_rx_drops_verdict(self.nic_rx_start.take(), end) {
+        match nic_rx_drops_verdict(self.nic_rx_start.take(), end, self.scanning) {
             Ok(None) => {}
             Ok(Some(window)) => {
                 let scope = &window.scope;
                 match &window.rx_missed {
-                    NicCount::Measured(_) => tracing::info!(
+                    NicCount::Measured(0) => tracing::info!(
                         thread_id = self.thread_id,
                         "The client NIC lost no received frames on {scope} during the \
                          NIC counter interval (rx_missed and rx_nombuf unchanged)"
+                    ),
+                    NicCount::Measured(missed) => tracing::warn!(
+                        thread_id = self.thread_id,
+                        "The client NIC dropped {missed} received frames (rx_missed) on {scope} \
+                         during the NIC counter interval. The scan continues and reports the \
+                         count with this load"
                     ),
                     NicCount::Unmeasured(reason) => tracing::info!(
                         thread_id = self.thread_id,
@@ -10756,9 +10787,13 @@ mod tests {
         let sent = u64::from(!io.sent.is_empty());
         Some(NicRxDrops {
             rx_missed: NicCount::Measured(100 + 5 * sent),
+            rx_missed_source: None,
             rx_nombuf: 7 + 2 * sent,
         })
     }
+
+    /// The fakes' `rx_missed_source`
+    const SYSFS: &str = "/sys/class/infiniband/mlx5_0/ports/1/hw_counters/out_of_buffer";
 
     /// The NIC's reason for not measuring `rx_missed`, in the fakes
     const UNMEASURED: &str = "the mlx5 firmware refused the DevX q-counter";
@@ -10781,6 +10816,7 @@ mod tests {
                 io.nic_rx_drops = Some(("DPDK port 3".to_string(), |_| {
                     Some(NicRxDrops {
                         rx_missed: NicCount::Measured(0),
+                        rx_missed_source: None,
                         rx_nombuf: 0,
                     })
                 }));
@@ -10811,6 +10847,7 @@ mod tests {
         let window = NicRxDropsWindow {
             scope: "DPDK port 3".to_string(),
             rx_missed: NicCount::Measured(0),
+            rx_missed_source: None,
             rx_nombuf: 0,
         };
         assert_eq!(worker.nic_rx_drops_window(), Some(&window));
@@ -10845,6 +10882,35 @@ mod tests {
         };
         assert_eq!((first.sent, last.responses), (0, 0));
         assert!(io.closed, "the run failed before it closed its connections");
+    }
+
+    #[test]
+    fn a_scan_continues_past_rx_missed_and_fails_on_rx_nombuf() {
+        let _clock = timing::test_clock::TestClock::start();
+        let factory = FakeFactory::default();
+        {
+            let mut io = factory.0.lock().unwrap();
+            io.echo = true;
+            io.nic_rx_drops = Some(("DPDK port 3".to_string(), |io| {
+                // Each load settles once, between its two reads
+                let loads = io.settled.len();
+                Some(NicRxDrops {
+                    rx_missed: NicCount::Measured([100, 105, 105, 105][loads]),
+                    rx_missed_source: Some(SYSFS.to_string()),
+                    rx_nombuf: [7, 7, 7, 8][loads],
+                })
+            }));
+        }
+        let mut worker = fake_worker(&factory, 1, Box::new(UniformPolicyScheduler::closed_loop()));
+        worker.config.duration = Duration::from_millis(5);
+        worker.scanning = true;
+        for missed in [5, 0] {
+            worker.run_at(timing::time_ns() + 5_000_000).unwrap();
+            let window = worker.nic_rx_drops_window().unwrap();
+            assert_eq!((&window.rx_missed, window.rx_nombuf), (&NicCount::Measured(missed), 0));
+            assert_eq!(window.rx_missed_source.as_deref(), Some(SYSFS));
+        }
+        assert!(worker.run_at(timing::time_ns() + 5_000_000).is_err());
     }
 
     #[test]
@@ -10901,6 +10967,7 @@ mod tests {
         let window = NicRxDropsWindow {
             scope: "DPDK port 3".to_string(),
             rx_missed: NicCount::Unmeasured(UNMEASURED.to_string()),
+            rx_missed_source: None,
             rx_nombuf: 0,
         };
         assert_eq!(worker.nic_rx_drops_window(), Some(&window));
@@ -10950,18 +11017,19 @@ mod tests {
     fn nic_rx_drops_that_went_down_or_were_read_at_one_edge_fail() {
         let scope = || "AF_XDP ifindex 4 queue 1".to_string();
         let drops = |rx_missed, rx_nombuf| {
-            let rx_missed = NicCount::Measured(rx_missed);
-            Some((scope(), Some(NicRxDrops { rx_missed, rx_nombuf })))
+            let (rx_missed, rx_missed_source) = (NicCount::Measured(rx_missed), None);
+            Some((scope(), Some(NicRxDrops { rx_missed, rx_missed_source, rx_nombuf })))
         };
-        assert_eq!(nic_rx_drops_verdict(None, None), Ok(None));
+        assert_eq!(nic_rx_drops_verdict(None, None, false), Ok(None));
         let window = NicRxDropsWindow {
             scope: scope(),
             rx_missed: NicCount::Measured(0),
+            rx_missed_source: None,
             rx_nombuf: 0,
         };
-        assert_eq!(nic_rx_drops_verdict(drops(3, 1), drops(3, 1)), Ok(Some(window)));
+        assert_eq!(nic_rx_drops_verdict(drops(3, 1), drops(3, 1), false), Ok(Some(window)));
         // Each counter alone
-        let missed = nic_rx_drops_verdict(drops(3, 1), drops(4, 1)).unwrap_err();
+        let missed = nic_rx_drops_verdict(drops(3, 1), drops(4, 1), false).unwrap_err();
         assert!(
             missed.starts_with(
                 "client NIC dropped 1 received frames (rx_missed) and found \
@@ -10970,26 +11038,26 @@ mod tests {
             "{missed}"
         );
         assert!(missed.contains("on AF_XDP ifindex 4 queue 1: "), "{missed}");
-        let nombuf = nic_rx_drops_verdict(drops(3, 1), drops(3, 2)).unwrap_err();
+        let nombuf = nic_rx_drops_verdict(drops(3, 1), drops(3, 2), false).unwrap_err();
         assert!(nombuf.contains("0 received frames (rx_missed)"), "{nombuf}");
         assert!(nombuf.contains("no receive buffer 1 times (rx_nombuf)"), "{nombuf}");
         // A read that failed as zeros
         assert_eq!(
-            nic_rx_drops_verdict(drops(3, 1), drops(0, 0)),
+            nic_rx_drops_verdict(drops(3, 1), drops(0, 0), false),
             Err("the client NIC's receive drop counters on AF_XDP ifindex 4 queue 1 went down \
                  during the NIC counter interval (rx_missed 3 to 0, rx_nombuf 1 to 0): a read \
                  failed or they were reset, so the run cannot show that the instrument lost no \
                  received frames"
                 .to_string())
         );
-        assert!(nic_rx_drops_verdict(drops(3, 1), drops(5, 0))
+        assert!(nic_rx_drops_verdict(drops(3, 1), drops(5, 0), false)
             .unwrap_err()
             .contains("went down"));
         for (start, end) in [(drops(3, 1), None), (None, drops(3, 1))] {
-            let error = nic_rx_drops_verdict(start, end).unwrap_err();
+            let error = nic_rx_drops_verdict(start, end, false).unwrap_err();
             assert!(error.contains("were read at only one edge"), "{error}");
         }
-        let unread = nic_rx_drops_verdict(Some((scope(), None)), drops(3, 1)).unwrap_err();
+        let unread = nic_rx_drops_verdict(Some((scope(), None)), drops(3, 1), false).unwrap_err();
         assert!(unread.contains("interval's start, so"), "{unread}");
     }
 
@@ -10998,33 +11066,38 @@ mod tests {
         let scope = || "DPDK port 0".to_string();
         let reason = |edge: &str| format!("the q-counter was refused ({edge})");
         let unmeasured = |edge, rx_nombuf| {
-            let rx_missed = NicCount::Unmeasured(reason(edge));
-            Some((scope(), Some(NicRxDrops { rx_missed, rx_nombuf })))
+            let (rx_missed, rx_missed_source) = (NicCount::Unmeasured(reason(edge)), None);
+            Some((scope(), Some(NicRxDrops { rx_missed, rx_missed_source, rx_nombuf })))
         };
-        let measured = |rx_missed, rx_nombuf| {
-            let rx_missed = NicCount::Measured(rx_missed);
-            Some((scope(), Some(NicRxDrops { rx_missed, rx_nombuf })))
+        let measured = |source: Option<&str>| {
+            let drops = NicRxDrops {
+                rx_missed: NicCount::Measured(3),
+                rx_missed_source: source.map(str::to_string),
+                rx_nombuf: 1,
+            };
+            Some((scope(), Some(drops)))
         };
         // Passes on rx_nombuf, keeping the start's reason
         let window = NicRxDropsWindow {
             scope: scope(),
             rx_missed: NicCount::Unmeasured(reason("start")),
+            rx_missed_source: None,
             rx_nombuf: 0,
         };
         assert_eq!(
-            nic_rx_drops_verdict(unmeasured("start", 1), unmeasured("end", 1)),
+            nic_rx_drops_verdict(unmeasured("start", 1), unmeasured("end", 1), false),
             Ok(Some(window))
         );
         // rx_nombuf still fails as it rose or went down
         assert_eq!(
-            nic_rx_drops_verdict(unmeasured("start", 1), unmeasured("end", 4)),
+            nic_rx_drops_verdict(unmeasured("start", 1), unmeasured("end", 4), false),
             Err("client NIC found no receive buffer 3 times (rx_nombuf) during the NIC counter \
                  interval on DPDK port 0, whose rx_missed is not measured: the instrument, not \
                  the server, lost frames"
                 .to_string())
         );
         assert_eq!(
-            nic_rx_drops_verdict(unmeasured("start", 1), unmeasured("end", 0)),
+            nic_rx_drops_verdict(unmeasured("start", 1), unmeasured("end", 0), false),
             Err("the client NIC's receive drop counters on DPDK port 0 went down during the \
                  NIC counter interval (rx_missed not measured, rx_nombuf 1 to 0): a read failed \
                  or they were reset, so the run cannot show that the instrument lost no \
@@ -11033,11 +11106,11 @@ mod tests {
         );
         // Measured at one edge alone fails, whichever it is
         for (start, end, edge) in [
-            (measured(3, 1), unmeasured("end", 1), "end"),
-            (unmeasured("start", 1), measured(3, 1), "start"),
+            (measured(None), unmeasured("end", 1), "end"),
+            (unmeasured("start", 1), measured(None), "start"),
         ] {
             assert_eq!(
-                nic_rx_drops_verdict(start, end),
+                nic_rx_drops_verdict(start, end, false),
                 Err(format!(
                     "the client NIC's rx_missed on DPDK port 0 was measured at only one edge \
                      of the NIC counter interval (the other: {}), so the run cannot show that \
@@ -11046,8 +11119,19 @@ mod tests {
                 ))
             );
         }
+        // The optional sysfs file may be missing at either edge
+        for (start, end, edge) in [
+            (measured(Some(SYSFS)), unmeasured("end", 1), "end"),
+            (unmeasured("start", 1), measured(Some(SYSFS)), "start"),
+        ] {
+            let window = nic_rx_drops_verdict(start, end, false).unwrap().unwrap();
+            assert_eq!(window.rx_missed, NicCount::Unmeasured(reason(edge)));
+            assert_eq!(window.rx_missed_source, None);
+        }
+        // Counts from different sources cannot be subtracted
+        assert!(nic_rx_drops_verdict(measured(Some(SYSFS)), measured(None), false).is_err());
         // An unmeasured rx_missed does not excuse a failed read
-        let unread = nic_rx_drops_verdict(unmeasured("start", 1), Some((scope(), None)));
+        let unread = nic_rx_drops_verdict(unmeasured("start", 1), Some((scope(), None)), false);
         assert!(unread.unwrap_err().contains("interval's end, so"));
     }
 

@@ -440,9 +440,13 @@ pub enum NicCount {
 pub struct NicRxDrops {
     /// Received frames the device dropped for want of a posted receive
     /// buffer (DPDK `imissed`, an AF_XDP socket's `rx_dropped` plus
-    /// `rx_ring_full`), unmeasured where the device cannot count them per
-    /// port (mlx5 firmware that refuses the q-counter)
+    /// `rx_ring_full`), unmeasured where neither the driver nor sysfs
+    /// counts them
     pub rx_missed: NicCount,
+    /// The sysfs `out_of_buffer` file that gave `rx_missed` because the DPDK
+    /// mlx5 driver lacks its q-counter. It counts the port's RX queue drops,
+    /// not physical discards. `None` for any other count or none.
+    pub rx_missed_source: Option<String>,
     /// Times the driver found no receive buffer to post (DPDK
     /// `rx_nombuf`, an AF_XDP socket's `rx_fill_ring_empty_descs`)
     pub rx_nombuf: u64,

@@ -132,21 +132,37 @@ int xylem_mlx5_netdev_tx_packets(unsigned int ifindex, const char *device, uint6
 }
 
 #ifdef XYLEM_DPDK
+// Reads the info and name of an mlx5 PCI port and refuses representors.
+// `name` holds RTE_ETH_NAME_MAX_LEN bytes.
+static int mlx5_port(uint16_t port, struct rte_eth_dev_info *info, char *name)
+{
+    int rc = rte_eth_dev_info_get(port, info);
+    if (rc != 0)
+        return rc;
+    if (!info->driver_name || strcmp(info->driver_name, "mlx5_pci") != 0 ||
+        !info->dev_flags || (*info->dev_flags & RTE_ETH_DEV_REPRESENTOR))
+        return -EOPNOTSUPP;
+    return rte_eth_dev_get_name_by_port(port, name);
+}
+
+// The name of a live mlx5 PCI port, which is its PCI address.
+int xylem_mlx5_port_name(uint16_t port, char *name, size_t size)
+{
+    struct rte_eth_dev_info info;
+    return size < RTE_ETH_NAME_MAX_LEN ? -EINVAL : mlx5_port(port, &info, name);
+}
+
 // Called only by queue zero of a live port. The PMD reports the netdev's
 // ifindex; verify the kernel driver and PCI identity before reading it.
 int xylem_mlx5_tx_packets(uint16_t port, uint64_t *packets)
 {
     struct rte_eth_dev_info info;
-    int rc = rte_eth_dev_info_get(port, &info);
-    if (rc != 0)
-        return rc;
-    if (!info.driver_name || strcmp(info.driver_name, "mlx5_pci") != 0 ||
-        !info.if_index || !info.dev_flags || (*info.dev_flags & RTE_ETH_DEV_REPRESENTOR))
-        return -EOPNOTSUPP;
     char device[RTE_ETH_NAME_MAX_LEN];
-    rc = rte_eth_dev_get_name_by_port(port, device);
+    int rc = mlx5_port(port, &info, device);
     if (rc != 0)
         return rc;
+    if (!info.if_index)
+        return -EOPNOTSUPP;
     return xylem_mlx5_netdev_tx_packets(info.if_index, device, packets);
 }
 #endif

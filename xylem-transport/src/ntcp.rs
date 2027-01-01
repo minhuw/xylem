@@ -230,6 +230,7 @@ impl From<DeviceCounters> for NicRxDrops {
                 Measurement::Measured(count) => NicCount::Measured(count),
                 Measurement::Unmeasured(reason) => NicCount::Unmeasured(reason.into_owned()),
             },
+            rx_missed_source: None,
             rx_nombuf: counters.rx_nombuf,
         }
     }
@@ -5840,6 +5841,7 @@ mod tests {
         let scope = "AF_XDP ifindex 3 queue 1".to_string();
         let drops = NicRxDrops {
             rx_missed: NicCount::Measured(4),
+            rx_missed_source: None,
             rx_nombuf: 2,
         };
         assert_eq!(group.nic_rx_drops(), Some((scope.clone(), Some(drops))));

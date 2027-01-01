@@ -759,6 +759,7 @@ mod tests {
                 drops.unwrap(),
                 NicRxDrops {
                     rx_missed: crate::NicCount::Measured(missed),
+                    rx_missed_source: None,
                     rx_nombuf: 2
                 }
             );

@@ -42,17 +42,19 @@
 //!
 //! Queue zero alone also reads the port's receive drops (rte_eth_stats
 //! `imissed` and `rx_nombuf`) at the window's edges, through ntcp, which
-//! serializes them with the other queues' reads.
+//! serializes them with the other queues' reads. Where the mlx5 PMD
+//! lacks the q-counter behind `imissed`, the same read takes the kernel's
+//! `out_of_buffer` from sysfs.
 
 use super::{
     check_port_segmentation, check_queue_segmentation, stack_config, NtcpBackend,
     NtcpConnectionGroup, NIC_RX_TIMESTAMP_RANGES, NIC_TX_TIMESTAMP_SPARE, UNITS_PER_SECOND,
 };
-use crate::{Error, NicRxDrops, Result, TransportFactory};
+use crate::{Error, NicCount, NicRxDrops, Result, TransportFactory};
 use ntcp_io::{ClockDescriptor, DeviceCounters, PacketIo};
 use ntcp_io_dpdk::{Eal, Flow, HostedQueue, Port, PortConfig, QueueHandle};
 use ntcp_native::{EthernetNextHop, Link, NetworkConfig, SharedNeighborLimits, SharedNeighbors};
-use std::ffi::{c_char, CString};
+use std::ffi::{c_char, CStr, CString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::RawFd;
@@ -92,6 +94,7 @@ struct PortFacts {
 
 unsafe extern "C" {
     fn xylem_mlx5_tx_packets(port: u16, packets: *mut u64) -> libc::c_int;
+    fn xylem_mlx5_port_name(port: u16, name: *mut c_char, size: usize) -> libc::c_int;
     fn xylem_dpdk_port_facts(devargs: *const c_char, facts: *mut PortFacts) -> libc::c_int;
     fn xylem_dpdk_rx_scatter(port: u16, queues: u16) -> libc::c_int;
     fn xylem_dpdk_rx_desc(port: u16, queue: u16, rx_desc: *mut u16) -> libc::c_int;
@@ -396,15 +399,73 @@ fn vport_tx_sample(
     })
 }
 
+/// The name of a live mlx5 PCI port, which is its PCI address
+fn mlx5_port_name(port: u16) -> io::Result<String> {
+    // RTE_ETH_NAME_MAX_LEN
+    let mut name = [0u8; 64];
+    // SAFETY: name is writable for the length given
+    match unsafe { xylem_mlx5_port_name(port, name.as_mut_ptr().cast(), name.len()) } {
+        0 => {
+            let name = CStr::from_bytes_until_nul(&name).expect("ethdev names end in NUL");
+            Ok(name.to_string_lossy().into_owned())
+        }
+        rc => {
+            let e = io::Error::from_raw_os_error(-rc);
+            Err(io::Error::new(e.kind(), format!("name of DPDK port {port}: {e}")))
+        }
+    }
+}
+
+/// The kernel's `out_of_buffer` of the one RDMA device at `pci`, and its
+/// file, from sysfs under `root` (`/sys`)
+fn sysfs_out_of_buffer(root: &Path, pci: &str) -> io::Result<(u64, String)> {
+    let dir = root.join("bus/pci/devices").join(pci).join("infiniband");
+    let devices = std::fs::read_dir(&dir)
+        .and_then(|devices| devices.collect::<io::Result<Vec<_>>>())
+        .map_err(|e| io::Error::new(e.kind(), format!("read {}: {e}", dir.display())))?;
+    let [device] = devices.as_slice() else {
+        let (dir, count) = (dir.display(), devices.len());
+        return Err(io::Error::other(format!("{dir} has {count} RDMA devices, not one")));
+    };
+    let path = device.path().join("ports/1/hw_counters/out_of_buffer");
+    let source = path.display().to_string();
+    let count = std::fs::read_to_string(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("read {source}: {e}")))?;
+    let count = count
+        .trim()
+        .parse::<u64>()
+        .map_err(|e| io::Error::other(format!("parse {source}: {e}")))?;
+    Ok((count, source))
+}
+
 /// The port's receive drops, read by its queue 0 member alone, as
 /// [`vport_tx_sample`] reads its TX packets: every queue reads the same
 /// port totals, and mlx5 serves `imissed` with a system call
+///
+/// `fallback` gives the count and its file when the PMD does not measure
+/// `imissed`, which ntcp reports only for mlx5 without a q-counter.
 fn port_rx_drops_sample(
     queue: u16,
     port: u16,
     read: impl FnOnce() -> io::Result<DeviceCounters>,
+    fallback: impl FnOnce() -> io::Result<(u64, String)>,
 ) -> Option<(String, io::Result<NicRxDrops>)> {
-    (queue == 0).then(|| (format!("DPDK port {port}"), read().map(NicRxDrops::from)))
+    (queue == 0).then(|| {
+        let sample = read().map(|counters| {
+            let mut drops = NicRxDrops::from(counters);
+            if let NicCount::Unmeasured(reason) = &mut drops.rx_missed {
+                match fallback() {
+                    Ok((count, source)) => {
+                        drops.rx_missed = NicCount::Measured(count);
+                        drops.rx_missed_source = Some(source);
+                    }
+                    Err(e) => reason.push_str(&format!(", and sysfs gave no count ({e})")),
+                }
+            }
+            drops
+        });
+        (format!("DPDK port {port}"), sample)
+    })
 }
 
 impl NtcpBackend for HostedQueue {
@@ -431,7 +492,13 @@ impl NtcpBackend for HostedQueue {
     fn nic_rx_drops(&self) -> Option<(String, io::Result<NicRxDrops>)> {
         // ntcp serializes the port's rte_eth_stats_get with the other
         // queues' reads, which close_all makes
-        port_rx_drops_sample(self.queue(), self.port_id(), || self.device_counters())
+        let port = self.port_id();
+        port_rx_drops_sample(
+            self.queue(),
+            port,
+            || self.device_counters(),
+            || sysfs_out_of_buffer(Path::new("/sys"), &mlx5_port_name(port)?),
+        )
     }
 
     fn endpoint(&self) -> Option<String> {
@@ -999,44 +1066,75 @@ mod tests {
 
     #[test]
     fn only_queue_zero_reads_the_port_s_receive_drops() {
-        assert!(port_rx_drops_sample(1, 7, || panic!("queue 1 queried the port")).is_none());
-        let (scope, drops) = port_rx_drops_sample(0, 7, || {
+        fn no_fallback() -> io::Result<(u64, String)> {
+            panic!("read sysfs")
+        }
+        let unowned = || panic!("queue 1 queried the port");
+        assert!(port_rx_drops_sample(1, 7, unowned, no_fallback).is_none());
+        let measured = || {
             Ok(DeviceCounters {
                 rx_nombuf: 2,
                 rx_missed: ntcp_io::Measurement::Measured(1 << 40),
                 tx_nombuf: 9,
             })
-        })
-        .unwrap();
+        };
+        let (scope, drops) = port_rx_drops_sample(0, 7, measured, no_fallback).unwrap();
         assert_eq!(scope, "DPDK port 7");
         assert_eq!(
             drops.unwrap(),
             NicRxDrops {
-                rx_missed: crate::NicCount::Measured(1 << 40),
-                rx_nombuf: 2
-            }
-        );
-        // An unmeasured imissed stays unmeasured, with ntcp's reason
-        let reason = "mlx5 PMD has no DevX q-counter on 0000:03:00.0";
-        let (_, drops) = port_rx_drops_sample(0, 7, || {
-            Ok(DeviceCounters {
-                rx_nombuf: 2,
-                rx_missed: ntcp_io::Measurement::Unmeasured(reason.into()),
-                tx_nombuf: 9,
-            })
-        })
-        .unwrap();
-        assert_eq!(
-            drops.unwrap(),
-            NicRxDrops {
-                rx_missed: crate::NicCount::Unmeasured(reason.to_string()),
+                rx_missed: NicCount::Measured(1 << 40),
+                rx_missed_source: None,
                 rx_nombuf: 2
             }
         );
         // A failed read stays an error, never zeros
-        let (_, drops) =
-            port_rx_drops_sample(0, 7, || Err(io::Error::from_raw_os_error(libc::ENODEV))).unwrap();
+        let failed = || Err(io::Error::from_raw_os_error(libc::ENODEV));
+        let (_, drops) = port_rx_drops_sample(0, 7, failed, no_fallback).unwrap();
         assert_eq!(drops.unwrap_err().raw_os_error(), Some(libc::ENODEV));
+    }
+
+    #[test]
+    fn an_unmeasured_imissed_is_read_from_sysfs_or_keeps_both_reasons() {
+        let root = tempfile::tempdir().unwrap();
+        let pci = "0000:03:00.0";
+        let dir = root.path().join("bus/pci/devices").join(pci);
+        let dir = dir.join("infiniband/mlx5_0/ports/1/hw_counters");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("out_of_buffer");
+        let reason = "mlx5 PMD has no DevX q-counter";
+        let sample = || {
+            let unmeasured = || {
+                Ok(DeviceCounters {
+                    rx_nombuf: 2,
+                    rx_missed: ntcp_io::Measurement::Unmeasured(reason.into()),
+                    tx_nombuf: 9,
+                })
+            };
+            let sysfs = || sysfs_out_of_buffer(root.path(), pci);
+            port_rx_drops_sample(0, 7, unmeasured, sysfs).unwrap().1.unwrap()
+        };
+        // Missing, then malformed
+        for failure in ["read", "parse"] {
+            let drops = sample();
+            assert_eq!((drops.rx_missed_source, drops.rx_nombuf), (None, 2));
+            let NicCount::Unmeasured(text) = drops.rx_missed else {
+                panic!("measured without a count")
+            };
+            let failure =
+                format!("{reason}, and sysfs gave no count ({failure} {}", file.display());
+            assert!(text.starts_with(&failure), "{text}");
+            std::fs::write(&file, "x\n").unwrap();
+        }
+        std::fs::write(&file, "41\n").unwrap();
+        assert_eq!(
+            sample(),
+            NicRxDrops {
+                rx_missed: NicCount::Measured(41),
+                rx_missed_source: Some(file.display().to_string()),
+                rx_nombuf: 2
+            }
+        );
     }
 
     /// ntcp's RX scatter test (`shim.c:1529` at f51c6a52)
