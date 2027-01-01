@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <rte_eal.h>
+#include <rte_errno.h>
 #include <rte_ethdev.h>
 #include <rte_malloc.h>
 #include <rte_memory.h>
@@ -119,4 +120,37 @@ int xylem_dpdk_rx_desc(uint16_t port, uint16_t queue, uint16_t *rx_desc)
     if (rc == 0)
         *rx_desc = info.nb_desc;
     return rc;
+}
+
+// drive_gaps (throwaway diagnosis): without them, rte_eth_rx_burst calls nothing
+#ifndef RTE_ETHDEV_RXTX_CALLBACKS
+#error "drive_gaps needs a DPDK with RTE_ETHDEV_RXTX_CALLBACKS"
+#endif
+
+// Has rte_eth_rx_burst call `polled` at the end of every poll of a queue of a
+// started port, empty ones included. The port keeps the callback until it closes.
+int xylem_dpdk_on_rx_poll(uint16_t port, uint16_t queue, rte_rx_callback_fn polled)
+{
+    if (rte_eth_add_rx_callback(port, queue, polled, NULL) != NULL)
+        return 0;
+    return rte_errno != 0 ? -rte_errno : -EIO;
+}
+
+// The RX descriptors that the port's driver says a queue can have
+struct xylem_dpdk_rx_desc_lim {
+    uint16_t nb_min;
+    uint16_t nb_max;
+    uint16_t nb_align;
+};
+
+int xylem_dpdk_rx_desc_lim(uint16_t port, struct xylem_dpdk_rx_desc_lim *lim)
+{
+    struct rte_eth_dev_info info;
+    int rc = rte_eth_dev_info_get(port, &info);
+    if (rc != 0)
+        return rc;
+    lim->nb_min = info.rx_desc_lim.nb_min;
+    lim->nb_max = info.rx_desc_lim.nb_max;
+    lim->nb_align = info.rx_desc_lim.nb_align;
+    return 0;
 }

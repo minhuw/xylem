@@ -43,6 +43,7 @@
 //! ICMP: ntcp answers Echo Requests and sends ICMP errors itself, within
 //! Linux's rate limits; `close_all` warns if any of them was not sent.
 
+use crate::drive_gaps::hooks as drive_gaps;
 use crate::{
     ClockCalibrationReport, Closer, ConnectionGroup, ConnectionTransportInfo, Error, KernelClock,
     KernelTimestamp, NicCount, NicRxDrops, NtcpCounters, RecvOutcome, Result, SendProgress,
@@ -168,6 +169,9 @@ pub trait NtcpBackend: PacketIo {
     /// (`rx_nombuf`, `rx_missed`) are its port's totals over every queue,
     /// as DPDK's are, rather than this queue's own (an AF_XDP socket's)
     const RX_COUNTERS_PER_PORT: bool = false;
+
+    /// Whether every receive poll calls `drive_gaps::polled`
+    const RX_POLLS_STAMPED: bool = false;
 
     /// A file descriptor that becomes readable when packets arrive (and
     /// writable when a blocked transmit can proceed), for `poll` to sleep
@@ -1124,6 +1128,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
     fn push(&mut self, conn: ConnId) -> Result<()> {
         if self.push_full {
             self.push_work = true;
+            drive_gaps::push_deferred();
             return Ok(());
         }
         let now = self.now();
@@ -1131,6 +1136,7 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             Ok(report) => report,
             Err(e) => return Err(self.network_error("ntcp push", e)),
         };
+        drive_gaps::push(now, report.transmitted);
         self.push_work |= report.more_work;
         // `more` alone misses a burst that was full and left nothing
         self.push_full = report.more || report.transmitted >= PUSH_FRAMES;
@@ -1220,10 +1226,12 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             receive: self.receive_burst,
             ..WORK_BUDGET
         };
+        drive_gaps::begin(now);
         let report = match self.network.drive(now, budget) {
             Ok(report) => report,
             Err(e) => return Err(self.network_error("ntcp drive", e)),
         };
+        drive_gaps::end(report.received, report.transmitted);
         self.drive_maxima.count(now, report.received, self.receive_burst);
         // The drive sent what the pushes left; a drive that ran out of
         // budget reports more work, which the caller drives again
@@ -2314,6 +2322,7 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
         };
         match read {
             Ok(ReadOutcome::Data { len, range, last_byte_timestamps }) => {
+                drive_gaps::read(len);
                 let mut timestamp = Timestamp::received(ready_at, None);
                 // ntcp's `try_read` copies min(buf.len(), readable bytes) as
                 // of the call (ntcp-native `Network::try_read`, confirmed by
@@ -2437,6 +2446,7 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
 
     fn open_ntcp_window(&mut self, start_ns: u64) {
         self.drive_maxima.open(start_ns);
+        drive_gaps::open(start_ns, P::RX_POLLS_STAMPED);
     }
 
     fn ntcp_counters(&self) -> Option<NtcpCounters> {
