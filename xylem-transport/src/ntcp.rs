@@ -1699,15 +1699,15 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         );
     }
 
-    /// Warn if received frames were copied rather than held by reference
-    /// (DPDK mbufs, AF_XDP UMEM frames): arrivals copied past 3/4 of the
-    /// frame budget or that the backend could not lend, and held frames
-    /// collapsed into copies to give the device's pool back
+    /// Warn if received frames were not held by reference (DPDK mbufs,
+    /// AF_XDP UMEM frames): arrivals denied retention past 3/4 of the frame
+    /// budget, even if their data needed no copy, or that the backend could
+    /// not lend
     ///
     /// The counters are this group's network's own. A copying backend
-    /// (TUN) holds no frames and counts neither.
+    /// (TUN) holds no frames and counts none.
     fn report_frames(&self, counters: &Counters) {
-        if counters.rx_frames_copied == 0 && counters.rx_frames_collapsed == 0 {
+        if counters.rx_frames_copied == 0 {
             return;
         }
         let budget = match self.network.backend().rx_frame_budget() {
@@ -1715,13 +1715,11 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             None => "none".to_string(),
         };
         tracing::warn!(
-            "ntcp ({}): received frames were copied instead of held by reference: {} \
-             arrivals copied (rx_frames_copied: past 3/4 of the frame budget, or frames the \
-             backend could not lend), {} held frames collapsed into copies \
-             (rx_frames_collapsed); frame budget {budget}, {} frames held now",
+            "ntcp ({}): received frames were not held by reference: {} arrivals \
+             (rx_frames_copied: denied past 3/4 of the frame budget, or frames the backend \
+             could not lend); frame budget {budget}, {} frames held now",
             self.network.config().local_address,
             counters.rx_frames_copied,
-            counters.rx_frames_collapsed,
             counters.rx_frames_held,
         );
     }

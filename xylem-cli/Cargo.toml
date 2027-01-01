@@ -48,9 +48,9 @@ rand = { workspace = true }
 evalsync = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "a6d23cc907f604694470ee59f50f0d8dbf3881f9", optional = true }
-ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "a6d23cc907f604694470ee59f50f0d8dbf3881f9", optional = true }
-ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "a6d23cc907f604694470ee59f50f0d8dbf3881f9", optional = true }
+ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "66fed0109459e1f248909f62c62374b67264a46f", optional = true }
+ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "66fed0109459e1f248909f62c62374b67264a46f", optional = true }
+ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "66fed0109459e1f248909f62c62374b67264a46f", optional = true }
 
 [features]
 evalsync = ["dep:evalsync"]
