@@ -51,6 +51,7 @@ use super::{
     NtcpConnectionGroup, NIC_RX_TIMESTAMP_RANGES, NIC_TX_TIMESTAMP_SPARE, UNITS_PER_SECOND,
 };
 use crate::drive_gaps::hooks as drive_gaps;
+use crate::full_rows;
 use crate::{Error, NicCount, NicRxDrops, Result, TransportFactory};
 use ntcp_io::{ClockDescriptor, DeviceCounters, PacketIo};
 use ntcp_io_dpdk::{Eal, Flow, HostedQueue, Port, PortConfig, QueueHandle};
@@ -482,9 +483,8 @@ fn mlx5_port_name(port: u16) -> io::Result<String> {
     }
 }
 
-/// The kernel's `out_of_buffer` of the one RDMA device at `pci`, and its
-/// file, from sysfs under `root` (`/sys`)
-fn sysfs_out_of_buffer(root: &Path, pci: &str) -> io::Result<(u64, String)> {
+/// The sysfs `out_of_buffer` file of the one RDMA device at `pci`, under `root` (`/sys`)
+fn out_of_buffer_file(root: &Path, pci: &str) -> io::Result<PathBuf> {
     let dir = root.join("bus/pci/devices").join(pci).join("infiniband");
     let devices = std::fs::read_dir(&dir)
         .and_then(|devices| devices.collect::<io::Result<Vec<_>>>())
@@ -493,7 +493,13 @@ fn sysfs_out_of_buffer(root: &Path, pci: &str) -> io::Result<(u64, String)> {
         let (dir, count) = (dir.display(), devices.len());
         return Err(io::Error::other(format!("{dir} has {count} RDMA devices, not one")));
     };
-    let path = device.path().join("ports/1/hw_counters/out_of_buffer");
+    Ok(device.path().join("ports/1/hw_counters/out_of_buffer"))
+}
+
+/// The kernel's `out_of_buffer` of the one RDMA device at `pci`, and its
+/// file, from sysfs under `root` (`/sys`)
+fn sysfs_out_of_buffer(root: &Path, pci: &str) -> io::Result<(u64, String)> {
+    let path = out_of_buffer_file(root, pci)?;
     let source = path.display().to_string();
     let count = std::fs::read_to_string(&path)
         .map_err(|e| io::Error::new(e.kind(), format!("read {source}: {e}")))?;
@@ -982,6 +988,10 @@ impl TransportFactory for NtcpDpdkFactory {
         stamp_rx_polls(&queue)?;
         if queue.queue() == 0 {
             log_rx_desc_limits(&queue)?;
+            full_rows::set_loss_file(
+                mlx5_port_name(queue.port_id())
+                    .and_then(|pci| out_of_buffer_file(Path::new("/sys"), &pci)),
+            );
         }
         // Set by the attach, from the pool and the rings the PMD granted
         let budget = queue.rx_frame_budget().ok_or_else(|| {

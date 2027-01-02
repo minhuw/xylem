@@ -149,7 +149,8 @@ pub fn stop() {
         };
         let now = time_ns();
         gaps.tail_ns = now.saturating_sub(from);
-        stack_samples::end(now, 0, gaps.window_start_ns, || None);
+        stack_samples::end(now, 0, false, gaps.window_start_ns, || None);
+        stack_samples::close();
     });
 }
 
@@ -255,6 +256,7 @@ pub(crate) mod hooks {
             window_start_ns: start_ns,
             ..Gaps::default()
         });
+        stack_samples::open(start_ns);
     }
 
     /// A drive starts at `now`
@@ -311,16 +313,16 @@ pub(crate) mod hooks {
     }
 
     /// The running drive returned: it `received` and `transmitted` so many
-    /// frames in all
+    /// frames in all, and `full` tells whether it took a whole receive burst
     #[inline]
-    pub fn end(received: usize, transmitted: usize, moves: impl FnOnce() -> Moves) {
+    pub fn end(received: usize, transmitted: usize, full: bool, moves: impl FnOnce() -> Moves) {
         active(|gaps| {
             let Some(from) = gaps.drive_from_ns.take() else {
                 return;
             };
             let now = time_ns();
             let drive_ns = now.saturating_sub(from);
-            stack_samples::end(now, received, gaps.window_start_ns, || Some(moves()));
+            stack_samples::end(now, received, full, gaps.window_start_ns, || Some(moves()));
             gaps.gap.drive_ns += drive_ns;
             if gaps.gap.drives == 0 {
                 gaps.gap.drive_tail_ns = drive_ns;

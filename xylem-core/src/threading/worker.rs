@@ -1261,6 +1261,7 @@ impl<G: ConnectionGroup, P: Protocol, S: StatsRecorder> Worker<G, P, S> {
             return self.stop_for_abort();
         };
         drive_gaps::stop();
+        self.pool.close_ntcp_window();
         // Brackets the load loop: read as soon as it ends, before the drain
         #[cfg(target_os = "linux")]
         let schedstat_end = read_thread_schedstat();

@@ -44,7 +44,8 @@
 //! Linux's rate limits; `close_all` warns if any of them was not sent.
 
 use crate::drive_gaps::hooks as drive_gaps;
-use crate::stack_samples::Moves;
+use crate::full_rows::Tcp;
+use crate::stack_samples::{self, Moves};
 use crate::{
     ClockCalibrationReport, Closer, ConnectionGroup, ConnectionTransportInfo, Error, KernelClock,
     KernelTimestamp, NicCount, NicRxDrops, NtcpCounters, RecvOutcome, Result, SendProgress,
@@ -1242,7 +1243,12 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             Ok(report) => report,
             Err(e) => return Err(self.network_error("ntcp drive", e)),
         };
-        drive_gaps::end(report.received, report.transmitted, || self.fast_path_moves());
+        drive_gaps::end(
+            report.received,
+            report.transmitted,
+            report.received >= self.receive_burst,
+            || self.fast_path_moves(),
+        );
         self.drive_maxima.count(now, report.received, self.receive_burst);
         // The drive sent what the pushes left; a drive that ran out of
         // budget reports more work, which the caller drives again
@@ -1373,6 +1379,16 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             libc::POLLIN
         };
         wait_fd(fd, events, wait_ns)
+    }
+
+    /// Cumulative ntcp TCP timeout and retransmission counts
+    #[cold]
+    fn tcp_counters(&self) -> Tcp {
+        let stack = self.network.stack_counters();
+        Tcp {
+            timeouts: stack.timeouts,
+            retransmitted: stack.retransmitted_segments,
+        }
     }
 
     #[cold]
@@ -2458,6 +2474,11 @@ impl<P: NtcpBackend> ConnectionGroup for NtcpConnectionGroup<P> {
     fn open_ntcp_window(&mut self, start_ns: u64) {
         self.drive_maxima.open(start_ns);
         drive_gaps::open(start_ns, P::RX_POLLS_STAMPED);
+        stack_samples::tcp_open(self.tcp_counters());
+    }
+
+    fn close_ntcp_window(&mut self) {
+        stack_samples::tcp_close(self.tcp_counters());
     }
 
     fn ntcp_counters(&self) -> Option<NtcpCounters> {

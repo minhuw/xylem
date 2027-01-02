@@ -2480,6 +2480,11 @@ impl<G: ConnectionGroup, ReqId: Eq + Hash + Clone + std::fmt::Debug> ConnectionP
         self.group.open_ntcp_window(start_ns);
     }
 
+    /// See [`ConnectionGroup::close_ntcp_window`].
+    pub(crate) fn close_ntcp_window(&mut self) {
+        self.group.close_ntcp_window();
+    }
+
     /// See [`ConnectionGroup::ntcp_counters`].
     pub fn ntcp_counters(&self) -> Option<xylem_transport::NtcpCounters> {
         self.group.ntcp_counters()

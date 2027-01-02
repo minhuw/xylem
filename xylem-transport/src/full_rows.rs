@@ -1,0 +1,680 @@
+//! Throwaway diagnosis: record rows of consecutive full-burst `Network::drive`
+//! calls, sample their stacks, and poll the DPDK port's sysfs receive-loss
+//! counter to correlate drops with long rows.
+//!
+//! Each worker's [`Rows`] lives inside its `stack_samples::Slot`. A row starts
+//! on a drive that received at least `receive_burst` frames and ends on the
+//! first drive that did not (which is not part of it); only rows of two or more
+//! drives are kept. Rows reaching [`SAMPLE_FROM`] drives are sampled by the
+//! stack sampler thread, including between drives of the row.
+
+use crate::stack_samples::{
+    add_sample, format_group, sorted_groups, Moves, Resolver, Sample, Slot, DEPTH,
+};
+use crate::time_ns;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Row length (consecutive full drives) at which stack sampling starts
+pub(crate) const SAMPLE_FROM: u64 = 16;
+
+/// Minimum spacing between row stack signals per worker (ns); the sampler's
+/// 100 us idle sleep plus its wake-up is just above this
+pub(crate) const SAMPLE_EVERY_NS: u64 = 90_000;
+
+/// Stored row samples per worker, pre-touched up front
+const ROOM: usize = 32_768;
+
+/// Longest rows kept per worker, by drive count
+const TOP: usize = 10;
+
+/// Row length (drives) recorded in `long` spans for receive-loss correlation
+const LONG: u64 = 32;
+
+/// Pre-allocated capacity of each worker's `long` spans
+const LONG_ROOM: usize = 16_384;
+
+/// Row-length buckets reported per worker
+const CLASSES: [&str; 5] = ["2-15", "16-31", "32-63", "64-127", "128+"];
+
+/// Target period between sysfs receive-loss counter readings
+const READ_EVERY: Duration = Duration::from_millis(10);
+
+/// Pre-allocated capacity for recorded receive-loss rises
+const RISES: usize = 65_536;
+
+/// Lookback before a loss reading for correlating it with a long row (20 ms)
+const IN_ROW_LOOKBACK_NS: u64 = 20_000_000;
+
+/// Largest loss rises printed in the summary
+const LOSS_RISES: usize = 40;
+
+/// Most frequent row stacks logged across all workers
+const STACKS: usize = 20;
+
+/// One sample taken during a sampled row
+struct RowSample {
+    row: AtomicUsize,
+    between: AtomicBool,
+    addrs: [AtomicUsize; DEPTH],
+}
+
+/// Running or finished row of consecutive full-burst drives
+#[derive(Clone, Copy, Default)]
+struct Row {
+    start_ns: u64,
+    end_ns: u64,
+    drives: u64,
+    frames: u64,
+    longest_ns: u64,
+    /// Fast-path counters before the first drive while running; delta once finished
+    moves: Moves,
+}
+
+thread_local! {
+    /// Worker's running row; `moves` holds counters before its first drive until finished
+    static ROW: Cell<Row> = const {
+        Cell::new(Row {
+            start_ns: 0,
+            end_ns: 0,
+            drives: 0,
+            frames: 0,
+            longest_ns: 0,
+            moves: Moves { returns: 0, exits: 0 },
+        })
+    };
+}
+
+/// Cumulative ntcp TCP timeout and retransmission counts
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Tcp {
+    pub timeouts: u64,
+    pub retransmitted: u64,
+}
+
+/// Finished rows kept by a worker
+#[derive(Default)]
+struct Kept {
+    /// Up to [`TOP`] longest rows by drives, most first (earlier first on a tie)
+    longest: Vec<Row>,
+    /// `(rows, ns)` for each bucket in [`CLASSES`]
+    classes: [(u64, u64); 5],
+    frames: u64,
+    drives: u64,
+    /// `(start_ns, end_ns)` of rows with [`LONG`] or more drives
+    long: Vec<(u64, u64)>,
+    long_lost: u64,
+    /// Sum over closed windows
+    tcp: Tcp,
+    /// Totals when the open window opened
+    tcp_open: Option<Tcp>,
+}
+
+impl Kept {
+    fn new() -> Self {
+        // Non-zero fill touches every page up front rather than during a drive
+        let mut long = vec![(1, 1); LONG_ROOM];
+        long.clear();
+        Self {
+            longest: Vec::with_capacity(TOP),
+            classes: [(0, 0); 5],
+            frames: 0,
+            drives: 0,
+            long,
+            long_lost: 0,
+            tcp: Tcp::default(),
+            tcp_open: None,
+        }
+    }
+}
+
+/// Insert `row` into `longest` (up to [`TOP`], most drives first, earlier first on a tie)
+fn insert(longest: &mut Vec<Row>, row: Row) {
+    let pos = longest.partition_point(|r| r.drives >= row.drives);
+    if pos >= TOP {
+        return;
+    }
+    if longest.len() == TOP {
+        longest.pop();
+    }
+    longest.insert(pos, row);
+}
+
+/// Per-worker full-drive row state, cache-line isolated inside `stack_samples::Slot`
+#[repr(align(128))]
+pub(crate) struct Rows {
+    /// Full drives of the running row, 0 outside one; written by the worker,
+    /// read by the sampler thread and the signal handler
+    drives: AtomicU64,
+    window_start_ns: AtomicU64,
+    /// Whether this worker's measurement window is open
+    open: AtomicBool,
+    /// Rows that reached [`SAMPLE_FROM`] so far
+    number: AtomicUsize,
+    /// Samples taken in rows, those past [`ROOM`] included; written by the signal handler
+    taken: AtomicUsize,
+    /// Pre-touched sample slots filled by the signal handler
+    samples: Box<[RowSample]>,
+    kept: Mutex<Kept>,
+}
+
+impl Rows {
+    pub(crate) fn new() -> Self {
+        // Non-zero fill touches every page now rather than in the signal
+        // handler (a zero fill can become calloc)
+        let samples = (0..ROOM)
+            .map(|_| RowSample {
+                row: AtomicUsize::new(1),
+                between: AtomicBool::new(true),
+                addrs: std::array::from_fn(|_| AtomicUsize::new(1)),
+            })
+            .collect();
+        Self {
+            drives: AtomicU64::new(0),
+            window_start_ns: AtomicU64::new(0),
+            open: AtomicBool::new(false),
+            number: AtomicUsize::new(0),
+            taken: AtomicUsize::new(0),
+            samples,
+            kept: Mutex::new(Kept::new()),
+        }
+    }
+
+    /// Record the measurement window's start and mark it open
+    #[cfg_attr(not(all(target_os = "linux", feature = "ntcp")), allow(dead_code))]
+    pub(crate) fn open(&self, start_ns: u64) {
+        self.window_start_ns.store(start_ns, Ordering::Relaxed);
+        self.open.store(true, Ordering::Release);
+    }
+
+    /// Count a drive from `start` to `now` that received `received` frames;
+    /// `before` are the fast-path counters read at the drive's start
+    #[inline]
+    pub(crate) fn count(&self, start: u64, now: u64, received: usize, full: bool, before: Moves) {
+        let drives = self.drives.load(Ordering::Relaxed);
+        if !full {
+            if drives != 0 {
+                self.finish(before);
+            }
+            return;
+        }
+        let mut row = if drives == 0 {
+            Row {
+                start_ns: start,
+                moves: before,
+                ..Row::default()
+            }
+        } else {
+            ROW.get()
+        };
+        row.end_ns = now;
+        row.drives += 1;
+        row.frames += received as u64;
+        row.longest_ns = row.longest_ns.max(now.saturating_sub(start));
+        ROW.set(row);
+        if row.drives == SAMPLE_FROM {
+            let number = self.number.load(Ordering::Relaxed);
+            self.number.store(number + 1, Ordering::Relaxed);
+        }
+        compiler_fence(Ordering::SeqCst);
+        self.drives.store(row.drives, Ordering::Relaxed);
+    }
+
+    /// Mark the window closed and finish any running row
+    pub(crate) fn close(&self, before: Moves) {
+        self.open.store(false, Ordering::Release);
+        if self.drives.load(Ordering::Relaxed) != 0 {
+            self.finish(before);
+        }
+    }
+
+    /// Record ntcp's TCP totals when the window opens
+    #[cfg_attr(not(all(target_os = "linux", feature = "ntcp")), allow(dead_code))]
+    pub(crate) fn tcp_open(&self, now: Tcp) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.tcp_open = Some(now);
+    }
+
+    /// Add ntcp's TCP counts over the closing window
+    #[cfg_attr(not(all(target_os = "linux", feature = "ntcp")), allow(dead_code))]
+    pub(crate) fn tcp_close(&self, now: Tcp) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(open) = kept.tcp_open.take() {
+            kept.tcp.timeouts += now.timeouts - open.timeouts;
+            kept.tcp.retransmitted += now.retransmitted - open.retransmitted;
+        }
+    }
+
+    /// End the running row and record it if it had at least two full drives
+    #[cold]
+    #[inline(never)]
+    fn finish(&self, before: Moves) {
+        self.drives.store(0, Ordering::Relaxed);
+        let mut row = ROW.get();
+        if row.drives < 2 {
+            return;
+        }
+        row.moves = before.since(row.moves);
+        let ns = row.end_ns.saturating_sub(row.start_ns);
+        let class = match row.drives {
+            2..=15 => 0,
+            16..=31 => 1,
+            32..=63 => 2,
+            64..=127 => 3,
+            _ => 4,
+        };
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.classes[class].0 += 1;
+        kept.classes[class].1 += ns;
+        kept.frames += row.frames;
+        kept.drives += row.drives;
+        if row.drives >= LONG {
+            if kept.long.len() < LONG_ROOM {
+                kept.long.push((row.start_ns, row.end_ns));
+            } else {
+                kept.long_lost += 1;
+            }
+        }
+        insert(&mut kept.longest, row);
+    }
+
+    /// Whether the worker is currently in a row long enough to sample
+    #[inline]
+    pub(crate) fn sampled(&self) -> bool {
+        self.drives.load(Ordering::Relaxed) >= SAMPLE_FROM
+    }
+
+    /// Claim a sample slot in the running row; async-signal-safe (atomics only)
+    pub(crate) fn next_sample(&self, between: bool) -> Option<&[AtomicUsize; DEPTH]> {
+        if !self.sampled() {
+            return None;
+        }
+        let n = self.taken.load(Ordering::Relaxed);
+        self.taken.store(n + 1, Ordering::Relaxed);
+        if n >= ROOM {
+            return None;
+        }
+        let sample = &self.samples[n];
+        sample.row.store(self.number.load(Ordering::Relaxed), Ordering::Relaxed);
+        sample.between.store(between, Ordering::Relaxed);
+        Some(&sample.addrs)
+    }
+}
+
+/// Path to the DPDK port's sysfs receive-loss counter, or the error finding it
+static LOSS_FILE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+
+/// Record the DPDK port's sysfs receive-loss counter file; the first call wins
+#[cfg_attr(not(all(target_os = "linux", feature = "ntcp-dpdk")), allow(dead_code))]
+pub(crate) fn set_loss_file(file: io::Result<PathBuf>) {
+    let _ = LOSS_FILE.set(file.map_err(|e| e.to_string()));
+}
+
+/// One observed increase in the receive-loss counter
+#[derive(Clone, Copy)]
+struct Rise {
+    from_ns: u64,
+    at_ns: u64,
+    frames: u64,
+}
+
+/// Readings of the DPDK port's sysfs receive-loss counter during the run
+pub(crate) struct Losses {
+    file: String,
+    readings: u64,
+    first_ns: u64,
+    last_ns: u64,
+    longest_read_ns: u64,
+    rises: Vec<Rise>,
+    more_rises: u64,
+    more_frames: u64,
+    error: Option<String>,
+}
+
+impl Losses {
+    fn new() -> Self {
+        // Non-zero fill touches every page up front
+        let mut rises = vec![Rise { from_ns: 1, at_ns: 1, frames: 1 }; RISES];
+        rises.clear();
+        Self {
+            file: String::new(),
+            readings: 0,
+            first_ns: 0,
+            last_ns: 0,
+            longest_read_ns: 0,
+            rises,
+            more_rises: 0,
+            more_frames: 0,
+            error: None,
+        }
+    }
+
+    /// Empty readings carrying `message` as the failure reason
+    pub(crate) fn error(message: impl Into<String>) -> Self {
+        Self {
+            error: Some(message.into()),
+            ..Self::new()
+        }
+    }
+}
+
+/// Open the configured receive-loss file once, storing any error in `losses`
+fn open_loss_file(losses: &mut Losses) -> Option<File> {
+    let path = match LOSS_FILE.get() {
+        Some(Ok(path)) => path,
+        Some(Err(err)) => {
+            losses.error = Some(err.clone());
+            return None;
+        }
+        None => {
+            losses.error = Some("no DPDK port".to_string());
+            return None;
+        }
+    };
+    losses.file = path.display().to_string();
+    match File::open(path) {
+        Ok(file) => Some(file),
+        Err(e) => {
+            losses.error = Some(format!("open {}: {e}", losses.file));
+            None
+        }
+    }
+}
+
+/// Take one reading from `file`, updating `losses` and `last`; returns `false` on error
+fn read_loss(file: &File, losses: &mut Losses, last: &mut u64) -> bool {
+    let mut buf = [0u8; 32];
+    let from = time_ns();
+    let read = file.read_at(&mut buf, 0);
+    let at = time_ns();
+    let n = match read {
+        Ok(n) => n,
+        Err(e) => {
+            losses.error = Some(format!("read {}: {e}", losses.file));
+            return false;
+        }
+    };
+    let value = match std::str::from_utf8(&buf[..n])
+        .map_err(|e| e.to_string())
+        .and_then(|text| text.trim().parse::<u64>().map_err(|e| e.to_string()))
+    {
+        Ok(value) => value,
+        Err(e) => {
+            losses.error = Some(format!("parse {}: {e}", losses.file));
+            return false;
+        }
+    };
+    if losses.readings == 0 {
+        losses.first_ns = at;
+    } else if value < *last {
+        losses.error = Some(format!("{}: went back from {} to {value}", losses.file, *last));
+        return false;
+    } else if value > *last {
+        let frames = value - *last;
+        if losses.rises.len() < RISES {
+            losses.rises.push(Rise { from_ns: from, at_ns: at, frames });
+        } else {
+            losses.more_rises += 1;
+            losses.more_frames += frames;
+        }
+    }
+    *last = value;
+    losses.readings += 1;
+    losses.last_ns = at;
+    losses.longest_read_ns = losses.longest_read_ns.max(at.saturating_sub(from));
+    true
+}
+
+/// Poll the sysfs receive-loss counter while any worker's window is open
+pub(crate) fn watch(slots: &[Slot], stop: &AtomicBool) -> Losses {
+    let mut losses = Losses::new();
+    let mut file: Option<File> = None;
+    let mut last = 0u64;
+    let mut open = false;
+    loop {
+        let started = Instant::now();
+        let stopping = stop.load(Ordering::Relaxed);
+        let was_open = std::mem::replace(
+            &mut open,
+            slots.iter().any(|slot| slot.rows.open.load(Ordering::Acquire)),
+        );
+        if open || was_open {
+            if file.is_none() {
+                let Some(opened) = open_loss_file(&mut losses) else {
+                    return losses;
+                };
+                file = Some(opened);
+            }
+            if let Some(f) = &file {
+                if !read_loss(f, &mut losses, &mut last) {
+                    return losses;
+                }
+            }
+        }
+        if stopping {
+            return losses;
+        }
+        thread::sleep(READ_EVERY.saturating_sub(started.elapsed()));
+    }
+}
+
+/// Formatted `full_rows` log lines and row stack groups for `stack_samples::log`
+pub(crate) struct Report {
+    /// Header, per-worker summaries, per-worker longest rows, and losses lines
+    pub lines: Vec<String>,
+    /// Top [`STACKS`] row stacks as `(samples, formatted line)`
+    pub stacks: Vec<(usize, String)>,
+    /// Row stack groups beyond the top [`STACKS`] and their total samples
+    pub tail_groups: usize,
+    pub tail_samples: usize,
+}
+
+fn signed_offset(t: u64, origin: u64) -> i64 {
+    t as i64 - origin as i64
+}
+
+fn in_row(long_spans: &[&[(u64, u64)]], rise: Rise) -> bool {
+    let min_end = rise.from_ns.saturating_sub(IN_ROW_LOOKBACK_NS);
+    long_spans.iter().any(|spans| {
+        let i = spans.partition_point(|&(_, end)| end < min_end);
+        spans.get(i).is_some_and(|&(start, _)| start <= rise.at_ns)
+    })
+}
+
+/// Build all `full_rows` log lines once every worker and background thread has joined
+pub(crate) fn report(slots: &[Slot], losses: Option<Losses>, resolver: &mut Resolver) -> Report {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "full_rows sample_from={SAMPLE_FROM} sample_every_us=100 depth={DEPTH} room={ROOM} \
+         (a row: 2 or more drives in sequence that each received a whole burst; the drive that \
+         ends it is not in it; offsets are from the window's start; ns: from its first drive's \
+         start to its last one's end; returns, exits: up to the start of the drive that ended \
+         it; between_drives: samples taken outside Network::drive; \
+         timeouts, retransmitted_segments: ntcp's counts within the window)"
+    ));
+
+    let per_slot: Vec<(&Slot, Kept)> = slots
+        .iter()
+        .map(|slot| {
+            let mut guard = slot.rows.kept.lock().unwrap_or_else(PoisonError::into_inner);
+            (slot, std::mem::take(&mut *guard))
+        })
+        .collect();
+
+    for (slot, kept) in &per_slot {
+        let rows: u64 = kept.classes.iter().map(|&(r, _)| r).sum();
+        let ns: u64 = kept.classes.iter().map(|&(_, n)| n).sum();
+        let by_drives = CLASSES
+            .iter()
+            .zip(kept.classes)
+            .map(|(name, (r, n))| format!("{name}:{r}/{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let taken = slot.rows.taken.load(Ordering::Relaxed);
+        let stored = taken.min(ROOM);
+        let between_drives = slot.rows.samples[..stored]
+            .iter()
+            .filter(|s| s.between.load(Ordering::Relaxed))
+            .count();
+        let lost_samples = taken - stored;
+        let tcp = if kept.tcp_open.is_some() {
+            "timeouts=unknown retransmitted_segments=unknown".to_string()
+        } else {
+            format!(
+                "timeouts={} retransmitted_segments={}",
+                kept.tcp.timeouts, kept.tcp.retransmitted,
+            )
+        };
+        lines.push(format!(
+            "full_rows thread={} {tcp} rows={rows} drives={} frames={} ns={ns} \
+             rows_by_drives={by_drives} samples={stored} between_drives={between_drives} \
+             lost_samples={lost_samples}",
+            slot.thread_id, kept.drives, kept.frames,
+        ));
+    }
+
+    for (slot, kept) in &per_slot {
+        if kept.longest.is_empty() {
+            continue;
+        }
+        let window_start_ns = slot.rows.window_start_ns.load(Ordering::Relaxed);
+        let entries = kept
+            .longest
+            .iter()
+            .map(|row| {
+                format!(
+                    "{}/{}/{}/{}/{}/{}/{}",
+                    row.start_ns.saturating_sub(window_start_ns),
+                    row.drives,
+                    row.frames,
+                    row.end_ns.saturating_sub(row.start_ns),
+                    row.longest_ns,
+                    row.moves.returns,
+                    row.moves.exits,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        lines.push(format!(
+            "full_rows thread={} \
+             longest=start_offset_ns/drives/frames/ns/longest_drive_ns/returns/exits {entries}",
+            slot.thread_id,
+        ));
+    }
+
+    match losses {
+        None => lines.push("full_rows losses none: no CPU is free of workers".to_string()),
+        Some(losses) if losses.readings == 0 => {
+            let reason = losses.error.as_deref().unwrap_or("no window was open");
+            lines.push(format!("full_rows losses none: {reason}"));
+        }
+        Some(losses) => {
+            let origin = slots
+                .iter()
+                .map(|slot| slot.rows.window_start_ns.load(Ordering::Relaxed))
+                .filter(|&t| t != 0)
+                .min()
+                .unwrap_or(0);
+            let long_spans: Vec<&[(u64, u64)]> =
+                per_slot.iter().map(|(_, kept)| kept.long.as_slice()).collect();
+            let long_rows_lost: u64 = per_slot.iter().map(|(_, kept)| kept.long_lost).sum();
+
+            let mut in_row_rises = 0u64;
+            let mut in_row_frames = 0u64;
+            let mut other_rises = 0u64;
+            let mut other_frames = 0u64;
+            let mut classified: Vec<(Rise, bool)> = losses
+                .rises
+                .iter()
+                .copied()
+                .map(|rise| {
+                    let hit = in_row(&long_spans, rise);
+                    if hit {
+                        in_row_rises += 1;
+                        in_row_frames += rise.frames;
+                    } else {
+                        other_rises += 1;
+                        other_frames += rise.frames;
+                    }
+                    (rise, hit)
+                })
+                .collect();
+
+            let rises = in_row_rises + other_rises + losses.more_rises;
+            let frames = in_row_frames + other_frames + losses.more_frames;
+            let mut line = format!(
+                "full_rows losses file={} readings={} first_offset_ns={} last_offset_ns={} \
+                 longest_read_ns={} rises={rises} frames={frames} in_row_rises={in_row_rises} \
+                 in_row_frames={in_row_frames} other_rises={other_rises} \
+                 other_frames={other_frames} unclassified_frames={} \
+                 long_rows_lost={long_rows_lost} (in_row: a worker was in a row of {LONG} or more \
+                 drives in the 20 ms before the reading)",
+                losses.file,
+                losses.readings,
+                signed_offset(losses.first_ns, origin),
+                signed_offset(losses.last_ns, origin),
+                losses.longest_read_ns,
+                losses.more_frames,
+            );
+            if let Some(error) = &losses.error {
+                write!(line, " error={error}").unwrap();
+            }
+            lines.push(line);
+
+            if !classified.is_empty() {
+                classified.sort_by(|(a, _), (b, _)| {
+                    b.frames.cmp(&a.frames).then_with(|| a.at_ns.cmp(&b.at_ns))
+                });
+                let entries = classified
+                    .iter()
+                    .take(LOSS_RISES)
+                    .map(|&(rise, hit)| {
+                        let kind = if hit { "row" } else { "other" };
+                        format!("{}:{}:{kind}", signed_offset(rise.at_ns, origin), rise.frames)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                lines.push(format!("full_rows loss_rises offset_ns:frames:row|other {entries}"));
+            }
+        }
+    }
+
+    let mut all_groups = HashMap::new();
+    for (worker, slot) in slots.iter().enumerate() {
+        let stored = slot.rows.taken.load(Ordering::Relaxed).min(ROOM);
+        for sample in &slot.rows.samples[..stored] {
+            let row = sample.row.load(Ordering::Relaxed);
+            let addrs: Sample = std::array::from_fn(|i| sample.addrs[i].load(Ordering::Relaxed));
+            add_sample(&mut all_groups, &addrs, (worker, row), resolver);
+        }
+    }
+    let groups = sorted_groups(all_groups);
+    let stacks: Vec<(usize, String)> = groups
+        .iter()
+        .take(STACKS)
+        .enumerate()
+        .map(|(i, (callers, group))| {
+            let formatted = format_group(callers, group, resolver);
+            let line = format!(
+                "full_rows stack rank={} samples={} rows={} {formatted}",
+                i + 1,
+                group.samples,
+                group.drives,
+            );
+            (group.samples, line)
+        })
+        .collect();
+    let tail_groups = groups.len() - stacks.len();
+    let tail_samples: usize = groups[stacks.len()..].iter().map(|(_, g)| g.samples).sum();
+
+    Report { lines, stacks, tail_groups, tail_samples }
+}

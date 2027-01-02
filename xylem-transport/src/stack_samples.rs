@@ -11,7 +11,14 @@
 //! stack grouping, plus all of each top-[`DRIVES`] longest and longest small
 //! drive's samples) and record their fast-path graduations and exits; shorter
 //! drives reset `taken` to 0 without touching the sampler thread.
+//!
+//! Each worker's [`Slot`] also tracks rows of consecutive full-burst drives
+//! (`full_rows::Rows`), which the same sampler thread and signal handler sample
+//! at ~100 us intervals, including between drives of a row. When a CPU is free,
+//! a second thread polls the DPDK port's sysfs receive-loss counter while any
+//! window is open and correlates rises with long rows at log time.
 
+use crate::full_rows::{self, Losses, Rows, Tcp, SAMPLE_EVERY_NS};
 use crate::time_ns;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -20,7 +27,9 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{compiler_fence, AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    compiler_fence, AtomicBool, AtomicI32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -39,7 +48,7 @@ const IDLE: Duration = Duration::from_micros(100);
 const EVERY: Duration = Duration::from_micros(30);
 
 /// Maximum addresses stored per sample
-const DEPTH: usize = 32;
+pub(crate) const DEPTH: usize = 32;
 
 /// Stored samples per worker for process-wide stack grouping
 const ROOM: usize = 16_384;
@@ -62,14 +71,21 @@ const DRIVES: usize = 10;
 /// Cap on bytes logged by `log` before omitting further stack lines
 const LOG_BYTES: usize = 38_000;
 
+/// Cap on total bytes logged by `log` before omitting further `full_rows` stack lines
+const ALL_BYTES: usize = 59_000;
+
 /// Approximate bytes tracing adds to each log line
 const LOG_PREFIX_BYTES: usize = 110;
 
 /// Signal sent to worker threads to take a stack sample
 const SIGNAL: libc::c_int = libc::SIGPROF;
 
+/// Bit flags in `Slot::want` telling the signal handler what to sample
+const SLOW: u8 = 1;
+const ROW: u8 = 2;
+
 /// Innermost address first, terminated by 0 if shorter than [`DEPTH`]
-type Sample = [usize; DEPTH];
+pub(crate) type Sample = [usize; DEPTH];
 
 unsafe extern "C" {
     static __executable_start: u8;
@@ -91,7 +107,7 @@ pub(crate) struct Moves {
 }
 
 impl Moves {
-    fn since(self, before: Self) -> Self {
+    pub(crate) fn since(self, before: Self) -> Self {
         Self {
             returns: self.returns - before.returns,
             exits: self.exits - before.exits,
@@ -207,9 +223,12 @@ fn insert(longest: &mut Vec<Drive>, drive: &Drive) {
 /// Per-worker sampling state, leaked so a late signal never sees freed memory
 pub struct Slot {
     start_ns: Line,
-    thread_id: usize,
+    pub(crate) rows: Rows,
+    pub(crate) thread_id: usize,
     tid: AtomicI32,
     stack_top: AtomicUsize,
+    /// Bits [`SLOW`] and [`ROW`]: what the sampler asks of the next signal
+    want: AtomicU8,
     /// Samples taken during the running drive (including those past [`SCRATCH`]);
     /// written by the signal handler
     taken: AtomicUsize,
@@ -225,9 +244,11 @@ impl Slot {
         let scratch = (0..SCRATCH).map(|_| std::array::from_fn(|_| AtomicUsize::new(1))).collect();
         Self {
             start_ns: Line(AtomicU64::new(0)),
+            rows: Rows::new(),
             thread_id,
             tid: AtomicI32::new(0),
             stack_top: AtomicUsize::new(0),
+            want: AtomicU8::new(0),
             taken: AtomicUsize::new(0),
             scratch,
             kept: Mutex::new(Kept::new()),
@@ -262,26 +283,27 @@ thread_local! {
     static BEFORE: Cell<Moves> = const { Cell::new(Moves { returns: 0, exits: 0 }) };
 }
 
-/// Background sampler thread (when a CPU is free for it) and its leaked
-/// per-worker slots
+/// Background sampler and loss-reader threads (when a CPU is free for them)
+/// and their leaked per-worker slots
 pub struct Sampler {
     slots: &'static [Slot],
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    losses: Option<JoinHandle<Losses>>,
 }
 
 impl Sampler {
-    /// Start sampling workers `thread_ids` from a thread pinned to `cpus`
+    /// Start sampling workers `thread_ids` from threads pinned to `cpus`
     pub fn start(thread_ids: &[usize], cpus: &[usize]) -> Self {
         let slots: Box<[Slot]> = thread_ids.iter().copied().map(Slot::new).collect();
         let slots: &'static [Slot] = Box::leak(slots);
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = if cpus.is_empty() {
+        let (thread, losses) = if cpus.is_empty() {
             tracing::error!(
                 "stack_samples: no CPU is free of workers, so slow drives are recorded without \
                  stacks"
             );
-            None
+            (None, None)
         } else {
             install_handler();
             let sampler_stop = Arc::clone(&stop);
@@ -290,15 +312,24 @@ impl Sampler {
                 .name("stack-sampler".to_string())
                 .spawn(move || sampler_loop(slots, &sampler_stop, &sampler_cpus))
                 .expect("spawn stack sampler thread");
+            let loss_stop = Arc::clone(&stop);
+            let loss_cpus = cpus.to_vec();
+            let losses = thread::Builder::new()
+                .name("loss-reader".to_string())
+                .spawn(move || {
+                    pin(&loss_cpus);
+                    full_rows::watch(slots, &loss_stop)
+                })
+                .expect("spawn loss reader thread");
             tracing::info!(
                 "stack_samples cpus={cpus:?} first_ns={FIRST_NS} keep_ns={KEEP_NS} idle_us={} \
                  every_us={} depth={DEPTH} room={ROOM}",
                 IDLE.as_micros(),
                 EVERY.as_micros(),
             );
-            Some(thread)
+            (Some(thread), Some(losses))
         };
-        Self { slots, stop, thread }
+        Self { slots, stop, thread, losses }
     }
 
     /// Slot for worker index `i`
@@ -306,14 +337,52 @@ impl Sampler {
         &self.slots[i]
     }
 
-    /// Stop the sampler, join it, and log collected drives and samples; call
-    /// once every worker thread has been joined
+    /// Stop the sampler and loss reader, join them, and log collected drives,
+    /// rows, losses, and samples; call once every worker thread has been joined
     pub fn finish(self) {
         self.stop.store(true, Ordering::Relaxed);
         if self.thread.is_some_and(|thread| thread.join().is_err()) {
             tracing::error!("stack_samples: the sampler thread panicked");
         }
-        log(self.slots);
+        let losses = self.losses.map(|thread| match thread.join() {
+            Ok(losses) => losses,
+            Err(_) => {
+                tracing::error!("stack_samples: the loss-reader thread panicked");
+                Losses::error("the loss-reader thread panicked")
+            }
+        });
+        log(self.slots, losses);
+    }
+}
+
+/// Mark the worker's measurement window open at `window_start_ns`
+#[cfg_attr(not(all(target_os = "linux", feature = "ntcp")), allow(dead_code))]
+pub(crate) fn open(window_start_ns: u64) {
+    if let Some(slot) = SLOT.get() {
+        slot.rows.open(window_start_ns);
+    }
+}
+
+/// Mark the worker's measurement window closed and finish any running row
+pub(crate) fn close() {
+    if let Some(slot) = SLOT.get() {
+        slot.rows.close(BEFORE.get());
+    }
+}
+
+/// Record ntcp's TCP totals when the window opens
+#[cfg_attr(not(all(target_os = "linux", feature = "ntcp")), allow(dead_code))]
+pub(crate) fn tcp_open(now: Tcp) {
+    if let Some(slot) = SLOT.get() {
+        slot.rows.tcp_open(now);
+    }
+}
+
+/// Record ntcp's TCP totals when the window closes
+#[cfg_attr(not(all(target_os = "linux", feature = "ntcp")), allow(dead_code))]
+pub(crate) fn tcp_close(now: Tcp) {
+    if let Some(slot) = SLOT.get() {
+        slot.rows.tcp_close(now);
     }
 }
 
@@ -333,6 +402,7 @@ pub(crate) fn begin(now: u64, moves: impl FnOnce() -> Moves) {
 pub(crate) fn end(
     now: u64,
     received: usize,
+    full: bool,
     window_start_ns: u64,
     moves: impl FnOnce() -> Option<Moves>,
 ) {
@@ -346,6 +416,7 @@ pub(crate) fn end(
     if start == 0 {
         return;
     }
+    slot.rows.count(start, now, received, full, BEFORE.get());
     if now.saturating_sub(start) > KEEP_NS || slot.taken.load(Ordering::Relaxed) != 0 {
         finish_drive(slot, start, now, received, window_start_ns, moves());
     }
@@ -398,7 +469,8 @@ fn install_handler() {
     assert_eq!(rc, 0, "sigaction(SIGPROF) failed: {}", io::Error::last_os_error());
 }
 
-fn sampler_loop(slots: &'static [Slot], stop: &AtomicBool, cpus: &[usize]) {
+/// Pin the calling thread to `cpus`
+fn pin(cpus: &[usize]) {
     // SAFETY: zero is an empty `cpu_set_t`.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     for &cpu in cpus {
@@ -409,6 +481,10 @@ fn sampler_loop(slots: &'static [Slot], stop: &AtomicBool, cpus: &[usize]) {
     // SAFETY: `set` is an initialized `cpu_set_t` and pid 0 targets this thread.
     let rc = unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) };
     assert_eq!(rc, 0, "sched_setaffinity({cpus:?}) failed: {}", io::Error::last_os_error());
+}
+
+fn sampler_loop(slots: &'static [Slot], stop: &AtomicBool, cpus: &[usize]) {
+    pin(cpus);
 
     // SAFETY: PR_SET_TIMERSLACK takes one unsigned long slack in nanoseconds.
     let rc = unsafe {
@@ -424,19 +500,31 @@ fn sampler_loop(slots: &'static [Slot], stop: &AtomicBool, cpus: &[usize]) {
 
     // SAFETY: getpid takes no arguments and always succeeds.
     let pid = unsafe { libc::getpid() };
+    let mut last_row = vec![0u64; slots.len()];
     while !stop.load(Ordering::Relaxed) {
         let now = time_ns();
         let mut any = false;
-        for slot in slots {
+        for (slot, last_row) in slots.iter().zip(&mut last_row) {
             let start = slot.start_ns.0.load(Ordering::Relaxed);
-            if start == 0 || now.saturating_sub(start) <= FIRST_NS {
+            let slow = start != 0 && now.saturating_sub(start) > FIRST_NS;
+            let row = slot.rows.sampled() && now.saturating_sub(*last_row) >= SAMPLE_EVERY_NS;
+            if !slow && !row {
                 continue;
             }
             let tid = slot.tid.load(Ordering::Acquire);
             if tid == 0 {
                 continue;
             }
-            any = true;
+            let mut bits = 0u8;
+            if slow {
+                any = true;
+                bits |= SLOW;
+            }
+            if row {
+                bits |= ROW;
+                *last_row = now;
+            }
+            slot.want.fetch_or(bits, Ordering::Relaxed);
             // SAFETY: `pid`, `tid`, and `SIGNAL` are valid arguments for tgkill.
             let rc = unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, SIGNAL) };
             if rc != 0 {
@@ -452,32 +540,15 @@ fn sampler_loop(slots: &'static [Slot], stop: &AtomicBool, cpus: &[usize]) {
     }
 }
 
-/// Async-signal-safe handler: record `RIP`, optional caller at `RSP` when
-/// interrupted outside program text, and the `RBP` frame chain
-extern "C" fn on_signal(
-    _sig: libc::c_int,
-    _info: *mut libc::siginfo_t,
-    context: *mut libc::c_void,
-) {
-    let Some(slot) = SLOT.get() else {
-        return;
-    };
-    if slot.start_ns.0.load(Ordering::Relaxed) == 0 || context.is_null() {
-        return;
-    }
-    let n = slot.taken.load(Ordering::Relaxed);
-    slot.taken.store(n + 1, Ordering::Relaxed);
-    if n >= SCRATCH {
-        return;
-    }
-
+/// Async-signal-safe stack walk: record `RIP`, optional caller at `RSP` when
+/// interrupted outside program text, and the `RBP` frame chain into `sample`
+fn walk(slot: &Slot, context: *mut libc::c_void, sample: &[AtomicUsize; DEPTH]) {
     // SAFETY: Linux passes a valid `ucontext_t` pointer to an `SA_SIGINFO` handler.
     let gregs = unsafe { &(*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs };
     let rip = gregs[libc::REG_RIP as usize] as usize;
     let sp = gregs[libc::REG_RSP as usize] as usize;
     let mut fp = gregs[libc::REG_RBP as usize] as usize;
 
-    let sample = &slot.scratch[n];
     let text = text_range();
     let stack_top = slot.stack_top.load(Ordering::Relaxed);
     let mut len = 0;
@@ -522,17 +593,46 @@ extern "C" fn on_signal(
     }
 }
 
+/// Async-signal-safe handler: take slow-drive and/or full-row stack samples as
+/// requested in `Slot::want`
+extern "C" fn on_signal(
+    _sig: libc::c_int,
+    _info: *mut libc::siginfo_t,
+    context: *mut libc::c_void,
+) {
+    let Some(slot) = SLOT.get() else {
+        return;
+    };
+    if context.is_null() {
+        return;
+    }
+    let want = slot.want.swap(0, Ordering::Relaxed);
+    let in_drive = slot.start_ns.0.load(Ordering::Relaxed) != 0;
+    if want & SLOW != 0 && in_drive {
+        let n = slot.taken.load(Ordering::Relaxed);
+        slot.taken.store(n + 1, Ordering::Relaxed);
+        if n < SCRATCH {
+            walk(slot, context, &slot.scratch[n]);
+        }
+    }
+    if want & ROW != 0 {
+        if let Some(sample) = slot.rows.next_sample(!in_drive) {
+            walk(slot, context, sample);
+        }
+    }
+}
+
 #[derive(Default)]
-struct Group {
-    samples: usize,
-    drives: usize,
+pub(crate) struct Group {
+    pub(crate) samples: usize,
+    pub(crate) drives: usize,
     last_drive: Option<(usize, usize)>,
     leaves: HashMap<usize, usize>,
 }
 
 /// Formats addresses relative to the program or shared objects and caches
 /// `dladdr` lookups
-struct Resolver {
+pub(crate) struct Resolver {
     text: Range<usize>,
     external: HashMap<usize, Option<String>>,
 }
@@ -606,7 +706,7 @@ fn read_sample(sample: &Sample, resolver: &mut Resolver) -> Option<(usize, Vec<u
     Some((leaf, callers))
 }
 
-fn add_sample(
+pub(crate) fn add_sample(
     groups: &mut HashMap<Vec<usize>, Group>,
     sample: &Sample,
     drive: (usize, usize),
@@ -624,7 +724,7 @@ fn add_sample(
     *group.leaves.entry(leaf).or_insert(0) += 1;
 }
 
-fn sorted_groups(groups: HashMap<Vec<usize>, Group>) -> Vec<(Vec<usize>, Group)> {
+pub(crate) fn sorted_groups(groups: HashMap<Vec<usize>, Group>) -> Vec<(Vec<usize>, Group)> {
     let mut list: Vec<_> = groups.into_iter().collect();
     list.sort_by(|(a_callers, a), (b_callers, b)| {
         b.samples.cmp(&a.samples).then_with(|| a_callers.cmp(b_callers))
@@ -632,7 +732,7 @@ fn sorted_groups(groups: HashMap<Vec<usize>, Group>) -> Vec<(Vec<usize>, Group)>
     list
 }
 
-fn format_group(callers: &[usize], group: &Group, resolver: &mut Resolver) -> String {
+pub(crate) fn format_group(callers: &[usize], group: &Group, resolver: &mut Resolver) -> String {
     let mut leaves: Vec<(usize, usize)> = group.leaves.iter().map(|(&a, &c)| (a, c)).collect();
     leaves.sort_by(|(a_addr, a_count), (b_addr, b_count)| {
         b_count.cmp(a_count).then_with(|| a_addr.cmp(b_addr))
@@ -666,8 +766,8 @@ impl Log {
         tracing::info!("{text}");
     }
 
-    fn fits(&self, text: &str) -> bool {
-        self.bytes + text.len() + LOG_PREFIX_BYTES <= LOG_BYTES
+    fn fits(&self, text: &str, limit: usize) -> bool {
+        self.bytes + text.len() + LOG_PREFIX_BYTES <= limit
     }
 }
 
@@ -717,7 +817,7 @@ fn log_drives(
     }
 }
 
-fn log(slots: &'static [Slot]) {
+fn log(slots: &'static [Slot], losses: Option<Losses>) {
     let mut out = Log::default();
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
@@ -783,7 +883,7 @@ fn log(slots: &'static [Slot]) {
             group.samples,
             group.drives,
         );
-        if !out.fits(&line) {
+        if !out.fits(&line, LOG_BYTES) {
             break;
         }
         out.line(&line);
@@ -791,6 +891,29 @@ fn log(slots: &'static [Slot]) {
     }
     let omitted_groups = groups.len() - printed;
     let omitted_samples: usize = groups[printed..].iter().map(|(_, g)| g.samples).sum();
+
+    let rows_report = full_rows::report(slots, losses, &mut resolver);
+    for line in &rows_report.lines {
+        out.line(line);
+    }
+    let mut row_printed = 0;
+    for (_, line) in &rows_report.stacks {
+        if !out.fits(line, ALL_BYTES) {
+            break;
+        }
+        out.line(line);
+        row_printed += 1;
+    }
+    let row_omitted_groups = rows_report.tail_groups + (rows_report.stacks.len() - row_printed);
+    let row_omitted_samples: usize = rows_report.tail_samples
+        + rows_report.stacks[row_printed..]
+            .iter()
+            .map(|(samples, _)| *samples)
+            .sum::<usize>();
+    out.line(&format!(
+        "full_rows stacks_omitted groups={row_omitted_groups} samples={row_omitted_samples}"
+    ));
+
     out.line(&format!(
         "stack_samples stacks_omitted groups={omitted_groups} samples={omitted_samples}"
     ));

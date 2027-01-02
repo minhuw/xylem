@@ -720,6 +720,10 @@ pub trait ConnectionGroup {
     /// Start [`NtcpCounters::drive_maxima`] anew for a window from `start_ns` on.
     fn open_ntcp_window(&mut self, _start_ns: u64) {}
 
+    /// Close the ntcp window; called when the worker's load loop ends, also
+    /// when it failed.
+    fn close_ntcp_window(&mut self) {}
+
     /// Cumulative counters at a measurement boundary, for an ntcp worker.
     fn ntcp_counters(&self) -> Option<NtcpCounters> {
         None
@@ -857,6 +861,7 @@ pub trait TransportFactory: Send + Sync {
 // =============================================================================
 
 pub mod drive_gaps;
+pub(crate) mod full_rows;
 pub mod stack_samples;
 // Connection-group code shared by the tcp, udp, and unix modules
 mod group;
