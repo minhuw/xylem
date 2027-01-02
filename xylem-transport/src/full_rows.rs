@@ -3,10 +3,11 @@
 //! counter to correlate drops with long rows.
 //!
 //! Each worker's [`Rows`] lives inside its `stack_samples::Slot`. A row starts
-//! on a drive that received at least `receive_burst` frames and ends on the
-//! first drive that did not (which is not part of it); only rows of two or more
-//! drives are kept. Rows reaching [`SAMPLE_FROM`] drives are sampled by the
-//! stack sampler thread, including between drives of the row.
+//! on a drive that received a whole burst, or at most 3 frames fewer, and ends
+//! on the first drive that did not (which is not part of it); only rows of two
+//! or more drives are kept. Rows reaching [`SAMPLE_FROM`] drives are sampled by
+//! the stack sampler thread, including between drives of the row. Every
+//! [`RING_EVERY`] drives of a row the worker reads how full its RX ring is.
 
 use crate::stack_samples::{
     add_sample, format_group, sorted_groups, Moves, Resolver, Sample, Slot, DEPTH,
@@ -65,6 +66,24 @@ const LOSS_RISES: usize = 40;
 const ALL_RISES: usize = 2_500;
 const RISES_PER_LINE: usize = 500;
 
+/// Full drives of a row from one reading of the worker's RX ring to the next: a
+/// ring that was full loses at most 1,024 of its 4,096 frames in between, so it
+/// always shows as 3,072 or more
+const RING_EVERY: u64 = 16;
+
+/// Pre-allocated capacity of each worker's `ring` readings
+const RING_ROOM: usize = 32_768;
+
+/// Waiting frames for which the summary relates readings and lost frames to rings
+const RING_CLASSES: [u16; 3] = [1_024, 2_048, RING_FULL];
+
+/// Waiting frames from which a ring may have been full since its last reading
+const RING_FULL: u16 = 3_072;
+
+/// Loss rises listed with every worker's drives, and how many a line has
+const WORK_RISES: usize = 400;
+const WORK_RISES_PER_LINE: usize = 100;
+
 /// Most frequent row stacks logged across all workers
 const STACKS: usize = 20;
 
@@ -87,7 +106,13 @@ struct Row {
     moves: Moves,
 }
 
+/// Returns the frames that wait in the RX ring of a port's queue, or a negative errno
+type ReadRing = fn(u16, u16) -> i32;
+
 thread_local! {
+    /// How to read this worker's RX ring, with its port and queue
+    static RING: Cell<Option<(ReadRing, u16, u16)>> = const { Cell::new(None) };
+
     /// Worker's running row; `moves` holds counters before its first drive until finished
     static ROW: Cell<Row> = const {
         Cell::new(Row {
@@ -99,6 +124,12 @@ thread_local! {
             moves: Moves { returns: 0, exits: 0 },
         })
     };
+}
+
+/// Have this worker read the RX ring of `queue` of `port` with `read` in its rows
+#[cfg_attr(not(all(target_os = "linux", feature = "ntcp-dpdk")), allow(dead_code))]
+pub(crate) fn set_ring(read: ReadRing, port: u16, queue: u16) {
+    RING.set(Some((read, port, queue)));
 }
 
 /// Cumulative ntcp TCP timeout and retransmission counts
@@ -120,6 +151,13 @@ struct Kept {
     /// `(start_ns, end_ns, drives)` of rows with [`LONG`] or more drives
     long: Vec<(u64, u64, u64)>,
     long_lost: u64,
+    /// `(ns, waiting frames)` of each reading of the RX ring, in time order
+    ring: Vec<(u64, u16)>,
+    ring_lost: u64,
+    ring_ns: u64,
+    ring_longest_ns: u64,
+    /// The errno that ended the readings
+    ring_error: Option<i32>,
     /// Sum over closed windows
     tcp: Tcp,
     /// Totals when the open window opened
@@ -131,6 +169,8 @@ impl Kept {
         // Non-zero fill touches every page up front rather than during a drive
         let mut long = vec![(1, 1, 1); LONG_ROOM];
         long.clear();
+        let mut ring = vec![(1, 1); RING_ROOM];
+        ring.clear();
         Self {
             longest: Vec::with_capacity(TOP),
             classes: [(0, 0); 5],
@@ -138,6 +178,11 @@ impl Kept {
             drives: 0,
             long,
             long_lost: 0,
+            ring,
+            ring_lost: 0,
+            ring_ns: 0,
+            ring_longest_ns: 0,
+            ring_error: None,
             tcp: Tcp::default(),
             tcp_open: None,
         }
@@ -163,6 +208,13 @@ pub(crate) struct Rows {
     /// read by the sampler thread and the signal handler
     drives: AtomicU64,
     window_start_ns: AtomicU64,
+    /// Frames that all drives in windows received
+    frames: AtomicU64,
+    /// Start of the window's latest drive, 0 before its first
+    last_start: AtomicU64,
+    /// Longest time from one drive's start to the next one's since the loss
+    /// reader last set it to 0
+    gap_ns: AtomicU64,
     /// Whether this worker's measurement window is open
     open: AtomicBool,
     /// Rows that reached [`SAMPLE_FROM`] so far
@@ -188,6 +240,9 @@ impl Rows {
         Self {
             drives: AtomicU64::new(0),
             window_start_ns: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
+            last_start: AtomicU64::new(0),
+            gap_ns: AtomicU64::new(0),
             open: AtomicBool::new(false),
             number: AtomicUsize::new(0),
             taken: AtomicUsize::new(0),
@@ -200,6 +255,7 @@ impl Rows {
     #[cfg_attr(not(all(target_os = "linux", feature = "ntcp")), allow(dead_code))]
     pub(crate) fn open(&self, start_ns: u64) {
         self.window_start_ns.store(start_ns, Ordering::Relaxed);
+        self.last_start.store(0, Ordering::Relaxed);
         self.open.store(true, Ordering::Release);
     }
 
@@ -207,6 +263,16 @@ impl Rows {
     /// `before` are the fast-path counters read at the drive's start
     #[inline]
     pub(crate) fn count(&self, start: u64, now: u64, received: usize, full: bool, before: Moves) {
+        if received != 0 {
+            let frames = self.frames.load(Ordering::Relaxed);
+            self.frames.store(frames + received as u64, Ordering::Relaxed);
+        }
+        let last_start = self.last_start.load(Ordering::Relaxed);
+        self.last_start.store(start, Ordering::Relaxed);
+        let gap_ns = start.saturating_sub(last_start);
+        if last_start != 0 && gap_ns > self.gap_ns.load(Ordering::Relaxed) {
+            self.gap_ns.store(gap_ns, Ordering::Relaxed);
+        }
         let drives = self.drives.load(Ordering::Relaxed);
         if !full {
             if drives != 0 {
@@ -234,6 +300,48 @@ impl Rows {
         }
         compiler_fence(Ordering::SeqCst);
         self.drives.store(row.drives, Ordering::Relaxed);
+        if row.drives % RING_EVERY == 0 {
+            self.read_ring();
+        }
+    }
+
+    /// Record how many frames wait in this worker's RX ring
+    #[cold]
+    #[inline(never)]
+    fn read_ring(&self) {
+        let Some((read, port, queue)) = RING.get() else {
+            return;
+        };
+        let before_ns = time_ns();
+        let waiting = read(port, queue);
+        let ns = time_ns().saturating_sub(before_ns);
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if waiting < 0 {
+            kept.ring_error = Some(-waiting);
+            RING.set(None);
+            return;
+        }
+        if kept.ring.len() < RING_ROOM {
+            kept.ring.push((before_ns, waiting as u16));
+        } else {
+            kept.ring_lost += 1;
+        }
+        kept.ring_ns += ns;
+        kept.ring_longest_ns = kept.ring_longest_ns.max(ns);
+    }
+
+    /// What the worker did since the loss reader's last call, which left its
+    /// total of frames in `seen`
+    fn work_since(&self, seen: &mut u64) -> Work {
+        let frames = self.frames.load(Ordering::Relaxed);
+        let new = frames - std::mem::replace(seen, frames);
+        // A gap that the worker compares with the old value just before this
+        // swap is lost; that is at most one per reading
+        let gap_ns = self.gap_ns.swap(0, Ordering::Relaxed);
+        Work {
+            frames: new as u32,
+            gap_us: (gap_ns / 1_000) as u32,
+        }
     }
 
     /// Mark the window closed and finish any running row
@@ -334,6 +442,13 @@ struct Rise {
     frames: u64,
 }
 
+/// What a worker did from one loss reading to the next
+#[derive(Clone, Copy, Default)]
+struct Work {
+    frames: u32,
+    gap_us: u32,
+}
+
 /// Readings of the DPDK port's sysfs receive-loss counter during the run
 pub(crate) struct Losses {
     file: String,
@@ -344,16 +459,21 @@ pub(crate) struct Losses {
     last_ns: u64,
     longest_read_ns: u64,
     rises: Vec<Rise>,
+    /// For each of the first [`ALL_RISES`] rises, every worker's work up to its
+    /// reading and up to the reading before, in the order of the slots
+    work: Vec<[Work; 2]>,
     more_rises: u64,
     more_frames: u64,
     error: Option<String>,
 }
 
 impl Losses {
-    fn new() -> Self {
+    fn new(workers: usize) -> Self {
         // Non-zero fill touches every page up front
         let mut rises = vec![Rise { from_ns: 1, at_ns: 1, frames: 1 }; RISES];
         rises.clear();
+        let mut work = vec![[Work { frames: 1, gap_us: 1 }; 2]; ALL_RISES * workers];
+        work.clear();
         Self {
             file: String::new(),
             readings: 0,
@@ -362,6 +482,7 @@ impl Losses {
             last_ns: 0,
             longest_read_ns: 0,
             rises,
+            work,
             more_rises: 0,
             more_frames: 0,
             error: None,
@@ -372,7 +493,7 @@ impl Losses {
     pub(crate) fn error(message: impl Into<String>) -> Self {
         Self {
             error: Some(message.into()),
-            ..Self::new()
+            ..Self::new(0)
         }
     }
 }
@@ -447,7 +568,9 @@ fn read_loss(file: &File, losses: &mut Losses, last: &mut u64) -> bool {
 
 /// Poll the sysfs receive-loss counter while any worker's window is open
 pub(crate) fn watch(slots: &[Slot], stop: &AtomicBool) -> Losses {
-    let mut losses = Losses::new();
+    let mut losses = Losses::new(slots.len());
+    let mut seen = vec![0u64; slots.len()];
+    let mut work = vec![[Work::default(); 2]; slots.len()];
     let mut file: Option<File> = None;
     let mut last = 0u64;
     let mut open = false;
@@ -466,8 +589,15 @@ pub(crate) fn watch(slots: &[Slot], stop: &AtomicBool) -> Losses {
                 file = Some(opened);
             }
             if let Some(f) = &file {
+                let rises = losses.rises.len();
                 if !read_loss(f, &mut losses, &mut last) {
                     return losses;
+                }
+                for ((work, seen), slot) in work.iter_mut().zip(&mut seen).zip(slots) {
+                    *work = [slot.rows.work_since(seen), work[0]];
+                }
+                if losses.rises.len() > rises && rises < ALL_RISES {
+                    losses.work.extend_from_slice(&work);
                 }
             }
         }
@@ -503,15 +633,57 @@ fn in_row(long_spans: &[Vec<(u64, u64)>], from_ns: u64, at_ns: u64) -> bool {
     })
 }
 
+/// Most frames that waited at one of a worker's `ring` readings in the lookback
+/// before a loss reading that took from `from_ns` to `at_ns`
+fn most_waiting(ring: &[(u64, u16)], from_ns: u64, at_ns: u64) -> Option<u16> {
+    let first = ring.partition_point(|&(ns, _)| ns < from_ns.saturating_sub(IN_ROW_LOOKBACK_NS));
+    let end = ring.partition_point(|&(ns, _)| ns <= at_ns);
+    ring[first..end].iter().map(|&(_, waiting)| waiting).max()
+}
+
+/// The fullest RX ring that a worker read before `rise`, and the next fullest
+/// if that one may have been full too
+fn format_rings(per_slot: &[(&Slot, Kept)], rise: &Rise, origin: u64) -> String {
+    let mut rings: Vec<(u16, usize)> = per_slot
+        .iter()
+        .filter_map(|(slot, kept)| {
+            let most = most_waiting(&kept.ring, rise.from_ns, rise.at_ns)?;
+            Some((most, slot.thread_id))
+        })
+        .collect();
+    rings.sort_by_key(|&(waiting, _)| std::cmp::Reverse(waiting));
+    let offset_ms = signed_offset(rise.at_ns, origin) / 1_000_000;
+    let Some((waiting, thread)) = rings.first() else {
+        return format!("{offset_ms}:-");
+    };
+    let mut entry = format!("{offset_ms}:{thread}/{waiting}");
+    if let Some((waiting, thread)) = rings.get(1).filter(|&&(waiting, _)| waiting >= RING_FULL) {
+        write!(entry, "+{thread}/{waiting}").unwrap();
+    }
+    entry
+}
+
+/// Every worker's work up to the reading of `rise` and up to the one before
+fn format_work(rise: &Rise, work: &[[Work; 2]], origin: u64) -> String {
+    let workers = work
+        .iter()
+        .map(|[now, before]| {
+            format!("{}/{}/{}/{}", now.frames, now.gap_us, before.frames, before.gap_us)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{}:{workers}", signed_offset(rise.at_ns, origin) / 1_000_000)
+}
+
 /// Build all `full_rows` log lines once every worker and background thread has joined
 pub(crate) fn report(slots: &[Slot], losses: Option<Losses>, resolver: &mut Resolver) -> Report {
     let mut lines = Vec::new();
     lines.push(format!(
         "full_rows sample_from={SAMPLE_FROM} sample_every_us=100 depth={DEPTH} room={ROOM} \
-         (a row: 2 or more drives in sequence that each received a whole burst; the drive that \
-         ends it is not in it; offsets are from the window's start; ns: from its first drive's \
-         start to its last one's end; returns, exits: up to the start of the drive that ended \
-         it; between_drives: samples taken outside Network::drive; \
+         (a row: 2 or more drives in sequence that each received a whole burst, or at most 3 \
+         frames fewer; the drive that ends it is not in it; offsets are from the window's start; \
+         ns: from its first drive's start to its last one's end; returns, exits: up to the start of \
+         the drive that ended it; between_drives: samples taken outside Network::drive; \
          timeouts, retransmitted_segments: ntcp's counts within the window)"
     ));
 
@@ -547,12 +719,30 @@ pub(crate) fn report(slots: &[Slot], losses: Option<Losses>, resolver: &mut Reso
                 kept.tcp.timeouts, kept.tcp.retransmitted,
             )
         };
-        lines.push(format!(
+        let ring_max = kept.ring.iter().map(|&(_, waiting)| waiting).max().unwrap_or(0);
+        let mut by_waiting = [0u64; 4];
+        for &(_, waiting) in &kept.ring {
+            by_waiting[usize::from(waiting / 1_024).min(3)] += 1;
+        }
+        let [to_1023, to_2047, to_3071, more] = by_waiting;
+        let mut line = format!(
             "full_rows thread={} {tcp} rows={rows} drives={} frames={} ns={ns} \
              rows_by_drives={by_drives} samples={stored} between_drives={between_drives} \
-             lost_samples={lost_samples}",
-            slot.thread_id, kept.drives, kept.frames,
-        ));
+             lost_samples={lost_samples} ring_reads={} ring_lost={} ring_max={ring_max} \
+             ring_by_waiting=0-1023:{to_1023},1024-2047:{to_2047},2048-3071:{to_3071},\
+             3072+:{more} ring_read_ns={} ring_longest_read_ns={}",
+            slot.thread_id,
+            kept.drives,
+            kept.frames,
+            kept.ring.len(),
+            kept.ring_lost,
+            kept.ring_ns,
+            kept.ring_longest_ns,
+        );
+        if let Some(errno) = kept.ring_error {
+            write!(line, " ring_error={errno}").unwrap();
+        }
+        lines.push(line);
     }
 
     for (slot, kept) in &per_slot {
@@ -605,13 +795,24 @@ pub(crate) fn report(slots: &[Slot], losses: Option<Losses>, resolver: &mut Reso
                 per_slot.iter().map(|(_, kept)| spans(kept)).collect()
             };
             let long_spans = spans_from(LONG);
+            let related = |spans: &[Vec<(u64, u64)>]| {
+                let readings =
+                    losses.times.iter().filter(|&&(from, at)| in_row(spans, from, at)).count();
+                let hit = losses.rises.iter().filter(|r| in_row(spans, r.from_ns, r.at_ns));
+                format!("{readings}/{}", hit.map(|r| r.frames).sum::<u64>())
+            };
             let by_row_drives = LOSS_CLASSES
+                .map(|least| format!("{least}+:{}", related(&spans_from(least))))
+                .join(",");
+            let by_ring_waiting = RING_CLASSES
                 .map(|least| {
-                    let spans = spans_from(least);
-                    let readings =
-                        losses.times.iter().filter(|&&(from, at)| in_row(&spans, from, at)).count();
-                    let hit = losses.rises.iter().filter(|r| in_row(&spans, r.from_ns, r.at_ns));
-                    format!("{least}+:{readings}/{}", hit.map(|r| r.frames).sum::<u64>())
+                    // A ring reading is a span without length
+                    let points = |kept: &Kept| {
+                        let ring = kept.ring.iter().filter(|&&(_, waiting)| waiting >= least);
+                        ring.map(|&(ns, _)| (ns, ns)).collect()
+                    };
+                    let points: Vec<_> = per_slot.iter().map(|(_, kept)| points(kept)).collect();
+                    format!("{least}+:{}", related(&points))
                 })
                 .join(",");
             let long_rows_lost: u64 = per_slot.iter().map(|(_, kept)| kept.long_lost).sum();
@@ -644,10 +845,13 @@ pub(crate) fn report(slots: &[Slot], losses: Option<Losses>, resolver: &mut Reso
                  longest_read_ns={} rises={rises} frames={frames} in_row_rises={in_row_rises} \
                  in_row_frames={in_row_frames} other_rises={other_rises} \
                  other_frames={other_frames} unclassified_frames={} \
-                 long_rows_lost={long_rows_lost} by_row_drives={by_row_drives} (in_row: a worker \
+                 long_rows_lost={long_rows_lost} by_row_drives={by_row_drives} \
+                 by_ring_waiting={by_ring_waiting} (in_row: a worker \
                  was in a row of {LONG} or more drives in the 20 ms before the reading; \
                  by_row_drives: row length:readings in such a row/frames lost in them, where the \
-                 share of all readings is what chance alone would give)",
+                 share of all readings is what chance alone would give; by_ring_waiting: the \
+                 same for a worker that read at least so many frames waiting in its RX ring in \
+                 those 20 ms)",
                 losses.file,
                 losses.readings,
                 signed_offset(losses.first_ns, origin),
@@ -688,6 +892,35 @@ pub(crate) fn report(slots: &[Slot], losses: Option<Losses>, resolver: &mut Reso
                     lines.push(format!(
                         "full_rows all_rises omitted={omitted} offset_ms:frames {entries}"
                     ));
+                }
+
+                for part in listed.chunks(RISES_PER_LINE) {
+                    let entries = part
+                        .iter()
+                        .map(|r| format_rings(&per_slot, r, origin))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    lines.push(format!("full_rows rise_rings offset_ms:thread/waiting {entries}"));
+                }
+
+                let listed = &listed[..listed.len().min(WORK_RISES)];
+                let omitted = losses.rises.len() - listed.len();
+                let threads =
+                    slots.iter().map(|slot| slot.thread_id.to_string()).collect::<Vec<_>>();
+                let mut threads = format!("threads={} ", threads.join(","));
+                let line_work = losses.work.chunks(WORK_RISES_PER_LINE * slots.len());
+                for (part, work) in listed.chunks(WORK_RISES_PER_LINE).zip(line_work) {
+                    let entries = part
+                        .iter()
+                        .zip(work.chunks(slots.len()))
+                        .map(|(r, work)| format_work(r, work, origin))
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    lines.push(format!(
+                        "full_rows rise_workers {threads}omitted={omitted} \
+                         offset_ms:frames/gap_us/frames_before/gap_us_before {entries}"
+                    ));
+                    threads.clear();
                 }
             }
         }

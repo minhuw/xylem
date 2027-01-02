@@ -115,6 +115,7 @@ unsafe extern "C" {
     fn xylem_dpdk_rx_desc(port: u16, queue: u16, rx_desc: *mut u16) -> libc::c_int;
     fn xylem_dpdk_on_rx_poll(port: u16, queue: u16, polled: RxCallback) -> libc::c_int;
     fn xylem_dpdk_rx_desc_lim(port: u16, limits: *mut RxDescLimits) -> libc::c_int;
+    fn xylem_dpdk_rx_waiting(port: u16, queue: u16) -> libc::c_int;
 }
 
 /// Stamps the end of a receive poll for `drive_gaps`, and keeps every packet
@@ -141,6 +142,13 @@ fn stamp_rx_polls(queue: &HostedQueue) -> Result<()> {
             io::Error::from_raw_os_error(-rc),
         )),
     }
+}
+
+/// The frames that wait in the RX ring of `queue`, or a negative errno
+fn rx_waiting(port: u16, queue: u16) -> i32 {
+    // SAFETY: full_rows calls this only during a window, on the thread that
+    // attached the queue and polls it, while the ethdev is started
+    unsafe { xylem_dpdk_rx_waiting(port, queue) }
 }
 
 /// Log the RX descriptor limits that the driver of `queue`'s port reports
@@ -986,6 +994,7 @@ impl TransportFactory for NtcpDpdkFactory {
             })?;
         let queue = handle.attach().map_err(|e| io_error("attach a DPDK queue", e))?;
         stamp_rx_polls(&queue)?;
+        full_rows::set_ring(rx_waiting, queue.port_id(), queue.queue());
         if queue.queue() == 0 {
             log_rx_desc_limits(&queue)?;
             full_rows::set_loss_file(

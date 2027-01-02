@@ -1246,7 +1246,9 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         drive_gaps::end(
             report.received,
             report.transmitted,
-            report.received >= self.receive_burst,
+            // mlx5's vectorized receive rounds the rest of a burst down to a multiple of 4, so it
+            // can return up to 3 frames fewer while more wait (rxq_burst_v, mlx5_rxtx_vec.c)
+            report.received + 3 >= self.receive_burst,
             || self.fast_path_moves(),
         );
         self.drive_maxima.count(now, report.received, self.receive_burst);

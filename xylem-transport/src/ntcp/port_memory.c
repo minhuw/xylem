@@ -136,6 +136,13 @@ int xylem_dpdk_on_rx_poll(uint16_t port, uint16_t queue, rte_rx_callback_fn poll
     return rte_errno != 0 ? -rte_errno : -EIO;
 }
 
+// The frames that wait in the RX ring of a started queue, or a negative errno.
+// Only the thread that polls the queue may call it.
+int xylem_dpdk_rx_waiting(uint16_t port, uint16_t queue)
+{
+    return rte_eth_rx_queue_count(port, queue);
+}
+
 // The RX descriptors that the port's driver says a queue can have
 struct xylem_dpdk_rx_desc_lim {
     uint16_t nb_min;
