@@ -509,18 +509,23 @@ pub fn get_core_count() -> Option<usize> {
     get_core_ids().map(|ids| ids.len())
 }
 
-/// CPUs for the stack sampler: the calling thread's CPUs less those the
-/// workers pin to, preferring CPUs whose SMT siblings are no worker's CPU
+/// CPUs for the stack sampler: the online CPUs less those the workers pin to,
+/// preferring CPUs whose SMT siblings are no worker's CPU
+///
+/// Online and not the calling thread's: a client started with `taskset` on
+/// its workers' CPUs has no other, but its sampler may still pin elsewhere.
 pub(crate) fn sampler_cpus(thread_ids: &[usize], pinning: &CpuPinning) -> Vec<usize> {
-    let available = get_available_core_ids().unwrap_or_default();
     let workers: Vec<usize> = thread_ids
         .iter()
         .filter_map(|&id| target_core_id(id, pinning).ok().flatten())
         .collect();
     if workers.is_empty() {
-        return available;
+        return get_available_core_ids().unwrap_or_default();
     }
-    let free: Vec<usize> = available.into_iter().filter(|cpu| !workers.contains(cpu)).collect();
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
+        .and_then(|list| numa::parse_list(list.trim()))
+        .expect("read the online CPUs");
+    let free: Vec<usize> = online.into_iter().filter(|cpu| !workers.contains(cpu)).collect();
     let isolated: Vec<usize> = free
         .iter()
         .copied()
