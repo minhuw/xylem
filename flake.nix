@@ -81,10 +81,10 @@
             cargoCheckHook = prev.cargoCheckHook.override { rust = rustEnv; };
           });
 
-          # rustc's target CPU; they replace the rustflags of cargoSetupHook's
-          # config (its -Cforce-frame-pointers=yes)
+          # rustc's target CPU, with frame pointers kept for stack sampling
+          # (setting RUSTFLAGS replaces cargoSetupHook's config)
           rustflags = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            RUSTFLAGS = native.rustflags;
+            RUSTFLAGS = "${native.rustflags} -Cforce-frame-pointers=yes";
           };
         };
         inherit (buildRule "native") rustPlatform;
@@ -472,7 +472,7 @@
                 dpdk = input "dpdk";
                 zlib = input "zlib";
               in
-              assert client.RUSTFLAGS == (buildRule "broadwell").native.rustflags;
+              assert client.RUSTFLAGS == (buildRule "broadwell").rustflags.RUSTFLAGS;
               assert pkgs.lib.all (p: p.stdenv.cc.nixSupport.cc-cflags == [ "-march=broadwell" ]) [ client dpdk zlib ];
               assert dpdk.stackbenchDpdk.machine == "broadwell" && builtins.elem "-Dmachine=broadwell" dpdk.mesonFlags;
               assert dpdk.mesonBuildType == "release" && builtins.elem "-Ddefault_library=static" dpdk.mesonFlags;

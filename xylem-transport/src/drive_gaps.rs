@@ -17,7 +17,7 @@
 //! [`stop`] when the window closes, and [`LogOnDrop`] logs it however the run
 //! ends. Outside a window every hook only checks a flag.
 
-use crate::time_ns;
+use crate::{stack_samples, time_ns};
 use std::cell::{Cell, RefCell};
 
 /// Longest gaps kept
@@ -147,7 +147,9 @@ pub fn stop() {
         } else {
             gaps.window_start_ns
         };
-        gaps.tail_ns = time_ns().saturating_sub(from);
+        let now = time_ns();
+        gaps.tail_ns = now.saturating_sub(from);
+        stack_samples::end(now, 0, gaps.window_start_ns, || None);
     });
 }
 
@@ -233,6 +235,7 @@ fn log(thread_id: usize) {
 #[cfg(all(target_os = "linux", feature = "ntcp"))]
 pub(crate) mod hooks {
     use super::{active, Gap, Gaps, GAPS, QUEUE, TOP};
+    use crate::stack_samples::{self, Moves};
     use crate::time_ns;
 
     /// Start a window at `start_ns`; its first gap starts with its first poll
@@ -256,8 +259,9 @@ pub(crate) mod hooks {
 
     /// A drive starts at `now`
     #[inline]
-    pub fn begin(now: u64) {
+    pub fn begin(now: u64, moves: impl FnOnce() -> Moves) {
         active(|gaps| {
+            stack_samples::begin(now, moves);
             gaps.drive_from_ns = Some(now);
             gaps.drive_polls = 0;
             gaps.drives += 1;
@@ -309,12 +313,14 @@ pub(crate) mod hooks {
     /// The running drive returned: it `received` and `transmitted` so many
     /// frames in all
     #[inline]
-    pub fn end(received: usize, transmitted: usize) {
+    pub fn end(received: usize, transmitted: usize, moves: impl FnOnce() -> Moves) {
         active(|gaps| {
             let Some(from) = gaps.drive_from_ns.take() else {
                 return;
             };
-            let drive_ns = time_ns().saturating_sub(from);
+            let now = time_ns();
+            let drive_ns = now.saturating_sub(from);
+            stack_samples::end(now, received, gaps.window_start_ns, || Some(moves()));
             gaps.gap.drive_ns += drive_ns;
             if gaps.gap.drives == 0 {
                 gaps.gap.drive_tail_ns = drive_ns;

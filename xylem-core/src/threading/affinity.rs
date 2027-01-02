@@ -509,6 +509,36 @@ pub fn get_core_count() -> Option<usize> {
     get_core_ids().map(|ids| ids.len())
 }
 
+/// CPUs for the stack sampler: the calling thread's CPUs less those the
+/// workers pin to, preferring CPUs whose SMT siblings are no worker's CPU
+pub(crate) fn sampler_cpus(thread_ids: &[usize], pinning: &CpuPinning) -> Vec<usize> {
+    let available = get_available_core_ids().unwrap_or_default();
+    let workers: Vec<usize> = thread_ids
+        .iter()
+        .filter_map(|&id| target_core_id(id, pinning).ok().flatten())
+        .collect();
+    if workers.is_empty() {
+        return available;
+    }
+    let free: Vec<usize> = available.into_iter().filter(|cpu| !workers.contains(cpu)).collect();
+    let isolated: Vec<usize> = free
+        .iter()
+        .copied()
+        .filter(|&cpu| has_no_worker_sibling(cpu, &workers))
+        .collect();
+    if !isolated.is_empty() {
+        return isolated;
+    }
+    free
+}
+
+fn has_no_worker_sibling(cpu: usize, workers: &[usize]) -> bool {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    std::fs::read_to_string(path)
+        .and_then(|list| numa::parse_list(list.trim()))
+        .is_ok_and(|siblings| siblings.iter().all(|s| !workers.contains(s)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

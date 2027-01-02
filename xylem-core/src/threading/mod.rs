@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, PoisonError};
 use std::thread;
+use xylem_transport::stack_samples::Sampler;
 
 pub mod affinity;
 pub mod failure;
@@ -756,15 +757,19 @@ impl ThreadingRuntime {
         let abort = RunAbort::default();
         let tickets = StartGate::tickets(self.thread_ids.len(), abort.clone());
         let preparation = self.preparation();
+        let cpus = affinity::sampler_cpus(&self.thread_ids, &self.cpu_pinning);
+        let sampler = Sampler::start(&self.thread_ids, &cpus);
         let mut handles = Vec::new();
 
-        for (&thread_id, ticket) in self.thread_ids.iter().zip(tickets) {
+        for (i, (&thread_id, ticket)) in self.thread_ids.iter().zip(tickets).enumerate() {
             let prepared = prepare.then(|| ticket.window_ticket(true));
             let worker_factory = worker_factory.clone();
             let abort = abort.clone();
+            let slot = sampler.slot(i);
             // Pinned and bound before the worker allocates anything
             let handle = preparation.spawn(thread_id, move || {
                 let stop_others = AbortOnFailure(Some(abort));
+                slot.attach();
                 let result = worker_factory(thread_id, ticket, prepared);
                 if result.is_ok() {
                     stop_others.disarm();
@@ -792,6 +797,7 @@ impl ThreadingRuntime {
                 }
             }
         }
+        sampler.finish();
         match error {
             Some(error) => Err(error),
             None => Ok(results),

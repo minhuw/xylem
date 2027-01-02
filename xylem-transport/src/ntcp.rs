@@ -44,6 +44,7 @@
 //! Linux's rate limits; `close_all` warns if any of them was not sent.
 
 use crate::drive_gaps::hooks as drive_gaps;
+use crate::stack_samples::Moves;
 use crate::{
     ClockCalibrationReport, Closer, ConnectionGroup, ConnectionTransportInfo, Error, KernelClock,
     KernelTimestamp, NicCount, NicRxDrops, NtcpCounters, RecvOutcome, Result, SendProgress,
@@ -1216,6 +1217,19 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
         )))
     }
 
+    /// Fast-path graduations and exits so far
+    ///
+    /// The accessor builds all of ntcp's fast-path counters, but inlined only
+    /// these are read.
+    #[inline]
+    fn fast_path_moves(&self) -> Moves {
+        let stats = self.network.fast_path_stats();
+        Moves {
+            returns: stats.graduations,
+            exits: stats.total_exits(),
+        }
+    }
+
     /// Drive the network once: receive, transmit, timers and reclaim
     fn drive(&mut self) -> Result<DriveReport> {
         let now = self.now();
@@ -1223,12 +1237,12 @@ impl<P: NtcpBackend> NtcpConnectionGroup<P> {
             receive: self.receive_burst,
             ..WORK_BUDGET
         };
-        drive_gaps::begin(now);
+        drive_gaps::begin(now, || self.fast_path_moves());
         let report = match self.network.drive(now, budget) {
             Ok(report) => report,
             Err(e) => return Err(self.network_error("ntcp drive", e)),
         };
-        drive_gaps::end(report.received, report.transmitted);
+        drive_gaps::end(report.received, report.transmitted, || self.fast_path_moves());
         self.drive_maxima.count(now, report.received, self.receive_burst);
         // The drive sent what the pushes left; a drive that ran out of
         // budget reports more work, which the caller drives again
