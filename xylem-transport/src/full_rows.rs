@@ -61,6 +61,10 @@ const IN_ROW_LOOKBACK_NS: u64 = 20_000_000;
 /// Largest loss rises printed in the summary
 const LOSS_RISES: usize = 40;
 
+/// Loss rises listed in time order, for their spacing, and how many a line has
+const ALL_RISES: usize = 2_500;
+const RISES_PER_LINE: usize = 500;
+
 /// Most frequent row stacks logged across all workers
 const STACKS: usize = 20;
 
@@ -670,6 +674,21 @@ pub(crate) fn report(slots: &[Slot], losses: Option<Losses>, resolver: &mut Reso
                     .collect::<Vec<_>>()
                     .join(",");
                 lines.push(format!("full_rows loss_rises offset_ns:frames:row|other {entries}"));
+
+                let listed = &losses.rises[..losses.rises.len().min(ALL_RISES)];
+                let omitted = losses.rises.len() - listed.len();
+                for part in listed.chunks(RISES_PER_LINE) {
+                    let entries = part
+                        .iter()
+                        .map(|r| {
+                            format!("{}:{}", signed_offset(r.at_ns, origin) / 1_000_000, r.frames)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    lines.push(format!(
+                        "full_rows all_rises omitted={omitted} offset_ms:frames {entries}"
+                    ));
+                }
             }
         }
     }

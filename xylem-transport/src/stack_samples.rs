@@ -72,7 +72,7 @@ const DRIVES: usize = 10;
 const LOG_BYTES: usize = 38_000;
 
 /// Cap on total bytes logged by `log` before omitting further `full_rows` stack lines
-const ALL_BYTES: usize = 59_000;
+const ALL_BYTES: usize = 85_000;
 
 /// Approximate bytes tracing adds to each log line
 const LOG_PREFIX_BYTES: usize = 110;
