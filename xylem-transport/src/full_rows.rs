@@ -46,6 +46,9 @@ const LONG_ROOM: usize = 16_384;
 /// Row-length buckets reported per worker
 const CLASSES: [&str; 5] = ["2-15", "16-31", "32-63", "64-127", "128+"];
 
+/// Row lengths for which the summary relates readings and lost frames to rows
+const LOSS_CLASSES: [u64; 3] = [LONG, 64, 128];
+
 /// Target period between sysfs receive-loss counter readings
 const READ_EVERY: Duration = Duration::from_millis(10);
 
@@ -110,8 +113,8 @@ struct Kept {
     classes: [(u64, u64); 5],
     frames: u64,
     drives: u64,
-    /// `(start_ns, end_ns)` of rows with [`LONG`] or more drives
-    long: Vec<(u64, u64)>,
+    /// `(start_ns, end_ns, drives)` of rows with [`LONG`] or more drives
+    long: Vec<(u64, u64, u64)>,
     long_lost: u64,
     /// Sum over closed windows
     tcp: Tcp,
@@ -122,7 +125,7 @@ struct Kept {
 impl Kept {
     fn new() -> Self {
         // Non-zero fill touches every page up front rather than during a drive
-        let mut long = vec![(1, 1); LONG_ROOM];
+        let mut long = vec![(1, 1, 1); LONG_ROOM];
         long.clear();
         Self {
             longest: Vec::with_capacity(TOP),
@@ -279,7 +282,7 @@ impl Rows {
         kept.drives += row.drives;
         if row.drives >= LONG {
             if kept.long.len() < LONG_ROOM {
-                kept.long.push((row.start_ns, row.end_ns));
+                kept.long.push((row.start_ns, row.end_ns, row.drives));
             } else {
                 kept.long_lost += 1;
             }
@@ -331,6 +334,8 @@ struct Rise {
 pub(crate) struct Losses {
     file: String,
     readings: u64,
+    /// Start and end of each reading, for how many fall in rows by chance
+    times: Vec<(u64, u64)>,
     first_ns: u64,
     last_ns: u64,
     longest_read_ns: u64,
@@ -348,6 +353,7 @@ impl Losses {
         Self {
             file: String::new(),
             readings: 0,
+            times: Vec::new(),
             first_ns: 0,
             last_ns: 0,
             longest_read_ns: 0,
@@ -429,6 +435,7 @@ fn read_loss(file: &File, losses: &mut Losses, last: &mut u64) -> bool {
     }
     *last = value;
     losses.readings += 1;
+    losses.times.push((from, at));
     losses.last_ns = at;
     losses.longest_read_ns = losses.longest_read_ns.max(at.saturating_sub(from));
     true
@@ -482,11 +489,13 @@ fn signed_offset(t: u64, origin: u64) -> i64 {
     t as i64 - origin as i64
 }
 
-fn in_row(long_spans: &[&[(u64, u64)]], rise: Rise) -> bool {
-    let min_end = rise.from_ns.saturating_sub(IN_ROW_LOOKBACK_NS);
+/// Whether a worker was in one of `long_spans` in the lookback before a
+/// reading that took from `from_ns` to `at_ns`
+fn in_row(long_spans: &[Vec<(u64, u64)>], from_ns: u64, at_ns: u64) -> bool {
+    let min_end = from_ns.saturating_sub(IN_ROW_LOOKBACK_NS);
     long_spans.iter().any(|spans| {
         let i = spans.partition_point(|&(_, end)| end < min_end);
-        spans.get(i).is_some_and(|&(start, _)| start <= rise.at_ns)
+        spans.get(i).is_some_and(|&(start, _)| start <= at_ns)
     })
 }
 
@@ -584,8 +593,23 @@ pub(crate) fn report(slots: &[Slot], losses: Option<Losses>, resolver: &mut Reso
                 .filter(|&t| t != 0)
                 .min()
                 .unwrap_or(0);
-            let long_spans: Vec<&[(u64, u64)]> =
-                per_slot.iter().map(|(_, kept)| kept.long.as_slice()).collect();
+            let spans_from = |least: u64| -> Vec<Vec<(u64, u64)>> {
+                let spans = |kept: &Kept| {
+                    let long = kept.long.iter().filter(|&&(_, _, drives)| drives >= least);
+                    long.map(|&(start, end, _)| (start, end)).collect()
+                };
+                per_slot.iter().map(|(_, kept)| spans(kept)).collect()
+            };
+            let long_spans = spans_from(LONG);
+            let by_row_drives = LOSS_CLASSES
+                .map(|least| {
+                    let spans = spans_from(least);
+                    let readings =
+                        losses.times.iter().filter(|&&(from, at)| in_row(&spans, from, at)).count();
+                    let hit = losses.rises.iter().filter(|r| in_row(&spans, r.from_ns, r.at_ns));
+                    format!("{least}+:{readings}/{}", hit.map(|r| r.frames).sum::<u64>())
+                })
+                .join(",");
             let long_rows_lost: u64 = per_slot.iter().map(|(_, kept)| kept.long_lost).sum();
 
             let mut in_row_rises = 0u64;
@@ -597,7 +621,7 @@ pub(crate) fn report(slots: &[Slot], losses: Option<Losses>, resolver: &mut Reso
                 .iter()
                 .copied()
                 .map(|rise| {
-                    let hit = in_row(&long_spans, rise);
+                    let hit = in_row(&long_spans, rise.from_ns, rise.at_ns);
                     if hit {
                         in_row_rises += 1;
                         in_row_frames += rise.frames;
@@ -616,8 +640,10 @@ pub(crate) fn report(slots: &[Slot], losses: Option<Losses>, resolver: &mut Reso
                  longest_read_ns={} rises={rises} frames={frames} in_row_rises={in_row_rises} \
                  in_row_frames={in_row_frames} other_rises={other_rises} \
                  other_frames={other_frames} unclassified_frames={} \
-                 long_rows_lost={long_rows_lost} (in_row: a worker was in a row of {LONG} or more \
-                 drives in the 20 ms before the reading)",
+                 long_rows_lost={long_rows_lost} by_row_drives={by_row_drives} (in_row: a worker \
+                 was in a row of {LONG} or more drives in the 20 ms before the reading; \
+                 by_row_drives: row length:readings in such a row/frames lost in them, where the \
+                 share of all readings is what chance alone would give)",
                 losses.file,
                 losses.readings,
                 signed_offset(losses.first_ns, origin),
